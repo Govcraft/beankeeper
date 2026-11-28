@@ -185,6 +185,19 @@ where
 }
 
 macro_rules! route {
+    (@statement $router:ident, $access:ident, $variant:ident, $name:ident, $input:ident, $description:literal) => {
+        if matches!($access, LedgerAccess::ReadWrite) || Operation::$variant.is_read_only() {
+            $router.add_route(route(
+                Operation::$variant,
+                tool::<inputs::$input>(Operation::$variant, stringify!($name), $description),
+                |server, input: inputs::$input, context| async move {
+                    server
+                        .execute_statement(Operation::$variant, input, dispatch::$name, context)
+                        .await
+                },
+            ));
+        }
+    };
     ($router:ident, $access:ident, $variant:ident, tool_at($path:literal, $name:ident, $input:ident, $description:literal)) => {
         route!(
             $router,
@@ -203,6 +216,12 @@ macro_rules! route {
     };
     ($router:ident, $access:ident, $variant:ident, grouped($group:ident, $path:literal)) => {};
     ($router:ident, $access:ident, $variant:ident, cli_only($reason:ident)) => {};
+    ($router:ident, $access:ident, LedgerSetupStatementPreview, tool($name:ident, $input:ident, $description:literal)) => {
+        route!(@statement $router, $access, LedgerSetupStatementPreview, $name, $input, $description);
+    };
+    ($router:ident, $access:ident, LedgerSetupStatementImport, tool($name:ident, $input:ident, $description:literal)) => {
+        route!(@statement $router, $access, LedgerSetupStatementImport, $name, $input, $description);
+    };
     ($router:ident, $access:ident, Summary, tool($name:ident, $input:ident, $description:literal)) => {
         if matches!($access, LedgerAccess::ReadWrite) || Operation::Summary.is_read_only() {
             $router.add_route(route(

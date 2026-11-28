@@ -474,6 +474,8 @@ fn build_router<H: HostToolHandler>(
 /// Every request verifies a bearer credential, including when capability
 /// enforcement is off. The passphrase is resolved once without prompting. Any
 /// older ledger is upgraded only after publishing a verified local backup.
+/// A loopback bind reads named statement files from each ledger's import folder;
+/// a remote bind accepts inline statement content only.
 ///
 /// # Errors
 ///
@@ -487,7 +489,10 @@ pub fn serve_http(
     serve_http_router(bind, allow_remote, |config| {
         let passphrase = cli.resolve_passphrase()?;
         let targets = open_targets(cli, |path| cli.open_standalone_ledger(path, passphrase))?;
-        let server = host_server(cli, read_only, NoHostTools)?;
+        let mut server = host_server(cli, read_only, NoHostTools)?;
+        if bind.ip().is_loopback() {
+            server.ledger.statement_files = super::StatementFiles::LocalFolder;
+        }
         Ok(build_router(cli, targets, config, server))
     })
 }

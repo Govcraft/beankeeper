@@ -130,7 +130,7 @@ pub enum LedgerResponse {
     Verify(VerifiedLedger),
 }
 
-fn authorize_actor<'snapshot>(
+pub(crate) fn authorize_actor<'snapshot>(
     reader: ReadConn<'snapshot>,
     operation: Operation,
     resolve_actor: impl FnOnce(ReadConn<'snapshot>) -> Result<Actor, CliError>,
