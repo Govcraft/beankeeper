@@ -2224,6 +2224,11 @@ pub struct TxnListArgs {
     #[arg(long)]
     pub include_reversed: bool,
 
+    /// Match account and other entry filters against lines a recategorization
+    /// moved away, and against the correction's offsetting lines.
+    #[arg(long)]
+    pub include_recategorized: bool,
+
     /// Return only the count of matching transactions.
     #[arg(long)]
     pub count: bool,

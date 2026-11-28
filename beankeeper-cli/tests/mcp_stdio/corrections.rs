@@ -594,7 +594,14 @@ fn recategorization_posts_directly_and_undoes_with_one_receipt_across_cli_and_mc
     assert!(result["desktop_path"].is_string());
 
     assert_recategorization_entries(&mut agent, &result["id"])?;
-    assert_eq!(agent.success("txn_show", &original_selector)?, before);
+    let mut moved = agent.success("txn_show", &original_selector)?;
+    let marks = moved[0]
+        .as_object_mut()
+        .and_then(|shown| shown.remove("recategorized"))
+        .ok_or("missing recategorized mark")?;
+    assert_eq!(marks[0]["correction_id"], result["id"]);
+    assert_eq!(marks[0]["to_account"], "4100");
+    assert_eq!(moved, before);
     assert_recategorization_pages(&mut agent, &[&original["id"], &result["id"]])?;
 
     let mut retry = json!({
@@ -995,3 +1002,6 @@ fn check_statement_cutoff_undo(
     assert_eq!(owner.success("verify", &json!({}))?["status"], "healthy");
     Ok(())
 }
+
+#[path = "recategorized_listing.rs"]
+mod recategorized_listing;

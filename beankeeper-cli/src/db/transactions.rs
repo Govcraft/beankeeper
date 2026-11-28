@@ -13,6 +13,7 @@ use super::fx;
 use super::holds::{self, EntryStatus, HoldJournal, PostingPurpose, PostingState, ReadySettlement};
 use super::metadata;
 use super::metadata_filter;
+pub use super::recategorized::RecategorizationVisibility;
 use super::{
     EntryRow, TransactionRow,
     ids::{PartnerTransactionId, ReceiptId, TransactionId},
@@ -809,6 +810,8 @@ pub struct ListTransactionParams<'a> {
     pub direction_filter: Option<DebitOrCredit>,
     /// Whether to include both sides of a reversal in matching transactions.
     pub include_reversed: ReversalVisibility,
+    /// Whether entry filters match lines superseded by an active recategorization.
+    pub include_recategorized: RecategorizationVisibility,
 }
 
 impl Default for ListTransactionParams<'_> {
@@ -827,6 +830,7 @@ impl Default for ListTransactionParams<'_> {
             tax_category_filter: None,
             direction_filter: None,
             include_reversed: ReversalVisibility::default(),
+            include_recategorized: RecategorizationVisibility::default(),
         }
     }
 }
@@ -862,6 +866,11 @@ fn build_list_query(
     sql.push_str(" WHERE t.company_slug = ?1");
 
     params.include_reversed.exclude_reversed(&mut sql, "t.id");
+    if params.needs_entries_join() {
+        params
+            .include_recategorized
+            .exclude_superseded(&mut sql, company.read(), "e.id");
+    }
 
     let mut param_idx = 2u32;
     let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();

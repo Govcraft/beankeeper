@@ -107,6 +107,10 @@ pub struct LedgerAccount {
     pub entries: Vec<LedgerLine>,
     pub total_debits: i64,
     pub total_credits: i64,
+    /// Debits without reversed pairs and recategorization moves that cancel in the period.
+    pub net_total_debits: i64,
+    /// Credits without reversed pairs and recategorization moves that cancel in the period.
+    pub net_total_credits: i64,
     pub closing_balance: i64,
 }
 
@@ -145,6 +149,10 @@ struct LedgerAccountJson<'a> {
     total_debits: MoneyField,
     #[serde(flatten)]
     total_credits: MoneyField,
+    #[serde(flatten)]
+    net_total_debits: MoneyField,
+    #[serde(flatten)]
+    net_total_credits: MoneyField,
     #[serde(flatten)]
     closing_balance: MoneyField,
 }
@@ -199,6 +207,8 @@ impl Serialize for LedgerReport {
                         .collect(),
                     total_debits: money("total_debits", account.total_debits),
                     total_credits: money("total_credits", account.total_credits),
+                    net_total_debits: money("net_total_debits", account.net_total_debits),
+                    net_total_credits: money("net_total_credits", account.net_total_credits),
                     closing_balance: money("closing_balance", account.closing_balance),
                 })
                 .collect(),
@@ -453,11 +463,13 @@ fn account_statement(
 
     let filter = metadata_filter::sql_predicate("t.metadata", filters, 6);
     let mut stmt = conn.prepare(&format!(
-        "SELECT t.date, t.id, e.id, t.description, t.reference, e.memo, e.direction, e.amount \
-         FROM entries e JOIN posted_transactions t ON t.id = e.transaction_id \
+        "SELECT t.date, t.id, e.id, t.description, t.reference, e.memo, e.direction, e.amount, \
+                correction.pair \
+         FROM entries e JOIN posted_transactions t ON t.id = e.transaction_id {} \
          WHERE e.company_slug = ?1 AND e.account_code = ?2 AND t.currency = ?3 \
            AND (?4 IS NULL OR t.date >= ?4) AND (?5 IS NULL OR t.date <= ?5) AND {} \
          ORDER BY t.date, t.id, e.id",
+        db::recategorized::correction_pair_join(conn, "e.id"),
         filter.sql
     ))?;
     // `?5` (`--to`) is always bound, even when `None`.
@@ -471,7 +483,7 @@ fn account_statement(
             DebitOrCredit::Debit => (amount, 0),
             DebitOrCredit::Credit => (0, amount),
         };
-        Ok(LedgerLine {
+        let line = LedgerLine {
             date: db::calendar_date::read(row, 0)?,
             transaction_id: row.get(1)?,
             entry_id: row.get(2)?,
@@ -481,15 +493,18 @@ fn account_statement(
             debit,
             credit,
             balance: 0,
-        })
+        };
+        Ok((line, row.get::<_, Option<String>>(8)?))
     })?;
 
     let mut running = opening_balance;
     let mut total_debits = Amount::ZERO;
     let mut total_credits = Amount::ZERO;
     let mut entries = Vec::new();
+    let mut pairs = Vec::new();
     for line in raw {
-        let mut line = line?;
+        let (mut line, pair) = line?;
+        pairs.push((pair, line.debit, line.credit));
         total_debits = total_debits
             .checked_add(Amount::from(line.debit))
             .ok_or_else(balance_overflow)?;
@@ -501,6 +516,7 @@ fn account_statement(
         line.balance = report_amount(running)?;
         entries.push(line);
     }
+    let activity = db::recategorized::net_of_corrections(pairs)?;
 
     Ok(LedgerAccount {
         code: acct.code.clone(),
@@ -511,6 +527,8 @@ fn account_statement(
         entries,
         total_debits: report_amount(total_debits)?,
         total_credits: report_amount(total_credits)?,
+        net_total_debits: activity.net_debits,
+        net_total_credits: activity.net_credits,
         closing_balance: report_amount(running)?,
     })
 }
@@ -780,6 +798,15 @@ pub fn render_table(report: &LedgerReport, use_color: bool) -> String {
                 bold,
                 use_color,
             )),
+        ]);
+        table.add_row(vec![
+            Cell::new(""),
+            Cell::new(""),
+            Cell::new(styled("Net of corrections", dim, use_color)),
+            Cell::new(""),
+            right(fmt_amount(a.net_total_debits, report.currency, false)),
+            right(fmt_amount(a.net_total_credits, report.currency, false)),
+            Cell::new(""),
         ]);
         lines.push(table.to_string());
     }

@@ -25,6 +25,7 @@ use crate::db::{
     holds::{EntryStatus, SettlementOutcome, SettlementResult},
     ids::{EntryId, TransactionId},
     proposals::{Proposal, ProposalCreation},
+    recategorized::MovedLine,
     transactions::PostResult,
 };
 use crate::error::CliError;
@@ -48,6 +49,7 @@ pub(super) struct TransactionDetails {
     pub attachments: Vec<AttachmentRow>,
     pub clearings: HashMap<EntryId, Vec<Clearing>>,
     pub links: Vec<TxnLink>,
+    pub moved: Vec<MovedLine>,
 }
 
 pub(super) enum ReviewProposal {
@@ -130,6 +132,15 @@ struct TransactionWithLinks<'a, T> {
 }
 
 #[derive(Serialize)]
+struct DetailsJson<'a, T> {
+    #[serde(flatten)]
+    transaction: TransactionWithLinks<'a, T>,
+    /// Lines an active recategorization moved to another account.
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    recategorized: &'a [MovedLine],
+}
+
+#[derive(Serialize)]
 struct LinkJson<'a> {
     #[serde(flatten)]
     link: &'a TxnLink,
@@ -160,9 +171,12 @@ impl Serialize for TransactionDetails {
             &self.clearings,
         )
         .map_err(S::Error::custom)?;
-        TransactionWithLinks {
-            transaction,
-            links: &self.links,
+        DetailsJson {
+            transaction: TransactionWithLinks {
+                transaction,
+                links: &self.links,
+            },
+            recategorized: &self.moved,
         }
         .serialize(serializer)
     }
@@ -372,6 +386,18 @@ impl TxnResponse {
                 writeln!(out, "{rendered}")?;
                 for link in &details.links {
                     writeln!(out, "{}", link.spec())?;
+                }
+                for moved in &details.moved {
+                    writeln!(
+                        out,
+                        "Entry {} moved from {} to {} by transaction {} on {}. Use receipt {} to undo it.",
+                        moved.entry_id,
+                        moved.from_account,
+                        moved.to_account,
+                        moved.correction_id,
+                        moved.date,
+                        moved.receipt_id
+                    )?;
                 }
                 if !details.attachments.is_empty() {
                     writeln!(

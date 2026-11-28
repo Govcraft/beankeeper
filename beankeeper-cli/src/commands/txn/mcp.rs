@@ -216,6 +216,7 @@ impl TryFrom<inputs::TxnList> for TxnRequest {
                 tax_category: input.tax_category,
                 direction: input.direction,
                 include_reversed: input.include_reversed.into(),
+                include_recategorized: input.include_recategorized.into(),
                 count: input.count,
             },
         ))
