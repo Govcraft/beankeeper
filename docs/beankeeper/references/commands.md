@@ -311,6 +311,9 @@ rejected. See the [HTTP client example](../../../README.md#streamable-http) and
 | `txn_meta_set`, `txn_meta_unset` | `company`, exactly one of `id` or `reference`; set takes `values: {"status":"pending"}` and accepts legacy `["status=pending"]`; unset takes `keys: ["status"]`. Both return `receipt` and `desktop_path` on changes. |
 | `txn_reverse` | `company`, original transaction `id`; optional `date`, `description`, `reference` |
 | `txn_recategorize` | `company`, exactly one of the original transaction's `id` or `reference`, and `to_account`; optional `from_account`, `entry_id`, `date`, `tax_category`, `description`, `posting_reference`, `on_conflict` |
+| `txn_bulk_recategorize` | `company`, source `account`, `to_account`; selector filters `from`, `to`, `description`, `amount_gt`, `amount_lt`, `amount_eq`, `currency`, `reference`, `metadata`, `meta`, `tax_category`, `direction`; optional `dry_run`, `date`, `to_tax_category`, `posting_description`, `posting_reference`, `on_conflict` |
+| `txn_bulk_associate` | `company`, `counterparty`; optional `account` and the same selector filters and `dry_run` |
+| `txn_bulk_attribute` | `company`, revenue or expense `account`, `project`; the same selector filters; optional `dry_run`, `date`, `billable` |
 | `txn_list`, `txn_show` | `company`; list accepts optional CLI filters in snake_case, including `direction`, `limit` (0 to 4294967295 rows or `-1` for every match; default 50), `offset`, `count`, `include_reversed`, and repeated `meta` filters; show accepts `id` |
 | `payroll_preview` | Preview aggregate payroll and return a reviewed import digest |
 | `payroll_import` | Post or propose the exact reviewed aggregate payroll journal |
@@ -400,6 +403,16 @@ a plain-language summary, and a Desktop receipt path. An exact retry with the
 same `posting_reference` and `on_conflict: "skip"` returns the same IDs with
 `skipped: true`. Use `audit_undo` with `receipt_id` as its `receipt`.
 Propose-only bookkeepers use the existing proposal flow.
+
+The `txn_bulk_*` tools return `action`, `dry_run`, `matched`, `changed`,
+`totals` (one row per currency with `amount` and `amount_display`), `skipped`,
+`lines`, `lines_truncated`, and `summary`. A dry run lists up to 10 sample
+lines and writes nothing. An applied recategorization also returns
+`receipt_id` and `desktop_path`, and each line carries its `posting_id` and
+`receipt_id`. `audit_undo` on any of those receipts returns
+`kind: "batch_reversed"` with one entry per reversed line. More than 500
+matches return `BATCH_LIMIT_EXCEEDED` with `details.limit` and
+`details.matched`.
 
 MCP monetary results include the same `_display` companions as CLI JSON.
 `txn_list` and `audit_log` expose pagination in the tool result’s `_meta.pagination`
@@ -611,7 +624,7 @@ Read-only mode removes `contractor_tax_review`, `contractor_tax_w9`, `contractor
 `project_create`, `project_archive`, `project_record`, `project_approve`, `project_split`, `project_budget`, `project_draft_invoice`, `project_cancel_invoice`,
 `counterparty_create`, `counterparty_amend`, `counterparty_archive`, `counterparty_associate`,
 `account_create`, `account_rename`, `account_classify`, `txn_post`, `txn_import`, `txn_propose`, `txn_approve`,
-`fx_post`, `fx_revalue`, `txn_reject`, `txn_reverse`, `txn_recategorize`, `txn_link`, `txn_settle_hold`,
+`fx_post`, `fx_revalue`, `txn_reject`, `txn_reverse`, `txn_recategorize`, `txn_bulk_recategorize`, `txn_bulk_associate`, `txn_bulk_attribute`, `txn_link`, `txn_settle_hold`,
 `txn_meta_set`, `txn_meta_unset`, `txn_clear`,
 `security_create`, `security_price`, `investment_buy`,
 `investment_sell`, `budget_set`, `budget_delete`, `period_close`, `period_reopen`,
@@ -1017,6 +1030,47 @@ Transaction lists show the original and the active adjustment. After undo,
 they hide the adjustment and its mirror by default and continue to show the
 original. Use `--include-reversed` or MCP `"include_reversed": true` to see the
 undone pair.
+
+### `bk txn bulk`
+
+Correct many lines selected with the `txn list` filters in one atomic batch.
+
+```bash
+bk --company acme txn bulk recategorize --account 6000 -d "AWS" \
+  --to-account 6100 --dry-run
+bk --company acme txn bulk recategorize --account 6000 -d "AWS" \
+  --to-account 6100 --posting-reference FIX-AWS --on-conflict skip
+bk --company acme txn bulk associate --counterparty party_01... -d "AWS"
+bk --company acme txn bulk attribute --account 4000 --project project_01... \
+  --from 2026-03-01 --to 2026-03-31
+```
+
+Every subcommand accepts `--from`, `--to`, `-d/--description`,
+`--amount-gt/lt/eq`, `--currency`, `--reference`, `--metadata`,
+`--filter-metadata KEY=VALUE`, `--tax-category`, `--direction`, and
+`--dry-run`. Reversed pairs, pending holds, and recategorization postings
+never match. A batch changes at most 500 lines. A larger match fails with
+`BATCH_LIMIT_EXCEEDED` and changes nothing.
+
+`recategorize` requires `--account`, the source account, so the moved line is
+unambiguous in each transaction. Lines already moved by an active
+recategorization do not match. Each line is moved exactly as
+`bk txn recategorize` would move it, and any blocked line rolls back the whole
+batch. The batch returns one receipt. `bk audit undo` on that receipt, or on
+any line's receipt, reverses every line. With `--posting-reference`, the first
+posting uses the reference and later postings use `REFERENCE:ENTRY_ID`.
+Retrying with the same request and `--on-conflict skip` returns the recorded
+batch.
+
+`associate` links each matched transaction to one customer or vendor and skips
+transactions already linked to it. `attribute` requires a revenue or expense
+`--account` and attributes each matched entry in full to one project, skipping
+entries already attributed in full to it. Neither can be undone by receipt,
+matching their single forms.
+
+Direct credentials apply the batch immediately. Propose-only credentials
+receive one pending proposal for the whole batch, which an approver applies
+with `bk txn approve`.
 
 ### `bk txn reverse ID`
 

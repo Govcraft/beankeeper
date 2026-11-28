@@ -188,6 +188,20 @@ amount and account codes, offer the optional `desktop_path`, and offer
 one-step undo with `audit_undo` and the returned `receipt_id`. For exact
 retries, reuse `posting_reference` and set `on_conflict` to `skip`.
 
+To correct many lines at once, use `txn_bulk_recategorize` or
+`bk txn bulk recategorize`. Select lines with the `txn_list` filters plus the
+required source `account`, and call it first with `dry_run: true` to report
+the matched count, totals and sample lines to the owner. The applied batch
+posts one correction per line, exactly as `txn_recategorize` does, and returns
+one `receipt_id`. Undoing that receipt, or any line's receipt, with
+`audit_undo` reverses the whole batch. A selector that matches more than 500
+lines returns `BATCH_LIMIT_EXCEEDED` with `details.limit` and
+`details.matched`. Narrow it, for example by date range, and run each part.
+Use `txn_bulk_associate` to link matched transactions to one customer or
+vendor, and `txn_bulk_attribute` to attribute each matched entry in full to
+one project. Under propose-only access each call returns one pending proposal
+for the whole batch.
+
 For a card authorization, use `txn_post` with `status: "pending"` or
 `bk txn post --status pending`. Supply one debit and one credit on different
 accounts and use a stable authorization reference. A CSV or OFX/QFX import can
@@ -580,6 +594,7 @@ older binaries. `verify` detects mismatched or missing cutoff state.
 | `bk txn settle-hold` | Replace a card authorization with the actual posted charge and retain its history. |
 | `bk txn reverse ID` | Apply or propose a linked mirror transaction (alias `void`). Reconciled originals cannot be reversed. |
 | `bk txn recategorize` | Move one posted line between accounts and return a receipt for one-step undo. |
+| `bk txn bulk recategorize/associate/attribute` | Correct up to 500 lines matched by `txn list` filters in one atomic batch; `--dry-run` previews the count, totals and a sample. |
 | `bk txn show ID` | Display a single transaction with entries, their cleared/remaining amounts and individual clearings |
 | `bk bank-feed connect/disconnect/sync` | Map a Plaid account, disconnect it, or poll it using host credentials. Sync stages activity for review. |
 | `bk bank-feed connections/show/list/review` | Inspect the connection and staged transactions before choosing a match. |

@@ -6,6 +6,10 @@ releases use `beankeeper-cli-vX.Y.Z`; library releases have independent versions
 
 ## [Unreleased]
 
+### Added
+
+- Correct many transactions in one audited call with `bk txn bulk recategorize|associate|attribute` and the matching MCP tools. Lines are selected with the `txn list` filters, previewed with a dry run, limited to 500 per batch, and recategorized under one receipt that a single undo reverses. Proposal-only access queues one proposal for the batch. This advances the ledger schema to v56. ([#377](https://github.com/Govcraft/beankeeper/issues/377))
+
 ### Fixed
 
 - Publish the MCP `report` `kind` and `txn_clear` `target` fields as required top-level properties so clients that ignore `oneOf` can choose a variant. (#382)
