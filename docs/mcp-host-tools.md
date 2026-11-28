@@ -130,8 +130,9 @@ Routers built by these factories, `serve_http_with_targets`, and `serve_with_db`
 accept statement tools' inline `content` only. A `file` name returns
 `STATEMENT_FILE` with `details.reason` set to `unavailable`, because an embedded
 or managed service may not see the owner's files. Only `bk mcp serve` over stdio
-and a loopback `bk mcp serve --http` read a named file, from the `imports`
-folder beside the selected ledger file (`beankeeper_cli::mcp::IMPORT_FOLDER`).
+and a loopback `bk mcp serve --http` started without `--allow-remote` read a
+named file, from the `imports` folder beside the selected ledger file
+(`beankeeper_cli::mcp::IMPORT_FOLDER`).
 They authorize the call before reading, and refuse paths, traversal, links and
 special files.
 
