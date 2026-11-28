@@ -13,6 +13,7 @@ releases use `beankeeper-cli-vX.Y.Z`; library releases have independent versions
 ### Changed
 
 - Advance the ledger schema to v56 so releases that cannot read split recategorization receipts refuse the book instead of failing to list its receipts. ([#383](https://github.com/Govcraft/beankeeper/issues/383))
+- Show recategorized lines under their current account. Account-filtered `txn list` and `txn_list` hide a moved line and its offsetting correction line unless `include_recategorized` is set, `txn show` marks moved lines with their destination and correcting transaction, and `report balance` and `report ledger` add activity totals net of corrections. ([#381](https://github.com/Govcraft/beankeeper/issues/381))
 
 ### Fixed
 

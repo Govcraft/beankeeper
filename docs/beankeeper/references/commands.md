@@ -311,7 +311,7 @@ rejected. See the [HTTP client example](../../../README.md#streamable-http) and
 | `txn_meta_set`, `txn_meta_unset` | `company`, exactly one of `id` or `reference`; set takes `values: {"status":"pending"}` and accepts legacy `["status=pending"]`; unset takes `keys: ["status"]`. Both return `receipt` and `desktop_path` on changes. |
 | `txn_reverse` | `company`, original transaction `id`; optional `date`, `description`, `reference` |
 | `txn_recategorize` | `company`, exactly one of the original transaction's `id` or `reference`, and exactly one of `to_account` or `split` (2 to 100 lines of `account`, signed decimal `amount`, optional `tax_category` and `memo`); optional `from_account`, `entry_id`, `date`, `tax_category` (with `to_account` only), `description`, `posting_reference`, `on_conflict` |
-| `txn_list`, `txn_show` | `company`; list accepts optional CLI filters in snake_case, including `direction`, `limit` (0 to 4294967295 rows or `-1` for every match; default 50), `offset`, `count`, `include_reversed`, and repeated `meta` filters; show accepts `id` |
+| `txn_list`, `txn_show` | `company`; list accepts optional CLI filters in snake_case, including `direction`, `limit` (0 to 4294967295 rows or `-1` for every match; default 50), `offset`, `count`, `include_reversed`, `include_recategorized`, and repeated `meta` filters; show accepts `id` |
 | `payroll_preview` | Preview aggregate payroll and return a reviewed import digest |
 | `payroll_import` | Post or propose the exact reviewed aggregate payroll journal |
 | `payroll_show` | Read the payroll liabilities and their reconciled withdrawals |
@@ -931,6 +931,7 @@ bk --company acme txn list --count   # Count only, no rows
 - `--direction {debit|credit}`: Filter entry direction
 - `--limit N` (default: 50), `--offset N` (default: 0): Pagination. JSON includes `meta.pagination` with filtered totals and `has_more`; table output signals truncation on stderr unless quiet.
 - `--include-reversed`: Include both sides of reversed pairs in matching rows, counts, and pagination totals. MCP uses `"include_reversed": true`. Both sides are hidden by default.
+- `--include-recategorized`: Let `--account`, `--tax-category`, `--direction` and amount filters match lines that an active recategorization moved away, and the correction's offsetting lines. By default those lines are hidden, so an account listing shows only what the account holds now and a fully drained account lists nothing. Counts and pagination totals follow the same rule. MCP uses `"include_recategorized": true`.
 - `--count`: Return count only
 
 ### `bk txn meta set/unset`
@@ -1044,10 +1045,16 @@ A line on the source account is allowed, which leaves that part in place.
 The command refuses reconciled originals, reversals, pending holds,
 settlements, and investment trades. Use the returned receipt with
 `bk --company acme audit undo RECEIPT` to reverse the new posting in one step.
-Transaction lists show the original and the active adjustment. After undo,
-they hide the adjustment and its mirror by default and continue to show the
-original. Use `--include-reversed` or MCP `"include_reversed": true` to see the
-undone pair.
+Transaction lists show the original and the active adjustment. Filtered by
+the source account, they hide the original while the move stands, along with
+the adjustment's offsetting line; filtered by the destination, they show the
+adjustment. Use `--include-recategorized` or MCP `"include_recategorized": true`
+to list every stored line. `txn show` on the original lists each active move
+in `recategorized` with `entry_id`, `from_account`, `to_account`,
+`correction_id`, `receipt_id` and `date`. After undo, lists hide the
+adjustment and its mirror by default and show the original under its source
+account again. Use `--include-reversed` or MCP `"include_reversed": true` to
+see the undone pair.
 
 ### `bk txn reverse ID`
 
@@ -1448,6 +1455,13 @@ bk --company acme report balance --account 1000 --from 2026-01-01 --to 2026-03-3
 bk --company acme report balance --account 1000 --currency MXN
 ```
 
+`debit_total` and `credit_total` are gross activity. `net_debit_total` and
+`net_credit_total` remove reversed pairs and active recategorization moves
+whose lines all fall in the period, so a drained suspense account shows zero
+net activity. A correction with one side outside the period stays counted, and
+the net balance always equals the gross balance. The table prints the net
+totals below the balance.
+
 ### `bk group-report income-statement` and `bk group-report balance-sheet`
 
 Use this report to review companies together when they share a ledger and
@@ -1604,6 +1618,12 @@ bk --company acme --format csv report ledger --account 1000
   statement stays consistent; the table prints the active filter and JSON lists
   it in `metadata_filters`. Without `--account`, only accounts with matching
   activity are listed.
+
+JSON adds `net_total_debits` and `net_total_credits` beside `total_debits` and
+`total_credits` for each account, and the table adds a "Net of corrections"
+row. Net totals remove reversed pairs and active recategorization moves whose
+lines on the account all appear in the statement, so they never change the
+closing balance. CSV output is unchanged.
 
 **CSV:** one flat row per statement line. Columns: `account_code`,
 `account_name`, `account_type`, `currency`, `row_type`, `date`,

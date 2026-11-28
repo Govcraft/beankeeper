@@ -541,8 +541,9 @@ fn account_statement(
 ///
 /// `data` is the [`LedgerReport`]: `currency`, `from`, `to`, and `accounts`,
 /// each with `code`, `name`, `type`, `normal_balance`, `opening_balance`,
-/// `entries[]`, `total_debits`, `total_credits`, `closing_balance`. All
-/// amounts are integers in minor units.
+/// `entries[]`, `total_debits`, `total_credits`, `net_total_debits`,
+/// `net_total_credits`, `closing_balance`. All amounts are integers in minor
+/// units.
 ///
 /// # Errors
 ///
