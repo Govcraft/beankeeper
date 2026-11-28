@@ -382,6 +382,7 @@ pub(crate) struct TxnBulkRecategorize {
     pub meta: Vec<String>,
     /// Exact entry tax category to match.
     pub tax_category: Option<String>,
+    #[serde(default)]
     #[schemars(schema_with = "optional_direction_schema")]
     pub direction: Option<DebitOrCredit>,
     /// Validate the batch and return the matched count, totals and a sample without writing.
@@ -431,6 +432,7 @@ pub(crate) struct TxnBulkAssociate {
     pub meta: Vec<String>,
     /// Exact entry tax category to match.
     pub tax_category: Option<String>,
+    #[serde(default)]
     #[schemars(schema_with = "optional_direction_schema")]
     pub direction: Option<DebitOrCredit>,
     /// Validate the batch and return the matched count, totals and a sample without writing.
@@ -471,6 +473,7 @@ pub(crate) struct TxnBulkAttribute {
     pub meta: Vec<String>,
     /// Exact entry tax category to match.
     pub tax_category: Option<String>,
+    #[serde(default)]
     #[schemars(schema_with = "optional_direction_schema")]
     pub direction: Option<DebitOrCredit>,
     /// Validate the batch and return the matched count, totals and a sample without writing.

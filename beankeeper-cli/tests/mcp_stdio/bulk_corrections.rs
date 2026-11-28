@@ -546,6 +546,15 @@ fn bulk_tools_stay_out_of_read_only_discovery() -> TestResult {
     let names = tool_names(&catalog)?;
     for tool in BULK_TOOLS {
         assert!(names.contains(tool), "{tool}");
+        let schema = catalog["result"]["tools"]
+            .as_array()
+            .and_then(|tools| tools.iter().find(|listed| listed["name"] == tool))
+            .map(|listed| &listed["inputSchema"])
+            .ok_or(tool)?;
+        let required = schema["required"].as_array().ok_or("missing required")?;
+        assert!(!required.contains(&json!("direction")), "{tool}");
+        assert!(!required.contains(&json!("dry_run")), "{tool}");
+        assert!(required.contains(&json!("company")), "{tool}");
     }
     Ok(())
 }
