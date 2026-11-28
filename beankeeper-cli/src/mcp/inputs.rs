@@ -1949,10 +1949,45 @@ pub(crate) struct ProjectApprovalInput {
 #[serde(deny_unknown_fields)]
 pub(crate) struct ProjectSplitInput {
     pub company: Company,
-    pub entry: EntryId,
+    /// Journal entry ID. With account, it chooses among repeated lines of the account.
+    pub entry: Option<EntryId>,
+    /// Transaction containing the line. Supply at most one of `transaction_id` or reference, with account.
+    pub transaction_id: Option<TransactionId>,
+    /// Reference of the transaction containing the line.
+    pub reference: Option<Reference>,
+    /// Account of the line. If it occurs more than once, also supply entry.
+    pub account: Option<Account>,
     pub date: Date,
-    #[serde(deserialize_with = "deserialize_structured")]
-    pub splits: Vec<crate::db::projects::SplitInput>,
+    /// Attribute the full line amount to this project. Use instead of splits.
+    pub project: Option<crate::db::projects::ProjectId>,
+    /// Billable state of the project share. Defaults to internal.
+    pub billable: Option<crate::db::projects::BillableState>,
+    /// Exact shares with a decimal amount in major units. The deprecated `amount_minor` is still accepted.
+    #[serde(default, deserialize_with = "deserialize_structured")]
+    pub splits: Option<Vec<crate::db::projects::SplitRequest>>,
+}
+
+impl From<ProjectSplitInput> for crate::commands::project::ProjectRequest {
+    fn from(input: ProjectSplitInput) -> Self {
+        use crate::commands::project::{ProjectCommand, SplitAllocation, SplitLine, Splits};
+        Self::new(
+            input.company.into_inner(),
+            ProjectCommand::Split {
+                line: SplitLine {
+                    entry: input.entry,
+                    transaction_id: input.transaction_id,
+                    reference: input.reference.map(Text::into_inner),
+                    account: input.account.map(Text::into_inner),
+                },
+                date: input.date.into_inner().date().into(),
+                allocation: SplitAllocation {
+                    project: input.project,
+                    billable: input.billable,
+                    splits: input.splits.map(Splits),
+                },
+            },
+        )
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]

@@ -84,10 +84,29 @@ impl Serialize for ReviewProposal {
     }
 }
 
+/// A stored line returned with a posting, for later project attribution.
+#[derive(Serialize)]
+pub(super) struct PostedEntry {
+    id: EntryId,
+    account_code: String,
+    direction: beankeeper::types::DebitOrCredit,
+}
+
+impl From<EntryRow> for PostedEntry {
+    fn from(row: EntryRow) -> Self {
+        Self {
+            id: row.id,
+            account_code: row.account_code,
+            direction: row.direction,
+        }
+    }
+}
+
 pub(super) enum TxnData {
     Posted {
         outcome: PostingOutcome,
         status: EntryStatus,
+        entries: Vec<PostedEntry>,
     },
     Settled(SettlementOutcome),
     Proposed(ProposalCreation),
@@ -174,16 +193,20 @@ impl Serialize for TxnResponse {
             TxnData::Posted {
                 outcome: PostingOutcome::Posted(result),
                 status,
+                entries,
             } => {
                 #[derive(Serialize)]
-                struct PostingJson<T> {
+                struct PostingJson<'a, T> {
                     #[serde(flatten)]
                     result: T,
                     status: EntryStatus,
+                    #[serde(skip_serializing_if = "<[PostedEntry]>::is_empty")]
+                    entries: &'a [PostedEntry],
                 }
                 PostingJson {
                     result: json::post_result_payload(*result),
                     status: *status,
+                    entries,
                 }
                 .serialize(serializer)
             }
@@ -416,7 +439,9 @@ impl TxnResponse {
 
     fn describe(&self, format: OutputFormat) {
         match &self.data {
-            TxnData::Posted { outcome, status } => describe_posting(outcome, *status),
+            TxnData::Posted {
+                outcome, status, ..
+            } => describe_posting(outcome, *status),
             TxnData::Settled(SettlementOutcome::Posted(result)) => {
                 eprintln!(
                     "Hold #{} settled as transaction #{}. The posted amount differs by {}.",
