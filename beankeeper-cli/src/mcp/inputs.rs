@@ -22,6 +22,7 @@ use crate::commands::{
     txn_clear::StatementAmount,
     txn_import::{CsvMapping, InputTransaction, MAX_JOURNAL_BATCH},
 };
+use crate::db::audit::recategorize::{MAX_SPLIT_LINES, SplitAmount};
 use crate::db::audit::receipts::{AuditCursor, ReceiptContinuation, ReceiptId, ReceiptPageLimit};
 use crate::db::audit::setup::{
     Generation,
@@ -333,20 +334,40 @@ pub(crate) struct TxnRecategorize {
     pub id: Option<TransactionId>,
     /// Reference of the original transaction.
     pub reference: Option<Reference>,
-    /// Active account to receive the selected line.
-    pub to_account: Account,
+    /// Active account to receive the selected line. Supply exactly one of `to_account` or `split`.
+    pub to_account: Option<Account>,
+    /// Destination lines that replace the selected line, as an alternative to `to_account`.
+    /// Amounts are on the source line's side; a negative amount posts on the opposite side.
+    /// The amounts must total the source line.
+    #[serde(default, deserialize_with = "deserialize_structured")]
+    #[schemars(length(min = 2, max = MAX_SPLIT_LINES))]
+    pub split: Vec<RecategorizeSplitLine>,
     /// Source account. If it occurs more than once, provide `entry_id` as well.
     pub from_account: Option<Account>,
     /// ID of the original entry to move.
     pub entry_id: Option<EntryId>,
     /// YYYY-MM-DD, on or after the original date, which is the default.
     pub date: Option<Date>,
-    /// Tax category for the destination line. Defaults to the source line's category.
+    /// Tax category for the `to_account` line. Defaults to the source line's category.
     pub tax_category: Option<String>,
     pub description: Option<String>,
     /// Idempotency reference for the new posting. Use `on_conflict` "skip" for an exact retry.
     pub posting_reference: Option<Reference>,
     pub on_conflict: Option<OnConflictArg>,
+}
+
+/// One destination line of a split recategorization.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RecategorizeSplitLine {
+    pub account: Account,
+    /// Nonzero decimal in major units on the source line's side, for example "100.00".
+    /// A negative amount such as "-2.90" posts on the opposite side.
+    pub amount: Text<SplitAmount>,
+    /// Tax category for this line. Defaults to the account's default category.
+    pub tax_category: Option<String>,
+    /// Line memo. Defaults to the source line's memo.
+    pub memo: Option<String>,
 }
 
 /// Exactly one way to identify the original authorization.
