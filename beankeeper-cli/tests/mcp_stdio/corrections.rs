@@ -18,6 +18,9 @@ use super::{
     proposal_identity, tool_names,
 };
 
+#[path = "recategorize_split.rs"]
+mod recategorize_split;
+
 struct Fixture {
     _dir: TempDir,
     path: PathBuf,
