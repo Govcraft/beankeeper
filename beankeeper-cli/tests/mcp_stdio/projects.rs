@@ -137,6 +137,44 @@ fn import_with_project(project: &Value) -> Value {
     }]})
 }
 
+/// The ambiguity error is identical through MCP and the CLI.
+fn assert_ambiguous_like_cli(
+    client: &mut Client,
+    path: &Path,
+    selection: &Value,
+    lines: &[Value],
+) -> TestResult {
+    let ambiguous = client.call("project_split", selection)?;
+    assert_eq!(ambiguous["result"]["isError"], true, "{ambiguous}");
+    let error = payload(&ambiguous)?;
+    assert_eq!(error["code"], "AMBIGUOUS_ENTRY", "{error}");
+    assert_eq!(error["details"]["entry_ids"], json!(lines));
+    let project_text = selection["project"].as_str().ok_or("project without ID")?;
+    let cli = bk(path)?
+        .args([
+            "--company",
+            "acme",
+            "--json",
+            "project",
+            "split",
+            "--reference",
+            "SALE-1",
+            "--account",
+            "4000",
+            "--date",
+            "2026-01-02",
+            "--project",
+            project_text,
+        ])
+        .output()?;
+    assert_eq!(cli.status.code(), Some(3));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&cli.stderr)?["error"],
+        error
+    );
+    Ok(())
+}
+
 #[test]
 fn project_split_by_account_and_import_attribution_match_the_cli() -> TestResult {
     let directory = tempdir()?;
@@ -167,34 +205,7 @@ fn project_split_by_account_and_import_attribution_match_the_cli() -> TestResult
     let selection = json!({
         "company":"acme","reference":"SALE-1","account":"4000","date":"2026-01-02","project":project,
     });
-    let ambiguous = client.call("project_split", &selection)?;
-    assert_eq!(ambiguous["result"]["isError"], true, "{ambiguous}");
-    let error = payload(&ambiguous)?;
-    assert_eq!(error["code"], "AMBIGUOUS_ENTRY", "{error}");
-    assert_eq!(error["details"]["entry_ids"], json!(lines));
-    let project_text = project.as_str().ok_or("project without ID")?;
-    let cli = bk(&path)?
-        .args([
-            "--company",
-            "acme",
-            "--json",
-            "project",
-            "split",
-            "--reference",
-            "SALE-1",
-            "--account",
-            "4000",
-            "--date",
-            "2026-01-02",
-            "--project",
-            project_text,
-        ])
-        .output()?;
-    assert_eq!(cli.status.code(), Some(3));
-    assert_eq!(
-        serde_json::from_slice::<Value>(&cli.stderr)?["error"],
-        error
-    );
+    assert_ambiguous_like_cli(&mut client, &path, &selection, &lines)?;
 
     let mut chosen = selection.clone();
     chosen["entry"] = lines[1].clone();

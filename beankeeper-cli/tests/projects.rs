@@ -523,7 +523,23 @@ fn split_selects_lines_by_transaction_and_account_in_major_units() -> TestResult
     assert_eq!(split["distribution"]["entry_id"].to_string(), lines[1]);
     assert_eq!(split["distribution"]["splits"][0]["amount_minor"], 1050);
     assert_eq!(split["distribution"]["unallocated_minor"], 2925);
+    assert_split_rejections(&books, &transaction, &lines[0], &oak, &pine)?;
 
+    let report = books.report()?;
+    assert_eq!(row(&report, &oak)?["expense_minor"], 10_000);
+    assert_eq!(row(&report, &oak)?["unbilled_expense_minor"], 10_000);
+    assert_eq!(row(&report, &pine)?["expense_minor"], 1050);
+    books.data(&["verify"])?;
+    Ok(())
+}
+
+fn assert_split_rejections(
+    books: &Books,
+    transaction: &str,
+    entry: &str,
+    oak: &str,
+    pine: &str,
+) -> TestResult {
     for (shares, message) in [
         (
             json!([{"project":pine,"amount":"1.005"}]),
@@ -538,7 +554,7 @@ fn split_selects_lines_by_transaction_and_account_in_major_units() -> TestResult
         let (code, error) = books.failure(&[
             "project",
             "split",
-            &lines[0],
+            entry,
             "--date",
             "2026-01-04",
             "--splits",
@@ -556,13 +572,13 @@ fn split_selects_lines_by_transaction_and_account_in_major_units() -> TestResult
         "project",
         "split",
         "--transaction-id",
-        &transaction,
+        transaction,
         "--account",
         "4000",
         "--date",
         "2026-01-04",
         "--project",
-        &oak,
+        oak,
     ])?;
     assert_eq!((code, &error["code"]), (5, &json!("NOT_FOUND")), "{error}");
     let (code, error) = books.failure(&[
@@ -573,15 +589,9 @@ fn split_selects_lines_by_transaction_and_account_in_major_units() -> TestResult
         "--date",
         "2026-01-04",
         "--project",
-        &oak,
+        oak,
     ])?;
     assert_eq!((code, &error["code"]), (3, &json!("VALIDATION")), "{error}");
-
-    let report = books.report()?;
-    assert_eq!(row(&report, &oak)?["expense_minor"], 10_000);
-    assert_eq!(row(&report, &oak)?["unbilled_expense_minor"], 10_000);
-    assert_eq!(row(&report, &pine)?["expense_minor"], 1050);
-    books.data(&["verify"])?;
     Ok(())
 }
 
