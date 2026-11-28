@@ -6,6 +6,12 @@ releases use `beankeeper-cli-vX.Y.Z`; library releases have independent versions
 
 ## [Unreleased]
 
+### Fixed
+
+- Publish the MCP `report` `kind` and `txn_clear` `target` fields as required top-level properties so clients that ignore `oneOf` can choose a variant. (#382)
+- Stop marking the optional MCP `txn_list` `direction` filter as required. (#382)
+- Describe the MCP `txn_list` `limit` bounds and default instead of storage-engine behavior. (#382)
+
 ## [0.43.0] - 2026-11-28
 
 This release advances the ledger schema to v55. It adds reviewed statements,

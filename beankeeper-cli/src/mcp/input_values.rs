@@ -326,10 +326,31 @@ impl JsonSchema for Month {
     }
 }
 
-/// Page size. `SQLite` treats negative limits as unlimited.
-#[derive(Debug, Deserialize, JsonSchema)]
+/// Transaction page size: a row count, or -1 for every match.
+#[derive(Debug, Deserialize)]
 #[serde(transparent)]
 pub(crate) struct PageLimit(i64);
+
+impl JsonSchema for PageLimit {
+    fn schema_name() -> Cow<'static, str> {
+        "PageLimit".into()
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        let all = crate::cli::TxnPageLimit::All.sql_limit();
+        let default = crate::cli::TxnPageLimit::default().sql_limit();
+        let max = u32::MAX;
+        json_schema!({
+            "type": "integer",
+            "minimum": all,
+            "maximum": max,
+            "default": default,
+            "description": format!(
+                "Page size: 0 to {max} transactions, or {all} for every match. Defaults to {default}."
+            )
+        })
+    }
+}
 
 impl PageLimit {
     pub(crate) fn get(&self) -> i64 {
