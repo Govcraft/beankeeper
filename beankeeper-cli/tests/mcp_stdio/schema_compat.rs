@@ -5,6 +5,7 @@ use super::{
 use assert_cmd::prelude::*;
 use beankeeper_cli::db::Db;
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::error::Error;
 
 #[test]
@@ -72,6 +73,193 @@ fn tools_list_inlines_structured_input_schemas() -> TestResult {
         })
     );
     Ok(())
+}
+
+#[test]
+fn tools_list_publishes_optional_fields_and_union_tags() -> TestResult {
+    let dir = tempdir()?;
+    let path = dir.path().join("books.db");
+    super::seed(&path)?;
+    let mut command = bk(&path)?;
+    command.args(["mcp", "serve"]);
+    let mut client = Client::spawn(command)?;
+    client.initialize()?;
+    let listed = client.request("tools/list", &json!({}))?;
+    let tools = listed["result"]["tools"]
+        .as_array()
+        .ok_or("missing tools")?;
+
+    let mut violations = Vec::new();
+    for tool in tools {
+        let name = tool["name"].as_str().ok_or("missing tool name")?;
+        nullable_required(name, &tool["inputSchema"], &mut violations);
+        unpublished_union_tags(name, &tool["inputSchema"], &mut violations);
+    }
+    assert!(violations.is_empty(), "{violations:#?}");
+
+    let tool = |name: &str| {
+        tools
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .ok_or_else(|| format!("missing {name}"))
+    };
+    let report = tool("report")?;
+    let schema = &report["inputSchema"];
+    assert_eq!(schema["required"], json!(["company", "kind"]), "{schema}");
+    let kinds: BTreeSet<String> = schema["properties"]["kind"]["enum"]
+        .as_array()
+        .ok_or("missing top-level report kinds")?
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(kinds, super::cli_report_kinds()?);
+    assert_eq!(schema["properties"]["kind"]["type"], "string");
+    let branches = schema["oneOf"].as_array().ok_or("missing report branches")?;
+    assert_eq!(branches.len(), kinds.len());
+    let description = report["description"].as_str().ok_or("missing text")?;
+    assert!(description.contains("Set kind to"), "{description}");
+
+    let list = &tool("txn_list")?["inputSchema"];
+    assert_eq!(list["required"], json!(["company"]), "{list}");
+    assert_eq!(
+        list["properties"]["direction"]["enum"],
+        json!(["debit", "credit", null])
+    );
+    let limit = &list["properties"]["limit"];
+    assert_eq!(
+        json!({
+            "minimum": limit["minimum"],
+            "maximum": limit["maximum"],
+            "default": limit["default"],
+        }),
+        json!({"minimum": -1, "maximum": u32::MAX, "default": 50})
+    );
+    let text = limit["description"].as_str().ok_or("missing limit text")?;
+    assert!(!text.contains("SQLite"), "{text}");
+    for contract in ["-1", "50", &u32::MAX.to_string()] {
+        assert!(text.contains(contract), "{text}");
+    }
+
+    let clear = &tool("txn_clear")?["inputSchema"];
+    assert_eq!(
+        clear["properties"]["target"]["enum"],
+        json!(["entry", "reference", "batch"])
+    );
+    assert_eq!(clear["required"], json!(["target"]), "{clear}");
+
+    let listed = client.success("txn_list", &json!({"company":"acme", "limit":-1}))?;
+    assert!(listed.is_array(), "{listed}");
+    let rejected = client.call("txn_list", &json!({"company":"acme", "limit":-2}))?;
+    assert_eq!(rejected["result"]["isError"], true, "{rejected}");
+    assert!(rejected.to_string().contains("-1 for all matches"), "{rejected}");
+    Ok(())
+}
+
+/// Report required properties that also accept null, which marks an
+/// optional field that strict clients would be forced to send.
+fn nullable_required(tool: &str, schema: &Value, violations: &mut Vec<String>) {
+    let Some(object) = schema.as_object() else {
+        return;
+    };
+    let properties = object.get("properties").and_then(Value::as_object);
+    for required in object
+        .get("required")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        if properties
+            .and_then(|properties| properties.get(required))
+            .is_some_and(admits_null)
+        {
+            violations.push(format!("{tool}: optional `{required}` is required"));
+        }
+    }
+    for child in child_schemas(object) {
+        nullable_required(tool, child, violations);
+    }
+}
+
+/// Report a top-level tagged union whose discriminator is only visible
+/// inside its branches.
+fn unpublished_union_tags(tool: &str, schema: &Value, violations: &mut Vec<String>) {
+    let Some(branches) = schema.get("oneOf").and_then(Value::as_array) else {
+        return;
+    };
+    let Some(first) = branches.first() else {
+        return;
+    };
+    let tags = first
+        .get("properties")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter(|(_, property)| property.get("const").is_some())
+        .map(|(tag, _)| tag)
+        .filter(|tag| {
+            branches
+                .iter()
+                .all(|branch| branch["properties"][tag.as_str()].get("const").is_some())
+        });
+    for tag in tags {
+        let expected: Vec<&Value> = branches
+            .iter()
+            .map(|branch| &branch["properties"][tag.as_str()]["const"])
+            .collect();
+        let published: Vec<&Value> = schema["properties"][tag.as_str()]["enum"]
+            .as_array()
+            .map(|values| values.iter().collect())
+            .unwrap_or_default();
+        if published != expected {
+            violations.push(format!("{tool}: `{tag}` enum is not published at top level"));
+        }
+        let required = schema["required"]
+            .as_array()
+            .is_some_and(|required| required.iter().any(|name| name == tag.as_str()));
+        if !required {
+            violations.push(format!("{tool}: `{tag}` is not required at top level"));
+        }
+    }
+}
+
+fn admits_null(schema: &Value) -> bool {
+    let types = &schema["type"];
+    types == "null"
+        || types
+            .as_array()
+            .is_some_and(|types| types.iter().any(|kind| kind == "null"))
+        || schema["enum"]
+            .as_array()
+            .is_some_and(|values| values.iter().any(Value::is_null))
+        || ["anyOf", "oneOf"].iter().any(|keyword| {
+            schema[*keyword]
+                .as_array()
+                .is_some_and(|branches| branches.iter().any(admits_null))
+        })
+}
+
+fn child_schemas(schema: &serde_json::Map<String, Value>) -> Vec<&Value> {
+    let mut children: Vec<&Value> = schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(serde_json::Map::values)
+        .collect();
+    for keyword in ["items", "additionalProperties", "not", "if", "then", "else"] {
+        children.extend(schema.get(keyword));
+    }
+    for keyword in ["oneOf", "anyOf", "allOf", "prefixItems"] {
+        children.extend(
+            schema
+                .get(keyword)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten(),
+        );
+    }
+    children
 }
 
 fn assert_inline_schema(tool: &str, schema: &Value) {
