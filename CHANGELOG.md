@@ -6,6 +6,10 @@ releases use `beankeeper-cli-vX.Y.Z`; library releases have independent versions
 
 ## [Unreleased]
 
+### Added
+
+- Attribute a posted line to projects by transaction ID or reference plus account, with decimal major-unit amounts or one project for the full line. Set `project` on `txn_import` journal entries to record splits in the same batch. `txn post` and `txn import` results now list entry IDs. An ambiguous account returns `AMBIGUOUS_ENTRY` with the candidate entry IDs, and `amount_minor` remains accepted. ([#380](https://github.com/Govcraft/beankeeper/issues/380))
+
 ### Fixed
 
 - Publish the MCP `report` `kind` and `txn_clear` `target` fields as required top-level properties so clients that ignore `oneOf` can choose a variant. (#382)
