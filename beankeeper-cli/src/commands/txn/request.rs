@@ -51,6 +51,8 @@ pub enum TxnRequest {
     Reverse(CompanySlug, ReverseRequest),
     /// Move one immutable line to another account with a new audited posting.
     Recategorize(CompanySlug, Recategorization),
+    /// Correct every line matched by a selector in one audited batch.
+    Bulk(CompanySlug, super::bulk::BulkTxnRequest),
     /// Replace a pending hold with its actual posted charge.
     SettleHold(CompanySlug, SettlementRequest),
     /// Read or count transactions under a shared set of filters.
@@ -79,6 +81,7 @@ impl TxnRequest {
             Self::Reject(..) => Operation::TxnReject,
             Self::Reverse(..) => Operation::TxnReverse,
             Self::Recategorize(..) => Operation::TxnRecategorize,
+            Self::Bulk(_, request) => request.operation(),
             Self::SettleHold(..) => Operation::TxnSettleHold,
             Self::List(..) => Operation::TxnList,
             Self::Show(..) => Operation::TxnShow,
@@ -98,6 +101,7 @@ impl TxnRequest {
             | Self::Reject(company, ..)
             | Self::Reverse(company, _)
             | Self::Recategorize(company, _)
+            | Self::Bulk(company, _)
             | Self::SettleHold(company, _)
             | Self::List(company, _)
             | Self::Show(company, _)
@@ -172,6 +176,7 @@ impl TxnRequest {
                     }
                 }
             }
+            Self::Bulk(company, request) => request.execute(db, actor, &company)?,
             Self::SettleHold(company, request) => {
                 TxnData::Settled(PostingGrant::with_db(db, actor, |grant| match grant {
                     PostingGrant::Direct(grant) => holds::settle_direct(grant, &company, &request),
@@ -270,6 +275,7 @@ impl TryFrom<(Option<&CompanySlug>, &TxnCommand)> for TxnRequest {
             },
             TxnCommand::Reverse(args) => Ok(Self::Reverse(company, args.try_into()?)),
             TxnCommand::Recategorize(args) => Ok(Self::Recategorize(company, args.try_into()?)),
+            TxnCommand::Bulk(command) => Ok(Self::Bulk(company, command.try_into()?)),
             TxnCommand::SettleHold(args) => Ok(Self::SettleHold(company, args.try_into()?)),
             TxnCommand::List(args) => Ok(Self::List(company, args.try_into()?)),
             TxnCommand::Show { id } => Ok(Self::Show(company, *id)),
@@ -525,7 +531,7 @@ impl From<[Option<super::MajorAmount>; 3]> for AmountBounds {
 }
 
 impl AmountBounds {
-    fn filter(
+    pub(super) fn filter(
         &self,
         reader: crate::db::connection::ReadConn<'_>,
         company: &CompanySlug,

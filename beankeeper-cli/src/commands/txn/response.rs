@@ -15,6 +15,7 @@ use crate::db::{
     audit::{
         MetadataResult,
         account_rename::RenameProposal,
+        bulk::BulkOutcome,
         corrections::{AppliedReversal, CorrectionProposal, PendingCorrection},
         recategorize,
         receipts::{ReceiptId, desktop_receipt_path},
@@ -99,6 +100,7 @@ pub(super) enum TxnData {
         result: AppliedReversal,
     },
     Recategorized(recategorize::Applied),
+    Bulk(BulkOutcome),
     List(ListPage),
     Count(i64),
     Details(Box<TransactionDetails>),
@@ -244,6 +246,23 @@ impl Serialize for TxnResponse {
                     .map(|company| result.desktop_path(company)),
             }
             .serialize(serializer),
+            TxnData::Bulk(outcome) => {
+                #[derive(Serialize)]
+                struct BulkJson<'a> {
+                    #[serde(flatten)]
+                    outcome: &'a BulkOutcome,
+                    desktop_path: Option<String>,
+                }
+                BulkJson {
+                    outcome,
+                    desktop_path: self
+                        .company
+                        .as_ref()
+                        .zip(outcome.receipt())
+                        .map(|(company, receipt)| desktop_receipt_path(company, receipt)),
+                }
+                .serialize(serializer)
+            }
             TxnData::List(list) => list.serialize(serializer),
             TxnData::Count(count) => json::count_data(*count).serialize(serializer),
             TxnData::Details(details) => [details.as_ref()].serialize(serializer),
@@ -410,6 +429,11 @@ impl TxnResponse {
             | TxnData::Metadata(_)
             | TxnData::Clear(_)
             | TxnData::Reconciled(_) => {}
+            TxnData::Bulk(outcome) => {
+                let data = serde_json::to_string_pretty(outcome)
+                    .map_err(|error| CliError::General(error.to_string()))?;
+                writeln!(out, "{data}")?;
+            }
         }
         Ok(())
     }
@@ -432,6 +456,7 @@ impl TxnResponse {
                     result.receipt()
                 );
             }
+            TxnData::Bulk(outcome) => eprintln!("{}", outcome.summary()),
             TxnData::Reversed { id, result } => match result.result() {
                 PostResult::Created(reversal_id) => {
                     eprintln!("[ok] transaction #{id} reversed by #{reversal_id}");

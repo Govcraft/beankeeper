@@ -2005,6 +2005,10 @@ EXAMPLES:\n  \
     )]
     Recategorize(TxnRecategorizeArgs),
 
+    /// Correct many matched lines in one audited batch, with a dry run first.
+    #[command(subcommand)]
+    Bulk(TxnBulkCommand),
+
     /// Settle a pending card hold with the actual amount from the bank.
     SettleHold(TxnSettleHoldArgs),
 
@@ -2331,6 +2335,141 @@ pub struct TxnRecategorizeArgs {
     /// How to handle an existing posting reference.
     #[arg(long, value_enum)]
     pub on_conflict: Option<OnConflictArg>,
+}
+
+/// Bulk corrections that select lines with the `txn list` filters.
+#[derive(Subcommand, Debug)]
+pub enum TxnBulkCommand {
+    /// Move every matched line from --account to another account under one receipt.
+    #[command(
+        after_help = "EXAMPLES:\n  bk --company acme txn bulk recategorize --account 6000 -d \"AWS\" --to-account 6100 --dry-run\n  bk --company acme txn bulk recategorize --account 6000 -d \"AWS\" --to-account 6100 --posting-reference FIX-AWS\n\nUndo the returned receipt to reverse the whole batch. Retry with the same\n--posting-reference and --on-conflict skip to return the recorded batch."
+    )]
+    Recategorize(TxnBulkRecategorizeArgs),
+    /// Link every matched transaction to one customer or vendor.
+    Associate(TxnBulkAssociateArgs),
+    /// Attribute every matched entry on --account in full to one project.
+    Attribute(TxnBulkAttributeArgs),
+}
+
+impl TxnBulkCommand {
+    /// The shared operation for authorization and response metadata.
+    #[must_use]
+    pub const fn operation(&self) -> crate::operation::Operation {
+        match self {
+            Self::Recategorize(_) => crate::operation::Operation::TxnBulkRecategorize,
+            Self::Associate(_) => crate::operation::Operation::TxnBulkAssociate,
+            Self::Attribute(_) => crate::operation::Operation::TxnBulkAttribute,
+        }
+    }
+}
+
+/// The `txn list` filters that select lines for a bulk correction.
+#[derive(Args, Debug)]
+pub struct TxnBulkFilterArgs {
+    /// Start date (inclusive).
+    #[arg(long)]
+    pub from: Option<chrono::NaiveDate>,
+    /// End date (inclusive).
+    #[arg(long)]
+    pub to: Option<chrono::NaiveDate>,
+    /// Search by description (substring, case-insensitive).
+    #[arg(short = 'd', long)]
+    pub description: Option<String>,
+    /// Minimum entry amount (exclusive, in major units e.g. dollars).
+    #[arg(long)]
+    pub amount_gt: Option<String>,
+    /// Maximum entry amount (exclusive, in major units e.g. dollars).
+    #[arg(long)]
+    pub amount_lt: Option<String>,
+    /// Exact entry amount (in major units e.g. dollars).
+    #[arg(long)]
+    pub amount_eq: Option<String>,
+    /// Filter by currency code. Required for amount filters when the company has multiple currencies.
+    #[arg(long)]
+    pub currency: Option<Currency>,
+    /// Filter by the original transaction's reference.
+    #[arg(long)]
+    pub reference: Option<String>,
+    /// Search in metadata field (substring, case-insensitive).
+    #[arg(long)]
+    pub metadata: Option<String>,
+    /// Exact match on a top-level metadata key, as `KEY=VALUE` (repeatable, AND-ed).
+    #[arg(
+        long = "filter-metadata",
+        visible_alias = "meta",
+        value_name = "KEY=VALUE",
+        num_args = 1
+    )]
+    pub meta: Vec<String>,
+    /// Filter by tax category on entries.
+    #[arg(long)]
+    pub tax_category: Option<String>,
+    /// Filter entries by direction.
+    #[arg(long, value_parser = direction_parser())]
+    pub direction: Option<DebitOrCredit>,
+    /// Validate the batch and report the matched count, totals and a sample without writing.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+/// Arguments accepted by `bk txn bulk recategorize`.
+#[derive(Args, Debug)]
+pub struct TxnBulkRecategorizeArgs {
+    /// Source account. Selects the line to move in each matched transaction.
+    #[arg(long)]
+    pub account: AccountCode,
+    /// Account to receive each matched line.
+    #[arg(long)]
+    pub to_account: AccountCode,
+    #[command(flatten)]
+    pub filter: TxnBulkFilterArgs,
+    /// Posting date (YYYY-MM-DD). Defaults to each source transaction's date.
+    #[arg(long)]
+    pub date: Option<CalendarDateArg>,
+    /// Tax category for each destination line. Defaults to each source line's category.
+    #[arg(long)]
+    pub to_tax_category: Option<String>,
+    /// Description for each correcting posting.
+    #[arg(long)]
+    pub posting_description: Option<String>,
+    /// Idempotency reference for the batch.
+    #[arg(long)]
+    pub posting_reference: Option<crate::commands::reference::TransactionReference>,
+    /// How to handle an existing batch reference.
+    #[arg(long, value_enum)]
+    pub on_conflict: Option<OnConflictArg>,
+}
+
+/// Arguments accepted by `bk txn bulk associate`.
+#[derive(Args, Debug)]
+pub struct TxnBulkAssociateArgs {
+    /// Customer or vendor ID to link.
+    #[arg(long)]
+    pub counterparty: crate::db::counterparties::CounterpartyId,
+    /// Optional entry account that matched transactions must use.
+    #[arg(long)]
+    pub account: Option<AccountCode>,
+    #[command(flatten)]
+    pub filter: TxnBulkFilterArgs,
+}
+
+/// Arguments accepted by `bk txn bulk attribute`.
+#[derive(Args, Debug)]
+pub struct TxnBulkAttributeArgs {
+    /// Revenue or expense account. Selects the entry to attribute in each matched transaction.
+    #[arg(long)]
+    pub account: AccountCode,
+    /// Project ID to receive the full amount of each entry.
+    #[arg(long)]
+    pub project: crate::db::projects::ProjectId,
+    #[command(flatten)]
+    pub filter: TxnBulkFilterArgs,
+    /// Effective date (YYYY-MM-DD). Defaults to each entry's transaction date.
+    #[arg(long)]
+    pub date: Option<CalendarDateArg>,
+    /// Mark each split billable to the project's customer.
+    #[arg(long, value_enum, default_value_t)]
+    pub billable: crate::db::projects::BillableState,
 }
 
 /// Arguments accepted by `bk txn settle-hold`.

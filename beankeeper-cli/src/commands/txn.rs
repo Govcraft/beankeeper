@@ -1,3 +1,4 @@
+mod bulk;
 mod mcp;
 mod request;
 mod response;

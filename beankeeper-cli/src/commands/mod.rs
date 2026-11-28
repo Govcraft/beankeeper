@@ -160,6 +160,7 @@ pub fn operation(cmd: &Command) -> Operation {
             TxnCommand::Link { .. } => Operation::TxnLink,
             TxnCommand::Reverse(_) => Operation::TxnReverse,
             TxnCommand::Recategorize(_) => Operation::TxnRecategorize,
+            TxnCommand::Bulk(command) => command.operation(),
             TxnCommand::SettleHold(_) => Operation::TxnSettleHold,
             TxnCommand::Import(_) => Operation::TxnImport,
             TxnCommand::Attach(_) => Operation::TxnAttach,
