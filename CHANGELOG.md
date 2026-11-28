@@ -6,6 +6,10 @@ releases use `beankeeper-cli-vX.Y.Z`; library releases have independent versions
 
 ## [Unreleased]
 
+### Added
+
+- Split one posted line across several accounts in a single recategorization with `txn_recategorize` `split` lines or repeated `bk txn recategorize --split`, posting one journal with one receipt that undoes as a unit. ([#383](https://github.com/Govcraft/beankeeper/issues/383))
+
 ### Fixed
 
 - Publish the MCP `report` `kind` and `txn_clear` `target` fields as required top-level properties so clients that ignore `oneOf` can choose a variant. (#382)

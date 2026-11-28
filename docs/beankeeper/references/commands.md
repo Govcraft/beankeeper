@@ -310,7 +310,7 @@ rejected. See the [HTTP client example](../../../README.md#streamable-http) and
 | `txn_approve`, `txn_reject` | `company`, proposal `id`; reject accepts optional `reason`; approval applies a posting or rename atomically, rejection also serves proposer withdrawal |
 | `txn_meta_set`, `txn_meta_unset` | `company`, exactly one of `id` or `reference`; set takes `values: {"status":"pending"}` and accepts legacy `["status=pending"]`; unset takes `keys: ["status"]`. Both return `receipt` and `desktop_path` on changes. |
 | `txn_reverse` | `company`, original transaction `id`; optional `date`, `description`, `reference` |
-| `txn_recategorize` | `company`, exactly one of the original transaction's `id` or `reference`, and `to_account`; optional `from_account`, `entry_id`, `date`, `tax_category`, `description`, `posting_reference`, `on_conflict` |
+| `txn_recategorize` | `company`, exactly one of the original transaction's `id` or `reference`, and exactly one of `to_account` or `split` (2 to 100 lines of `account`, signed decimal `amount`, optional `tax_category` and `memo`); optional `from_account`, `entry_id`, `date`, `tax_category` (with `to_account` only), `description`, `posting_reference`, `on_conflict` |
 | `txn_list`, `txn_show` | `company`; list accepts optional CLI filters in snake_case, including `direction`, `limit` (0 to 4294967295 rows or `-1` for every match; default 50), `offset`, `count`, `include_reversed`, and repeated `meta` filters; show accepts `id` |
 | `payroll_preview` | Preview aggregate payroll and return a reviewed import digest |
 | `payroll_import` | Post or propose the exact reviewed aggregate payroll journal |
@@ -399,7 +399,9 @@ new transaction `id`, `original_id`, `receipt_id`, structured movement data,
 a plain-language summary, and a Desktop receipt path. An exact retry with the
 same `posting_reference` and `on_conflict: "skip"` returns the same IDs with
 `skipped: true`. Use `audit_undo` with `receipt_id` as its `receipt`.
-Propose-only bookkeepers use the existing proposal flow.
+Propose-only bookkeepers use the existing proposal flow. A split result
+replaces `to_account` with `split`, one entry per posted line with its
+`account`, `direction`, minor-unit `amount`, and any `tax_category` or `memo`.
 
 MCP monetary results include the same `_display` companions as CLI JSON.
 `txn_list` and `audit_log` expose pagination in the tool result’s `_meta.pagination`
@@ -1009,6 +1011,24 @@ selected line's amount on its source account and applies the same amount on
 the destination. Use `--tax-category` to override the destination tax
 category. The date defaults to the original transaction date. To correct a
 line again after an undo, choose an open date on or after that undo.
+
+To divide one line across several accounts, repeat
+`--split ACCOUNT:AMOUNT[:TAX_CATEGORY[:MEMO]]` instead of `--to-account`:
+
+```bash
+bk --company acme txn recategorize --reference PAYOUT-0301 \
+  --split 4000:100.00 --split '6100:-2.90::Processor fees' \
+  --split '6150:-12.10::Chargeback' --posting-reference SPLIT-0301
+```
+
+Decimal amounts are on the source line's side. A negative amount posts on
+the opposite side, so a net deposit can be grossed up into revenue less fees
+and chargebacks. The amounts must total the source line exactly, and a split
+needs 2 to 100 lines. Each line takes its own tax category, or the account's
+default, and its own memo, or the source line's memo. `--tax-category` does
+not apply to a split. The split posts one journal that offsets the source
+line and adds every split line, returns one receipt, and undoes as a unit.
+A line on the source account is allowed, which leaves that part in place.
 
 The command refuses reconciled originals, reversals, pending holds,
 settlements, and investment trades. Use the returned receipt with

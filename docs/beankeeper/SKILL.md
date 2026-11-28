@@ -188,6 +188,18 @@ amount and account codes, offer the optional `desktop_path`, and offer
 one-step undo with `audit_undo` and the returned `receipt_id`. For exact
 retries, reuse `posting_reference` and set `on_conflict` to `skip`.
 
+When one bank line combines several things, such as a processor payout that
+nets sales, fees, and chargebacks, split it in the same call: pass `split`
+lines (`account`, decimal `amount`, optional `tax_category` and `memo`)
+instead of `to_account`. On the CLI, repeat
+`--split ACCOUNT:AMOUNT[:TAX_CATEGORY[:MEMO]]`. Amounts are on the source
+line's side. A negative amount posts on the opposite side, so a net deposit
+of 95.00 can become `{"account":"4000","amount":"100.00"}` and
+`{"account":"6100","amount":"-5.00"}`. The amounts must total the source
+line. The split posts one correcting journal with one receipt, and
+`audit_undo` reverses all of its lines together. Do not post separate
+adjusting entries for the rest of the line.
+
 For a card authorization, use `txn_post` with `status: "pending"` or
 `bk txn post --status pending`. Supply one debit and one credit on different
 accounts and use a stable authorization reference. A CSV or OFX/QFX import can
@@ -579,7 +591,7 @@ older binaries. `verify` detects mismatched or missing cutoff state.
 | `bk txn link SOURCE TARGET --kind KIND` | Record a same-book relationship and return a receipt for one-step undo |
 | `bk txn settle-hold` | Replace a card authorization with the actual posted charge and retain its history. |
 | `bk txn reverse ID` | Apply or propose a linked mirror transaction (alias `void`). Reconciled originals cannot be reversed. |
-| `bk txn recategorize` | Move one posted line between accounts and return a receipt for one-step undo. |
+| `bk txn recategorize` | Move one posted line to another account, or split it across several, and return a receipt for one-step undo. |
 | `bk txn show ID` | Display a single transaction with entries, their cleared/remaining amounts and individual clearings |
 | `bk bank-feed connect/disconnect/sync` | Map a Plaid account, disconnect it, or poll it using host credentials. Sync stages activity for review. |
 | `bk bank-feed connections/show/list/review` | Inspect the connection and staged transactions before choosing a match. |
