@@ -684,7 +684,7 @@ fn posting_entry(
 ///
 /// The bounds share one currency by construction. Only the SQL binding
 /// exposes their minor-unit integers.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TransactionValueFilter {
     currency: Currency,
     gt: Option<i64>,
@@ -847,7 +847,7 @@ impl ListTransactionParams<'_> {
 /// Builds the shared FROM/JOIN/WHERE clause for transaction queries.
 ///
 /// Returns `(sql, param_values, next_param_idx)` without ORDER BY, LIMIT, or OFFSET.
-fn build_list_query(
+pub(in crate::db) fn build_list_query(
     company: &Company<'_>,
     params: &ListTransactionParams<'_>,
 ) -> (String, Vec<Box<dyn rusqlite::types::ToSql>>, u32) {

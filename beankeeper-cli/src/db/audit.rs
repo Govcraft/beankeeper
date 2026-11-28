@@ -61,6 +61,7 @@ pub use corrections::{
     list as list_corrections, reject as reject_correction,
 };
 pub mod recategorize;
+pub mod bulk;
 pub use account_rename::DuplicateAccountName;
 pub(super) mod catalog;
 pub(crate) mod contractor_tax;

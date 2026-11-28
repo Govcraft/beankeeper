@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use super::{
     Actor, AuditAction, AuditChange, AuditEntity, Company, ReadConn, ReversalSource,
     ReverseTransactionParams,
+    bulk::{BulkKind, BulkOutcome, BulkRequest},
     grant::{
         AgentUndo, Approve, CorrectionApprove, CorrectionPropose, Granted, OwnerUndo, PostingGrant,
         ResolveProposal, Reverse,
@@ -99,12 +100,16 @@ enum Correction {
     Undo { receipt: ReceiptId },
     Bookkeeping { change: Bookkeeping },
     Reconciliation { change: Box<ReconciliationChange> },
+    Bulk { request: Box<BulkRequest> },
 }
 
 impl Correction {
     fn same_intent(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Recategorize(left), Self::Recategorize(right)) => left.same_intent(right),
+            (Self::Bulk { request: left }, Self::Bulk { request: right }) => {
+                left.same_intent(right)
+            }
             _ => self == other,
         }
     }
@@ -223,6 +228,59 @@ pub(crate) fn recategorize(
     })
 }
 
+pub(crate) enum BulkSubmission {
+    Applied(BulkOutcome),
+    Proposed(PendingCorrection),
+}
+
+/// Submit a bulk correction under the actor's posting policy.
+///
+/// A dry run validates the whole batch in a discarded savepoint. Under
+/// propose-only access the batch is validated the same way and stored as one
+/// pending proposal, unless nothing matches or an exact retry is recorded.
+pub(crate) fn bulk(
+    db: &Db,
+    actor: &Actor,
+    company: &CompanySlug,
+    request: BulkRequest,
+    dry_run: bool,
+) -> Result<BulkSubmission, CliError> {
+    let direct = |tx: &AuditedTx<'_>, actor: &Actor| {
+        let scope = Company::bind(tx.read(), company.clone())?;
+        if dry_run {
+            request.preview(tx, actor, &scope)
+        } else {
+            request.apply(tx, actor, &scope)
+        }
+        .map(BulkSubmission::Applied)
+    };
+    let propose = |tx: &AuditedTx<'_>, actor: &Actor| {
+        let scope = Company::bind(tx.read(), company.clone())?;
+        let preview = request.preview(tx, actor, &scope)?;
+        if dry_run || preview.matched() == 0 {
+            return Ok(BulkSubmission::Applied(preview));
+        }
+        let correction = Correction::Bulk {
+            request: Box::new(request.clone()),
+        };
+        reserve(tx, actor, &scope, &correction.into()).map(BulkSubmission::Proposed)
+    };
+    if request.posts() {
+        return PostingGrant::with_db(db, actor, |grant| match grant {
+            PostingGrant::Direct(grant) => grant.mutate("sp_bulk_correction", direct),
+            PostingGrant::Proposal(grant) => grant.mutate("sp_propose_bulk_correction", propose),
+        });
+    }
+    if actor.identity().map(VerifiedAgent::write_mode) == Some(WriteMode::ProposeOnly) {
+        return Granted::<CorrectionPropose>::with_db(db, actor, |grant| {
+            grant.mutate("sp_propose_bulk_correction", propose)
+        });
+    }
+    Granted::<super::grant::Bookkeeping>::with_db(db, actor, |grant| {
+        grant.mutate("sp_bulk_correction", direct)
+    })
+}
+
 pub(crate) enum UndoSubmission {
     Applied(ReceiptUndoOutcome),
     Proposed(PendingCorrection),
@@ -302,6 +360,10 @@ enum Applied {
         result: serde_json::Value,
     },
     Recategorized(Box<recategorize::Applied>),
+    Bulk {
+        receipt_id: Option<ReceiptId>,
+        result: serde_json::Value,
+    },
     Reversed {
         transaction: TransactionId,
         reversal: TransactionId,
@@ -317,7 +379,9 @@ impl Applied {
     fn desktop_path(&self, company: &CompanySlug) -> Option<String> {
         let receipt = match *self {
             Self::Recategorized(ref applied) => return Some(applied.desktop_path(company)),
-            Self::Bookkeeping { receipt_id, .. } | Self::Reconciliation { receipt_id, .. } => {
+            Self::Bookkeeping { receipt_id, .. }
+            | Self::Reconciliation { receipt_id, .. }
+            | Self::Bulk { receipt_id, .. } => {
                 receipt_id?
             }
             Self::Undone { undo_receipt, .. } => undo_receipt,
@@ -396,6 +460,11 @@ impl CorrectionProposal {
             Correction::Recategorize(_) => "Recategorize a transaction",
             Correction::Undo { .. } => "Undo a recorded change",
             Correction::Reconciliation { change } => change.title(),
+            Correction::Bulk { request } => match request.kind() {
+                BulkKind::Recategorize => "Recategorize matched lines",
+                BulkKind::Associate => "Link a customer or vendor to matched transactions",
+                BulkKind::Attribute => "Allocate matched entries to a project",
+            },
             Correction::Bookkeeping { change } => match change {
                 Bookkeeping::StripeCollection(StripeCollection::ReportEvidence { .. }) => {
                     "Record reported Stripe evidence"
@@ -656,6 +725,22 @@ pub fn approve(
                 }
                 Correction::Recategorize(request) => {
                     Applied::Recategorized(Box::new(request.apply(tx, actor, &scope)?))
+                }
+                Correction::Bulk { request } => {
+                    if !request.posts() && actor.agent_uri() == Some(proposal.proposer_uri.as_str())
+                    {
+                        return Err(CliError::Forbidden(
+                            "a proposer cannot approve their bookkeeping request".into(),
+                        ));
+                    }
+                    let active = Company::bind(tx.read(), company.clone())?;
+                    let outcome = request.apply(tx, actor, &active)?;
+                    Applied::Bulk {
+                        receipt_id: outcome.receipt(),
+                        result: serde_json::to_value(&outcome).map_err(|error| {
+                            CliError::General(format!("bulk correction result: {error}"))
+                        })?,
+                    }
                 }
                 Correction::Bookkeeping { change } => {
                     if actor.agent_uri() == Some(proposal.proposer_uri.as_str()) {

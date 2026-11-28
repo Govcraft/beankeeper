@@ -241,5 +241,16 @@ fn undo_message(outcome: &ReceiptUndoOutcome) -> String {
         ReceiptUndoOutcome::Single(UndoOutcome::Archived { account, .. }) => {
             format!("Archived account {account}. Its history is still in your books.")
         }
+        ReceiptUndoOutcome::Single(UndoOutcome::BatchReversed {
+            batch_receipt,
+            reversals,
+            ..
+        }) => {
+            let plural = if reversals.len() == 1 { "" } else { "s" };
+            format!(
+                "Reversed the {} recategorization{plural} of batch receipt #{batch_receipt}.",
+                reversals.len()
+            )
+        }
     }
 }

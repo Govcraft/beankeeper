@@ -143,6 +143,8 @@ pub enum CliError {
     ReversalBlocked(ReversalBlock),
     /// A posting line cannot be recategorized.
     RecategorizeBlocked(RecategorizeBlock),
+    /// A bulk correction selector matched more lines than one batch may change.
+    BatchLimit(crate::db::audit::bulk::BatchLimit),
     /// Cleared entries do not match the statement ending balance.
     StatementDiscrepancy(StatementDiscrepancy),
     /// Database error (I/O, corruption). Exit code 4.
@@ -189,6 +191,8 @@ pub enum ErrorCode {
     DuplicateAccountName,
     /// A recategorization was refused by a ledger invariant.
     RecategorizeBlocked,
+    /// A bulk correction selector matched more than the batch limit.
+    BatchLimitExceeded,
     /// Cleared entries do not match the statement ending balance.
     StatementDiscrepancy,
     /// The receipt's change has no undo operation.
@@ -225,6 +229,7 @@ impl ErrorCode {
             Self::FxRateMissing => "FX_RATE_MISSING",
             Self::DuplicateAccountName => "DUPLICATE_ACCOUNT_NAME",
             Self::RecategorizeBlocked => "RECATEGORIZE_BLOCKED",
+            Self::BatchLimitExceeded => "BATCH_LIMIT_EXCEEDED",
             Self::StatementDiscrepancy => "STATEMENT_DISCREPANCY",
             Self::UndoUnsupported => "UNDO_UNSUPPORTED",
             Self::UndoOwnerOnly => "UNDO_OWNER_ONLY",
@@ -246,6 +251,7 @@ impl ErrorCode {
             | Self::FxRateMissing
             | Self::DuplicateAccountName
             | Self::RecategorizeBlocked
+            | Self::BatchLimitExceeded
             | Self::StatementDiscrepancy
             | Self::UndoOwnerOnly
             | Self::UndoUnsupported
@@ -295,6 +301,7 @@ impl CliError {
                 | RecategorizeBlock::DestinationMissing(_),
             ) => ErrorCode::NotFound,
             Self::RecategorizeBlocked(_) => ErrorCode::RecategorizeBlocked,
+            Self::BatchLimit(_) => ErrorCode::BatchLimitExceeded,
             Self::ReceiptUndo(ReceiptUndoError::OwnerOnly { .. }) => ErrorCode::UndoOwnerOnly,
             Self::ReceiptUndo(ReceiptUndoError::Unsupported(_)) => ErrorCode::UndoUnsupported,
             Self::ReceiptUndo(ReceiptUndoError::Ineligible { .. }) => ErrorCode::UndoIneligible,
@@ -367,6 +374,7 @@ impl fmt::Display for CliError {
             Self::PeriodLocked(e) => write!(f, "{e}"),
             Self::ReversalBlocked(e) => write!(f, "{e}"),
             Self::RecategorizeBlocked(e) => write!(f, "{e}"),
+            Self::BatchLimit(e) => write!(f, "{e}"),
             Self::StatementDiscrepancy(e) => write!(f, "{e}"),
             Self::SchemaMismatch { stored, expected } => write!(
                 f,
@@ -388,6 +396,7 @@ impl std::error::Error for CliError {
             Self::PeriodLocked(e) => Some(e),
             Self::ReversalBlocked(e) => Some(e),
             Self::RecategorizeBlocked(e) => Some(e),
+            Self::BatchLimit(e) => Some(e),
             Self::StatementDiscrepancy(e) => Some(e),
             Self::WriteDenied { reason, .. } => Some(reason),
             Self::Sqlite(e) => Some(e),

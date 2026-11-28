@@ -29,7 +29,7 @@ use serde::Serialize;
 use crate::error::CliError;
 
 /// One `KEY=VALUE` exact-match filter on a top-level metadata key.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct MetadataFilter {
     pub key: String,
     pub value: String,

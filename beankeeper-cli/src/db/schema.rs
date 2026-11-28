@@ -10,8 +10,9 @@ use crate::error::CliError;
 const INITIAL_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(1);
 const RESTORE_VERSION_NUMBER: i64 = 38;
 const STATEMENT_CORRECTIONS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(53);
-const LATEST_VERSION: i64 = 55;
+const LATEST_VERSION: i64 = 56;
 const MAINTENANCE_PROPOSALS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(55);
+const BULK_CORRECTIONS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(56);
 pub(super) const STRIPE_AGENT_EVIDENCE_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(54);
 const BOOKKEEPING_PROPOSALS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(52);
 pub(super) const PROJECT_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(48);
@@ -464,6 +465,18 @@ fn apply_subledger_migrations(conn: &Connection, version: SchemaVersion) -> Resu
             Ok(())
         })?;
     }
+    if version < BULK_CORRECTIONS_SCHEMA_VERSION {
+        migrate_with_writer(conn, BULK_CORRECTIONS_SCHEMA_VERSION, apply_bulk_corrections_schema)?;
+    }
+    Ok(())
+}
+
+/// Reject older readers that cannot undo batch receipts or decode bulk proposals.
+fn apply_bulk_corrections_schema(conn: &Connection) -> Result<(), CliError> {
+    conn.execute(
+        "INSERT INTO schema_version (version) VALUES (?1)",
+        [BULK_CORRECTIONS_SCHEMA_VERSION],
+    )?;
     Ok(())
 }
 
@@ -3665,6 +3678,7 @@ mod tests {
                 STATEMENT_CORRECTIONS_SCHEMA_VERSION,
                 STRIPE_AGENT_EVIDENCE_SCHEMA_VERSION,
                 MAINTENANCE_PROPOSALS_SCHEMA_VERSION,
+                BULK_CORRECTIONS_SCHEMA_VERSION,
             ]
             .map(i64::from)
         );

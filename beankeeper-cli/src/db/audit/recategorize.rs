@@ -301,6 +301,22 @@ pub(super) struct RecordedMove {
     movement: Movement,
     request: Details,
     source_reference: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    batch: Option<BatchTag>,
+}
+
+/// Membership of one move in a bulk recategorization undone as a unit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct BatchTag {
+    /// Shared by every move in the batch.
+    pub(super) key: String,
+    /// Zero-based position. The first move's receipt identifies the batch.
+    pub(super) position: usize,
+    /// Number of moves in the batch.
+    pub(super) size: usize,
+    /// The bulk request, recorded on the first move for exact retries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) intent: Option<String>,
 }
 
 impl RecordedMove {
@@ -415,6 +431,7 @@ impl ReadyMove {
         actor: &Actor,
         company: &CompanySlug,
         request: &Recategorization,
+        batch: Option<BatchTag>,
     ) -> Result<Applied, CliError> {
         let reference = request
             .details
@@ -447,6 +464,7 @@ impl ReadyMove {
             movement: self.movement,
             request: request.details.clone(),
             source_reference: self.source_reference,
+            batch,
         };
         record_with_links(
             tx.connection(),
@@ -652,7 +670,149 @@ pub(crate) struct Applied {
     summary: String,
 }
 
+/// The requested destination and posting details shared by each line of a batch.
+pub(super) struct LineMove {
+    pub(super) to_account: AccountCode,
+    pub(super) date: Option<NaiveDate>,
+    pub(super) tax_category: Option<String>,
+    pub(super) description: Option<String>,
+    pub(super) reference: Option<TransactionReference>,
+}
+
+/// A recorded move in a bulk recategorization.
+pub(super) struct BatchMember {
+    pub(super) applied: Applied,
+    pub(super) tag: BatchTag,
+}
+
+/// Load the batch member recorded for a recategorization posting, if any.
+pub(super) fn batch_member_at(
+    company: &Company<'_>,
+    posting: TransactionId,
+) -> Result<Option<BatchMember>, CliError> {
+    let reader = company.read();
+    reader
+        .query_row(
+            &format!(
+                "SELECT id, CAST(entity_id AS INTEGER), after FROM {audit}
+                 WHERE company_slug = ?1 AND action = 'recategorize' AND related_posting = ?2",
+                audit = reader.bookkeeping_audit()
+            ),
+            params![company.slug(), posting],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, String>(2)?)),
+        )
+        .optional()?
+        .map(|(receipt, original, raw)| decode_member(receipt, original, posting, &raw))
+        .transpose()
+        .map(Option::flatten)
+}
+
+/// Load every move of a batch in posting order.
+pub(super) fn batch_members(
+    company: &Company<'_>,
+    key: &str,
+) -> Result<Vec<BatchMember>, CliError> {
+    let reader = company.read();
+    let mut statement = reader.prepare(&format!(
+        "SELECT id, CAST(entity_id AS INTEGER), related_posting, after FROM {audit}
+         WHERE company_slug = ?1 AND action = 'recategorize'
+           AND json_extract(after, '$.batch.key') = ?2
+         ORDER BY id",
+        audit = reader.bookkeeping_audit()
+    ))?;
+    let rows = statement.query_map(params![company.slug(), key], |row| {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+    })?;
+    let mut members = Vec::new();
+    for row in rows {
+        let (receipt, original, posting, raw): (ReceiptId, TransactionId, TransactionId, String) =
+            row?;
+        if let Some(member) = decode_member(receipt, original, posting, &raw)? {
+            members.push(member);
+        }
+    }
+    Ok(members)
+}
+
+/// The receipts and postings of the batch that contains a recategorization receipt.
+pub(super) fn batch_postings(
+    company: &Company<'_>,
+    receipt: ReceiptId,
+) -> Result<Option<(ReceiptId, Vec<(ReceiptId, TransactionId)>)>, CliError> {
+    let reader = company.read();
+    let key: Option<String> = reader
+        .query_row(
+            &format!(
+                "SELECT json_extract(after, '$.batch.key') FROM {audit}
+                 WHERE company_slug = ?1 AND id = ?2 AND action = 'recategorize'",
+                audit = reader.bookkeeping_audit()
+            ),
+            params![company.slug(), receipt],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    let Some(key) = key else {
+        return Ok(None);
+    };
+    let members = batch_members(company, &key)?;
+    let Some(lead) = members.first().map(|member| member.applied.receipt_id) else {
+        return Ok(None);
+    };
+    Ok(Some((
+        lead,
+        members
+            .iter()
+            .map(|member| (member.applied.receipt_id, member.applied.id))
+            .collect(),
+    )))
+}
+
+fn decode_member(
+    receipt: ReceiptId,
+    original: TransactionId,
+    posting: TransactionId,
+    raw: &str,
+) -> Result<Option<BatchMember>, CliError> {
+    let recorded: RecordedMove = serde_json::from_str(raw).map_err(|error| {
+        CliError::Database(format!(
+            "invalid recategorization receipt #{receipt}: {error}"
+        ))
+    })?;
+    Ok(recorded.batch.map(|tag| BatchMember {
+        applied: Applied::new(original, posting, receipt, recorded.movement),
+        tag,
+    }))
+}
+
 impl Applied {
+    /// The new posting that moved the line.
+    pub(super) const fn posting(&self) -> TransactionId {
+        self.id
+    }
+
+    /// The transaction whose line moved.
+    pub(super) const fn original(&self) -> TransactionId {
+        self.original_id
+    }
+
+    /// The moved line's entry, source account, side, amount and currency.
+    pub(super) const fn moved_line(
+        &self,
+    ) -> (EntryId, &AccountCode, DebitOrCredit, PositiveMinorUnits, Currency) {
+        (
+            self.movement.entry_id,
+            &self.movement.from_account,
+            self.movement.direction,
+            self.movement.amount,
+            self.movement.currency,
+        )
+    }
+
+    pub(super) fn into_retry(self) -> Self {
+        self.retry()
+    }
+
     fn new(
         original: TransactionId,
         posting: TransactionId,
@@ -739,7 +899,46 @@ impl Recategorization {
         if let Some(applied) = self.existing(company)? {
             return Ok(applied);
         }
-        ReadyMove::load(tx, company, &self.details)?.post(tx, actor, company.slug(), self)
+        ReadyMove::load(tx, company, &self.details)?.post(tx, actor, company.slug(), self, None)
+    }
+
+    /// One line of a bulk recategorization, selected by transaction and entry ID.
+    pub(super) fn line(
+        transaction: TransactionId,
+        entry: EntryId,
+        from_account: AccountCode,
+        change: LineMove,
+    ) -> Self {
+        Self {
+            details: Details {
+                transaction: TransactionSelector::Id(transaction),
+                from_account: Some(from_account),
+                entry_id: Some(entry),
+                to_account: change.to_account,
+                date: change.date,
+                tax_category: change.tax_category,
+                description: change.description,
+                reference: change.reference,
+            },
+            conflict: ConflictStrategy::Error,
+        }
+    }
+
+    /// Post this move exactly as the single form does, tagged as a batch member.
+    pub(super) fn apply_in_batch(
+        &self,
+        tx: &AuditedTx<'_>,
+        actor: &Actor,
+        company: &Company<'_>,
+        batch: BatchTag,
+    ) -> Result<Applied, CliError> {
+        ReadyMove::load(tx, company, &self.details)?.post(
+            tx,
+            actor,
+            company.slug(),
+            self,
+            Some(batch),
+        )
     }
 
     pub(super) fn preview(
