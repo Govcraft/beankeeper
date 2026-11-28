@@ -115,7 +115,9 @@ fn tools_list_publishes_optional_fields_and_union_tags() -> TestResult {
         .collect();
     assert_eq!(kinds, super::cli_report_kinds()?);
     assert_eq!(schema["properties"]["kind"]["type"], "string");
-    let branches = schema["oneOf"].as_array().ok_or("missing report branches")?;
+    let branches = schema["oneOf"]
+        .as_array()
+        .ok_or("missing report branches")?;
     assert_eq!(branches.len(), kinds.len());
     let description = report["description"].as_str().ok_or("missing text")?;
     assert!(description.contains("Set kind to"), "{description}");
@@ -152,7 +154,10 @@ fn tools_list_publishes_optional_fields_and_union_tags() -> TestResult {
     assert!(listed.is_array(), "{listed}");
     let rejected = client.call("txn_list", &json!({"company":"acme", "limit":-2}))?;
     assert_eq!(rejected["result"]["isError"], true, "{rejected}");
-    assert!(rejected.to_string().contains("-1 for all matches"), "{rejected}");
+    assert!(
+        rejected.to_string().contains("-1 for all matches"),
+        "{rejected}"
+    );
     Ok(())
 }
 
@@ -213,7 +218,9 @@ fn unpublished_union_tags(tool: &str, schema: &Value, violations: &mut Vec<Strin
             .map(|values| values.iter().collect())
             .unwrap_or_default();
         if published != expected {
-            violations.push(format!("{tool}: `{tag}` enum is not published at top level"));
+            violations.push(format!(
+                "{tool}: `{tag}` enum is not published at top level"
+            ));
         }
         let required = schema["required"]
             .as_array()
