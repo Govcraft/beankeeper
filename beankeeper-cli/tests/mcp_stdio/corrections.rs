@@ -515,6 +515,24 @@ fn assert_recategorization_entries(agent: &mut Client, id: &Value) -> TestResult
     Ok(())
 }
 
+/// The original keeps its stored entries and gains only the move marker.
+fn assert_marked_original(
+    agent: &mut Client,
+    selector: &Value,
+    result: &Value,
+    before: &Value,
+) -> TestResult {
+    let mut moved = agent.success("txn_show", selector)?;
+    let marks = moved[0]
+        .as_object_mut()
+        .and_then(|shown| shown.remove("recategorized"))
+        .ok_or("missing recategorized mark")?;
+    assert_eq!(marks[0]["correction_id"], result["id"]);
+    assert_eq!(marks[0]["to_account"], "4100");
+    assert_eq!(moved, *before);
+    Ok(())
+}
+
 fn assert_recategorization_pages(agent: &mut Client, expected_ids: &[&Value]) -> TestResult {
     let total = expected_ids.len();
     for (offset, id) in expected_ids
@@ -594,14 +612,7 @@ fn recategorization_posts_directly_and_undoes_with_one_receipt_across_cli_and_mc
     assert!(result["desktop_path"].is_string());
 
     assert_recategorization_entries(&mut agent, &result["id"])?;
-    let mut moved = agent.success("txn_show", &original_selector)?;
-    let marks = moved[0]
-        .as_object_mut()
-        .and_then(|shown| shown.remove("recategorized"))
-        .ok_or("missing recategorized mark")?;
-    assert_eq!(marks[0]["correction_id"], result["id"]);
-    assert_eq!(marks[0]["to_account"], "4100");
-    assert_eq!(moved, before);
+    assert_marked_original(&mut agent, &original_selector, &result, &before)?;
     assert_recategorization_pages(&mut agent, &[&original["id"], &result["id"]])?;
 
     let mut retry = json!({

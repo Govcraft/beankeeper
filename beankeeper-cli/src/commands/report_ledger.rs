@@ -779,28 +779,38 @@ pub fn render_table(report: &LedgerReport, use_color: bool) -> String {
                 right(fmt_amount(e.balance, report.currency, false)),
             ]);
         }
-        table.add_row(vec![
+        for row in totals_rows(report, a, use_color) {
+            table.add_row(row);
+        }
+        lines.push(table.to_string());
+    }
+
+    lines.join("\n")
+}
+
+/// The closing-balance row and the activity net of corrections for one account.
+fn totals_rows(report: &LedgerReport, a: &LedgerAccount, use_color: bool) -> [Vec<Cell>; 2] {
+    let bold = anstyle::Style::new().bold();
+    let dim = anstyle::Style::new().dimmed();
+    let right = |s: String| Cell::new(s).set_alignment(CellAlignment::Right);
+    let strong = |minor| {
+        right(styled(
+            &fmt_amount(minor, report.currency, false),
+            bold,
+            use_color,
+        ))
+    };
+    [
+        vec![
             Cell::new(report.to.map_or_else(String::new, |date| date.to_string())),
             Cell::new(""),
             Cell::new(styled("Closing balance", bold, use_color)),
             Cell::new(""),
-            right(styled(
-                &fmt_amount(a.total_debits, report.currency, false),
-                bold,
-                use_color,
-            )),
-            right(styled(
-                &fmt_amount(a.total_credits, report.currency, false),
-                bold,
-                use_color,
-            )),
-            right(styled(
-                &fmt_amount(a.closing_balance, report.currency, false),
-                bold,
-                use_color,
-            )),
-        ]);
-        table.add_row(vec![
+            strong(a.total_debits),
+            strong(a.total_credits),
+            strong(a.closing_balance),
+        ],
+        vec![
             Cell::new(""),
             Cell::new(""),
             Cell::new(styled("Net of corrections", dim, use_color)),
@@ -808,11 +818,8 @@ pub fn render_table(report: &LedgerReport, use_color: bool) -> String {
             right(fmt_amount(a.net_total_debits, report.currency, false)),
             right(fmt_amount(a.net_total_credits, report.currency, false)),
             Cell::new(""),
-        ]);
-        lines.push(table.to_string());
-    }
-
-    lines.join("\n")
+        ],
+    ]
 }
 
 #[cfg(test)]
