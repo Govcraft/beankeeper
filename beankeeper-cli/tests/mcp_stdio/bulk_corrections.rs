@@ -128,7 +128,25 @@ fn cli_data(command: &mut Command) -> Result<Value, Box<dyn Error>> {
     Ok(wire["data"].clone())
 }
 
-fn post_sales(agent: &mut Client, prefix: &str, count: usize) -> Result<Vec<Value>, Box<dyn Error>> {
+fn cli_recategorize(
+    fixture: &Fixture,
+    credential: &Value,
+    extra: &[&str],
+) -> Result<Value, Box<dyn Error>> {
+    cli_data(
+        fixture
+            .command(credential)?
+            .args(["txn", "bulk", "recategorize", "--account", "4000"])
+            .args(["--to-account", "4100", "-d", "MCP sale"])
+            .args(extra),
+    )
+}
+
+fn post_sales(
+    agent: &mut Client,
+    prefix: &str,
+    count: usize,
+) -> Result<Vec<Value>, Box<dyn Error>> {
     (0..count)
         .map(|index| {
             let posted = agent.success("txn_post", &posting(&format!("{prefix}-{index}")))?;
@@ -151,69 +169,13 @@ fn error_code(agent: &mut Client, tool: &str, args: &Value) -> Result<Value, Box
     Ok(payload(&response)?["code"].clone())
 }
 
-#[test]
-fn bulk_recategorization_previews_applies_retries_and_undoes_as_one_receipt() -> TestResult {
-    let fixture = Fixture::new()?;
-    let credential = fixture.bookkeeper()?;
-    let mut agent = fixture.client(&credential)?;
-    let originals = post_sales(&mut agent, "bulk", 3)?;
-    let mut other = posting("other-income");
-    other["description"] = json!("Other income");
-    agent.success("txn_post", &other)?;
-    let before = count(&mut agent)?;
-
-    let mut args = recategorize_args();
-    args["dry_run"] = json!(true);
-    let preview = agent.success("txn_bulk_recategorize", &args)?;
-    assert_eq!(preview["dry_run"], true);
-    assert_eq!(preview["action"], "recategorize");
-    assert_eq!(preview["matched"], 3);
-    assert_eq!(preview["totals"], json!([{"currency":"USD","amount":3750,"amount_display":"37.50"}]));
-    assert!(preview.get("receipt_id").is_none());
-    assert_eq!(preview["lines"].as_array().map(Vec::len), Some(3));
-    assert_eq!(preview["lines"][0]["transaction_id"], originals[0]);
-    assert_eq!(preview["lines"][0]["account"], "4000");
-    assert_eq!(preview["lines"][0]["amount_display"], "12.50");
-    assert_eq!(count(&mut agent)?, before);
-    let cli_preview = cli_data(fixture.command(&credential)?.args([
-        "txn",
-        "bulk",
-        "recategorize",
-        "--account",
-        "4000",
-        "--to-account",
-        "4100",
-        "-d",
-        "MCP sale",
-        "--dry-run",
-    ]))?;
-    assert_eq!(cli_preview["matched"], preview["matched"]);
-    assert_eq!(cli_preview["totals"], preview["totals"]);
-    assert_eq!(cli_preview["lines"], preview["lines"]);
-
-    let applied = cli_data(fixture.command(&credential)?.args([
-        "txn",
-        "bulk",
-        "recategorize",
-        "--account",
-        "4000",
-        "--to-account",
-        "4100",
-        "-d",
-        "MCP sale",
-        "--posting-reference",
-        "bulk-fix",
-    ]))?;
-    assert_eq!(applied["dry_run"], false);
-    assert_eq!(applied["changed"], 3);
-    assert_eq!(applied["skipped"], false);
-    assert!(applied["desktop_path"].is_string());
-    let lines = applied["lines"].as_array().ok_or("missing lines")?.clone();
-    assert_eq!(applied["receipt_id"], lines[0]["receipt_id"]);
-
+fn assert_single_form_postings(agent: &mut Client, lines: &[Value]) -> TestResult {
     // Each line is posted exactly as the single form posts it.
-    for line in &lines {
-        let moved = agent.success("txn_show", &json!({"company":"acme","id":line["posting_id"]}))?;
+    for line in lines {
+        let moved = agent.success(
+            "txn_show",
+            &json!({"company":"acme","id":line["posting_id"]}),
+        )?;
         let entries = moved[0]["entries"].as_array().ok_or("missing entries")?;
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0]["account_code"], "4000");
@@ -231,6 +193,72 @@ fn bulk_recategorization_previews_applies_retries_and_undoes_as_one_receipt() ->
         .filter(|receipt| receipt["change"]["action"] == "recategorize")
         .count();
     assert_eq!(moves, 3);
+    Ok(())
+}
+
+fn import_filler(agent: &mut Client) -> TestResult {
+    for batch in 0..2 {
+        let journals: Vec<_> = (0..251)
+            .map(|index| {
+                json!({
+                    "date":"2026-04-01","description":"Filler sale","currency":"USD",
+                    "reference":format!("filler-{batch}-{index}"),
+                    "entries":[
+                        {"account_code":"1000","direction":"debit","amount":"1.00"},
+                        {"account_code":"4000","direction":"credit","amount":"1.00"}
+                    ]
+                })
+            })
+            .collect();
+        agent.success(
+            "txn_import",
+            &json!({"company":"acme","transactions":journals}),
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn bulk_recategorization_previews_applies_retries_and_undoes_as_one_receipt() -> TestResult {
+    let fixture = Fixture::new()?;
+    let credential = fixture.bookkeeper()?;
+    let mut agent = fixture.client(&credential)?;
+    let originals = post_sales(&mut agent, "bulk", 3)?;
+    let mut other = posting("other-income");
+    other["description"] = json!("Other income");
+    agent.success("txn_post", &other)?;
+    let before = count(&mut agent)?;
+
+    let mut args = recategorize_args();
+    args["dry_run"] = json!(true);
+    let preview = agent.success("txn_bulk_recategorize", &args)?;
+    assert_eq!(preview["dry_run"], true);
+    assert_eq!(preview["action"], "recategorize");
+    assert_eq!(preview["matched"], 3);
+    assert_eq!(
+        preview["totals"],
+        json!([{"currency":"USD","amount":3750,"amount_display":"37.50"}])
+    );
+    assert!(preview.get("receipt_id").is_none());
+    assert_eq!(preview["lines"].as_array().map(Vec::len), Some(3));
+    assert_eq!(preview["lines"][0]["transaction_id"], originals[0]);
+    assert_eq!(preview["lines"][0]["account"], "4000");
+    assert_eq!(preview["lines"][0]["amount_display"], "12.50");
+    assert_eq!(count(&mut agent)?, before);
+    let cli_preview = cli_recategorize(&fixture, &credential, &["--dry-run"])?;
+    assert_eq!(cli_preview["matched"], preview["matched"]);
+    assert_eq!(cli_preview["totals"], preview["totals"]);
+    assert_eq!(cli_preview["lines"], preview["lines"]);
+
+    let applied = cli_recategorize(&fixture, &credential, &["--posting-reference", "bulk-fix"])?;
+    assert_eq!(applied["dry_run"], false);
+    assert_eq!(applied["changed"], 3);
+    assert_eq!(applied["skipped"], false);
+    assert!(applied["desktop_path"].is_string());
+    let lines = applied["lines"].as_array().ok_or("missing lines")?.clone();
+    assert_eq!(applied["receipt_id"], lines[0]["receipt_id"]);
+
+    assert_single_form_postings(&mut agent, &lines)?;
 
     let mut retry = recategorize_args();
     retry["posting_reference"] = json!("bulk-fix");
@@ -334,31 +362,19 @@ fn bulk_recategorization_is_atomic_bounded_and_period_checked() -> TestResult {
         1
     );
 
-    for batch in 0..2 {
-        let journals: Vec<_> = (0..251)
-            .map(|index| {
-                json!({
-                    "date":"2026-04-01","description":"Filler sale","currency":"USD",
-                    "reference":format!("filler-{batch}-{index}"),
-                    "entries":[
-                        {"account_code":"1000","direction":"debit","amount":"1.00"},
-                        {"account_code":"4000","direction":"credit","amount":"1.00"}
-                    ]
-                })
-            })
-            .collect();
-        agent.success(
-            "txn_import",
-            &json!({"company":"acme","transactions":journals}),
-        )?;
-    }
+    import_filler(&mut agent)?;
     let mut filler = recategorize_args();
     filler["description"] = json!("Filler sale");
     filler["dry_run"] = json!(true);
     let response = agent.call("txn_bulk_recategorize", &filler)?;
     let limit = payload(&response)?;
     assert_eq!(limit["code"], "BATCH_LIMIT_EXCEEDED", "{response}");
-    assert!(limit["message"].as_str().unwrap_or_default().contains("500"));
+    assert!(
+        limit["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("500")
+    );
     let output = require_exit(
         fixture.command(&credential)?.args([
             "txn",
@@ -378,7 +394,10 @@ fn bulk_recategorization_is_atomic_bounded_and_period_checked() -> TestResult {
     assert_eq!(wire["error"]["details"], json!({"limit":500,"matched":502}));
     filler["to"] = json!("2026-03-31");
     filler["dry_run"] = json!(false);
-    assert_eq!(agent.success("txn_bulk_recategorize", &filler)?["matched"], 0);
+    assert_eq!(
+        agent.success("txn_bulk_recategorize", &filler)?["matched"],
+        0
+    );
     Ok(())
 }
 
@@ -398,7 +417,10 @@ fn propose_only_bulk_corrections_queue_one_proposal_for_the_batch() -> TestResul
 
     let mut preview = recategorize_args();
     preview["dry_run"] = json!(true);
-    assert_eq!(proposer.success("txn_bulk_recategorize", &preview)?["matched"], 2);
+    assert_eq!(
+        proposer.success("txn_bulk_recategorize", &preview)?["matched"],
+        2
+    );
     let proposal = proposer.success("txn_bulk_recategorize", &recategorize_args())?;
     assert_eq!(proposal["status"], "pending");
     assert_eq!(
@@ -408,7 +430,10 @@ fn propose_only_bulk_corrections_queue_one_proposal_for_the_batch() -> TestResul
     assert_eq!(count(&mut owner)?, before);
     let pending = owner.success("txn_proposals", &json!({"company":"acme"}))?;
     assert_eq!(pending.as_array().map(Vec::len), Some(1));
-    assert_eq!(pending[0]["payload"]["correction"]["kind"], "bulk", "{pending}");
+    assert_eq!(
+        pending[0]["payload"]["correction"]["kind"], "bulk",
+        "{pending}"
+    );
 
     let approval = json!({"company":"acme","id":proposal["proposal_id"]});
     let applied = owner.success("txn_approve", &approval)?;
@@ -438,12 +463,16 @@ fn bulk_association_and_attribution_share_the_selector() -> TestResult {
         &json!({"company":"acme","name":"Bayside","role":"customer","payment_terms":30}),
     )?;
     let party = customer["party"]["id"].clone();
-    let project = owner.success("project_create", &json!({
-        "company":"acme","terms":{"code":"oak","name":"Oak","customer":party,"currency":"USD"},
-    }))?;
+    let project = owner.success(
+        "project_create",
+        &json!({
+            "company":"acme","terms":{"code":"oak","name":"Oak","customer":party,"currency":"USD"},
+        }),
+    )?;
     let project = project["project"]["id"].clone();
 
-    let mut associate = json!({"company":"acme","counterparty":party,"description":"MCP sale","dry_run":true});
+    let mut associate =
+        json!({"company":"acme","counterparty":party,"description":"MCP sale","dry_run":true});
     let preview = owner.success("txn_bulk_associate", &associate)?;
     assert_eq!(preview["matched"], 2);
     assert_eq!(preview["totals"][0]["amount"], 2500);
@@ -462,9 +491,13 @@ fn bulk_association_and_attribution_share_the_selector() -> TestResult {
     let linked = owner.success("txn_bulk_associate", &associate)?;
     assert_eq!(linked["changed"], 2);
     assert!(linked["lines"][0]["receipt_id"].is_number());
-    assert_eq!(owner.success("txn_bulk_associate", &associate)?["changed"], 0);
+    assert_eq!(
+        owner.success("txn_bulk_associate", &associate)?["changed"],
+        0
+    );
 
-    let attribute = json!({"company":"acme","account":"4000","project":project,"description":"MCP sale"});
+    let attribute =
+        json!({"company":"acme","account":"4000","project":project,"description":"MCP sale"});
     let attributed = owner.success("txn_bulk_attribute", &attribute)?;
     assert_eq!(attributed["action"], "attribute");
     assert_eq!(attributed["changed"], 2);
@@ -507,7 +540,9 @@ fn bulk_tools_stay_out_of_read_only_discovery() -> TestResult {
         7,
     )?;
     let bookkeeper = fixture.bookkeeper()?;
-    let catalog = fixture.client(&bookkeeper)?.request("tools/list", &json!({}))?;
+    let catalog = fixture
+        .client(&bookkeeper)?
+        .request("tools/list", &json!({}))?;
     let names = tool_names(&catalog)?;
     for tool in BULK_TOOLS {
         assert!(names.contains(tool), "{tool}");

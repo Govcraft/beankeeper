@@ -847,12 +847,10 @@ fn resolve_event(
             }))
         }
         (ReceiptTarget::Transaction(_), AuditAction::Recategorize) => {
-            if let Some((lead, members)) =
-                super::super::recategorize::batch_postings(scope, receipt)?
-            {
+            if let Some(batch) = super::super::recategorize::batch_postings(scope, receipt)? {
                 return Ok(UndoTarget::Agent(AgentUndoTarget::Batch(BatchUndo {
-                    lead,
-                    members,
+                    lead: batch.lead,
+                    members: batch.members,
                 })));
             }
             let posting = event

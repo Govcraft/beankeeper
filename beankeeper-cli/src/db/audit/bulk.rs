@@ -382,7 +382,14 @@ impl BulkRequest {
                 billable,
             } => lines
                 .iter()
-                .map(|line| attribute(tx, actor, company, line, project, *date, *billable))
+                .map(|line| {
+                    let target = ProjectTarget {
+                        project,
+                        date: *date,
+                        billable: *billable,
+                    };
+                    attribute(tx, actor, company, line, &target)
+                })
                 .collect::<Result<_, CliError>>()?,
         };
         Ok(BulkOutcome::new(self.kind(), &lines, results, false))
@@ -402,7 +409,11 @@ impl BulkRequest {
             .map(BulkOutcome::into_dry_run)
     }
 
-    fn member_reference(&self, position: usize, line: &MatchedLine) -> Option<TransactionReference> {
+    fn member_reference(
+        &self,
+        position: usize,
+        line: &MatchedLine,
+    ) -> Option<TransactionReference> {
         let reference = self.reference.as_ref()?;
         if position == 0 {
             return Some(reference.clone());
@@ -506,15 +517,25 @@ impl<'a> From<&'a BulkRequest> for BatchIntent<'a> {
     }
 }
 
+/// The project, date and billing state of an attribution.
+struct ProjectTarget<'a> {
+    project: &'a ProjectId,
+    date: Option<NaiveDate>,
+    billable: BillableState,
+}
+
 fn attribute(
     tx: &AuditedTx<'_>,
     actor: &Actor,
     company: &Company<'_>,
     line: &MatchedLine,
-    project: &ProjectId,
-    date: Option<NaiveDate>,
-    billable: BillableState,
+    target: &ProjectTarget<'_>,
 ) -> Result<LineResult, CliError> {
+    let ProjectTarget {
+        project,
+        date,
+        billable,
+    } = *target;
     let entry = line.entry_id()?;
     let split = SplitInput {
         project: project.clone(),
@@ -637,9 +658,12 @@ impl MatchedLine {
     }
 
     fn entry_id(&self) -> Result<EntryId, CliError> {
-        self.entry.as_ref().map(|entry| entry.entry_id).ok_or_else(|| {
-            CliError::Database("a bulk line change was selected without its entry".into())
-        })
+        self.entry
+            .as_ref()
+            .map(|entry| entry.entry_id)
+            .ok_or_else(|| {
+                CliError::Database("a bulk line change was selected without its entry".into())
+            })
     }
 
     fn money(&self) -> Money {
@@ -705,7 +729,10 @@ impl BulkOutcome {
         let mut totals: Vec<(Currency, i128)> = Vec::new();
         for line in lines {
             let amount = i128::from(line.amount.minor_units());
-            match totals.iter_mut().find(|(currency, _)| *currency == line.currency) {
+            match totals
+                .iter_mut()
+                .find(|(currency, _)| *currency == line.currency)
+            {
                 Some((_, total)) => *total += amount,
                 None => totals.push((line.currency, amount)),
             }
@@ -789,7 +816,8 @@ impl BulkOutcome {
             format!(
                 "Already recorded: {} {noun}{plural}{totals} under receipt #{}.",
                 self.matched,
-                self.receipt_id.map_or_else(String::new, |id| id.to_string())
+                self.receipt_id
+                    .map_or_else(String::new, |id| id.to_string())
             )
         } else if let Some(receipt) = self.receipt_id {
             format!(
@@ -820,5 +848,166 @@ impl BulkOutcome {
     #[must_use]
     pub fn summary(&self) -> &str {
         &self.summary
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn code(raw: &str) -> Result<AccountCode, CliError> {
+        raw.parse()
+            .map_err(|_| CliError::Validation(format!("account {raw}")))
+    }
+
+    fn selector(account: Option<&str>) -> Result<LineSelector, CliError> {
+        Ok(LineSelector {
+            account: account.map(code).transpose()?,
+            description: Some("AWS".into()),
+            ..LineSelector::default()
+        })
+    }
+
+    fn recategorize() -> Result<BulkChange, CliError> {
+        Ok(BulkChange::Recategorize {
+            to_account: code("6100")?,
+            date: None,
+            tax_category: None,
+            description: None,
+        })
+    }
+
+    fn line(transaction: i64, amount: i64) -> Result<MatchedLine, CliError> {
+        Ok(MatchedLine {
+            transaction_id: transaction.try_into()?,
+            date: "2026-03-01"
+                .parse()
+                .map_err(|_| CliError::Validation("date".into()))?,
+            description: "AWS".into(),
+            entry: Some(EntryLine {
+                entry_id: (transaction * 10).try_into()?,
+                account: code("6000")?,
+                direction: DebitOrCredit::Debit,
+            }),
+            amount: amount.try_into()?,
+            currency: Currency::default(),
+        })
+    }
+
+    fn receipt(id: i64) -> Result<ReceiptId, CliError> {
+        id.try_into()
+    }
+
+    #[test]
+    fn line_changes_require_a_source_account() -> Result<(), CliError> {
+        let missing = BulkRequest::new(selector(None)?, recategorize()?, None, None);
+        assert!(matches!(missing, Err(CliError::Validation(_))));
+        let attribute = BulkChange::Attribute {
+            project: "project".create_type_id::<V7>().to_string().parse()?,
+            date: None,
+            billable: BillableState::Internal,
+        };
+        assert!(BulkRequest::new(selector(None)?, attribute, None, None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn only_recategorization_takes_a_batch_reference() -> Result<(), CliError> {
+        let associate = BulkChange::Associate {
+            counterparty: "party".create_type_id::<V7>().to_string().parse()?,
+        };
+        let reference = Some("FIX-1".parse()?);
+        let rejected = BulkRequest::new(selector(None)?, associate.clone(), reference, None);
+        assert!(matches!(rejected, Err(CliError::Validation(_))));
+        let request = BulkRequest::new(selector(None)?, associate, None, None)?;
+        assert_eq!(request.kind(), BulkKind::Associate);
+        assert!(!request.posts());
+        Ok(())
+    }
+
+    #[test]
+    fn retry_strategy_does_not_change_the_intent() -> Result<(), CliError> {
+        let reference = || "FIX-1".parse().map(Some);
+        let error = BulkRequest::new(selector(Some("6000"))?, recategorize()?, reference()?, None)?;
+        let skip = BulkRequest::new(
+            selector(Some("6000"))?,
+            recategorize()?,
+            reference()?,
+            Some(ConflictStrategy::Skip),
+        )?;
+        assert!(error.same_intent(&skip));
+        assert_ne!(error, skip);
+        let other = BulkRequest::new(selector(Some("6200"))?, recategorize()?, reference()?, None)?;
+        assert!(!error.same_intent(&other));
+        Ok(())
+    }
+
+    #[test]
+    fn batch_limit_names_the_limit_and_the_match_count() {
+        let limit = BatchLimit {
+            limit: MAX_BULK_LINES,
+            matched: 812,
+        };
+        assert_eq!(MAX_BULK_LINES, 500);
+        assert!(limit.to_string().contains("812 lines"));
+        assert!(limit.to_string().contains("limit of 500"));
+        assert_eq!(
+            limit.details(),
+            serde_json::json!({"limit":500,"matched":812})
+        );
+        assert_eq!(CliError::from(limit).error_code(), "BATCH_LIMIT_EXCEEDED");
+    }
+
+    #[test]
+    fn dry_runs_total_every_line_but_sample_a_few() -> Result<(), CliError> {
+        let lines = (1..=12)
+            .map(|id| line(id, 250))
+            .collect::<Result<Vec<_>, _>>()?;
+        let results = lines
+            .iter()
+            .map(|line| {
+                Ok(LineResult {
+                    posting_id: Some(line.transaction_id),
+                    receipt_id: Some(receipt(7)?),
+                    skipped: false,
+                })
+            })
+            .collect::<Result<Vec<_>, CliError>>()?;
+        let applied = BulkOutcome::new(BulkKind::Recategorize, &lines, results, false);
+        assert_eq!(applied.receipt(), Some(receipt(7)?));
+        assert_eq!(applied.changed, 12);
+        let preview = applied.into_dry_run();
+        assert_eq!(preview.matched(), 12);
+        assert_eq!(preview.receipt(), None);
+        assert_eq!(preview.lines.len(), SAMPLE_LINES);
+        assert!(preview.lines_truncated);
+        assert!(preview.lines.iter().all(|line| line.result.is_none()));
+        let json =
+            serde_json::to_value(&preview).map_err(|error| CliError::General(error.to_string()))?;
+        assert_eq!(json["totals"][0]["amount"], 3000);
+        assert_eq!(json["totals"][0]["amount_display"], "30.00");
+        assert!(
+            preview
+                .summary()
+                .starts_with("Dry run: would recategorize 12 matched lines")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn associate_and_attribute_results_have_no_batch_receipt() -> Result<(), CliError> {
+        let lines = vec![line(1, 100)?];
+        let results = vec![LineResult::from_receipt(Some(receipt(3)?))];
+        let outcome = BulkOutcome::new(BulkKind::Attribute, &lines, results, false);
+        assert_eq!(outcome.receipt(), None);
+        assert_eq!(outcome.changed, 1);
+        let skipped = BulkOutcome::new(
+            BulkKind::Associate,
+            &lines,
+            vec![LineResult::from_receipt(None)],
+            false,
+        );
+        assert_eq!(skipped.changed, 0);
+        Ok(())
     }
 }

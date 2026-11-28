@@ -734,11 +734,17 @@ pub(super) fn batch_members(
     Ok(members)
 }
 
+/// The first receipt of a batch and the receipt and posting of each move.
+pub(super) struct BatchPostings {
+    pub(super) lead: ReceiptId,
+    pub(super) members: Vec<(ReceiptId, TransactionId)>,
+}
+
 /// The receipts and postings of the batch that contains a recategorization receipt.
 pub(super) fn batch_postings(
     company: &Company<'_>,
     receipt: ReceiptId,
-) -> Result<Option<(ReceiptId, Vec<(ReceiptId, TransactionId)>)>, CliError> {
+) -> Result<Option<BatchPostings>, CliError> {
     let reader = company.read();
     let key: Option<String> = reader
         .query_row(
@@ -759,13 +765,13 @@ pub(super) fn batch_postings(
     let Some(lead) = members.first().map(|member| member.applied.receipt_id) else {
         return Ok(None);
     };
-    Ok(Some((
+    Ok(Some(BatchPostings {
         lead,
-        members
+        members: members
             .iter()
             .map(|member| (member.applied.receipt_id, member.applied.id))
             .collect(),
-    )))
+    }))
 }
 
 fn decode_member(
@@ -799,7 +805,13 @@ impl Applied {
     /// The moved line's entry, source account, side, amount and currency.
     pub(super) const fn moved_line(
         &self,
-    ) -> (EntryId, &AccountCode, DebitOrCredit, PositiveMinorUnits, Currency) {
+    ) -> (
+        EntryId,
+        &AccountCode,
+        DebitOrCredit,
+        PositiveMinorUnits,
+        Currency,
+    ) {
         (
             self.movement.entry_id,
             &self.movement.from_account,

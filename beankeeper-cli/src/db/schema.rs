@@ -466,7 +466,11 @@ fn apply_subledger_migrations(conn: &Connection, version: SchemaVersion) -> Resu
         })?;
     }
     if version < BULK_CORRECTIONS_SCHEMA_VERSION {
-        migrate_with_writer(conn, BULK_CORRECTIONS_SCHEMA_VERSION, apply_bulk_corrections_schema)?;
+        migrate_with_writer(
+            conn,
+            BULK_CORRECTIONS_SCHEMA_VERSION,
+            apply_bulk_corrections_schema,
+        )?;
     }
     Ok(())
 }

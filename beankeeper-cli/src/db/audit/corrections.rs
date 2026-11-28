@@ -242,7 +242,7 @@ pub(crate) fn bulk(
     db: &Db,
     actor: &Actor,
     company: &CompanySlug,
-    request: BulkRequest,
+    request: &BulkRequest,
     dry_run: bool,
 ) -> Result<BulkSubmission, CliError> {
     let direct = |tx: &AuditedTx<'_>, actor: &Actor| {
@@ -381,9 +381,7 @@ impl Applied {
             Self::Recategorized(ref applied) => return Some(applied.desktop_path(company)),
             Self::Bookkeeping { receipt_id, .. }
             | Self::Reconciliation { receipt_id, .. }
-            | Self::Bulk { receipt_id, .. } => {
-                receipt_id?
-            }
+            | Self::Bulk { receipt_id, .. } => receipt_id?,
             Self::Undone { undo_receipt, .. } => undo_receipt,
             Self::Reversed { receipt, .. } => receipt,
         };

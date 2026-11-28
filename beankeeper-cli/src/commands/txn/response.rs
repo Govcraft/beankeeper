@@ -125,6 +125,13 @@ struct RecategorizationJson<'a> {
 }
 
 #[derive(Serialize)]
+struct BulkJson<'a> {
+    #[serde(flatten)]
+    outcome: &'a BulkOutcome,
+    desktop_path: Option<String>,
+}
+
+#[derive(Serialize)]
 struct TransactionWithLinks<'a, T> {
     #[serde(flatten)]
     transaction: T,
@@ -246,23 +253,7 @@ impl Serialize for TxnResponse {
                     .map(|company| result.desktop_path(company)),
             }
             .serialize(serializer),
-            TxnData::Bulk(outcome) => {
-                #[derive(Serialize)]
-                struct BulkJson<'a> {
-                    #[serde(flatten)]
-                    outcome: &'a BulkOutcome,
-                    desktop_path: Option<String>,
-                }
-                BulkJson {
-                    outcome,
-                    desktop_path: self
-                        .company
-                        .as_ref()
-                        .zip(outcome.receipt())
-                        .map(|(company, receipt)| desktop_receipt_path(company, receipt)),
-                }
-                .serialize(serializer)
-            }
+            TxnData::Bulk(outcome) => self.bulk_json(outcome).serialize(serializer),
             TxnData::List(list) => list.serialize(serializer),
             TxnData::Count(count) => json::count_data(*count).serialize(serializer),
             TxnData::Details(details) => [details.as_ref()].serialize(serializer),
@@ -285,6 +276,17 @@ impl Serialize for TxnResponse {
 }
 
 impl TxnResponse {
+    fn bulk_json<'a>(&self, outcome: &'a BulkOutcome) -> BulkJson<'a> {
+        BulkJson {
+            outcome,
+            desktop_path: self
+                .company
+                .as_ref()
+                .zip(outcome.receipt())
+                .map(|(company, receipt)| desktop_receipt_path(company, receipt)),
+        }
+    }
+
     /// Pagination accompanies transaction list data without changing its array shape.
     #[must_use]
     pub fn pagination(&self) -> Option<&Pagination> {

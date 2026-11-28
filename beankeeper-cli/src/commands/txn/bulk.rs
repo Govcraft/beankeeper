@@ -42,7 +42,8 @@ pub(super) struct SelectorArgs {
 
 impl SelectorArgs {
     fn resolve(self, db: &Db, company: &CompanySlug) -> Result<LineSelector, CliError> {
-        let value = db.read_snapshot(|reader| self.amounts.filter(reader, company, self.currency))?;
+        let value =
+            db.read_snapshot(|reader| self.amounts.filter(reader, company, self.currency))?;
         Ok(LineSelector {
             account: self.account,
             from: self.from,
@@ -85,7 +86,7 @@ impl BulkTxnRequest {
         let selector = self.selector.resolve(db, company)?;
         let request = BulkRequest::new(selector, self.change, self.reference, self.conflict)?;
         Ok(
-            match corrections::bulk(db, actor, company, request, self.dry_run)? {
+            match corrections::bulk(db, actor, company, &request, self.dry_run)? {
                 BulkSubmission::Applied(outcome) => TxnData::Bulk(outcome),
                 BulkSubmission::Proposed(proposal) => TxnData::CorrectionProposed(proposal),
             },
