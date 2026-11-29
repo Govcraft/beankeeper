@@ -2473,6 +2473,29 @@ fn composed_router_rejects_duplicate_and_reserved_tool_names() -> TestResult {
     Ok(())
 }
 
+/// The books end on the anchor and record sales as typed invoices.
+fn assert_current_demo_book(
+    demo: &Db,
+    slug: db::companies::CompanySlug,
+    anchor: chrono::NaiveDate,
+) -> TestResult {
+    let book = db::companies::Company::bind(demo.read(), slug)?;
+    let params = db::ListTransactionParams {
+        limit: -1,
+        ..Default::default()
+    };
+    let rows = db::list_transactions(&book, &params)?;
+    assert!(rows.iter().all(|row| row.date <= anchor));
+    assert!(rows.iter().any(|row| row.date == anchor));
+    let open = db::documents::open_items_as_of(&book, anchor)?;
+    let invoices = open
+        .iter()
+        .filter(|item| item.document.kind == db::documents::DocumentKind::Invoice)
+        .count();
+    assert_eq!(invoices, 4);
+    Ok(())
+}
+
 #[test]
 fn demo_host_tool_provisions_only_the_host_managed_path() -> TestResult {
     use beankeeper_cli::mcp::{DemoLedgerTool, http_router_with_host_tools};
@@ -2523,6 +2546,7 @@ fn demo_host_tool_provisions_only_the_host_managed_path() -> TestResult {
             let schema = demo["inputSchema"].to_string();
             assert!(schema.contains("credit_card"));
             assert!(!schema.contains("\"$ref\""));
+            assert_eq!(demo["inputSchema"]["properties"]["as_of"]["format"], "date");
 
             let not_allowed = session.call(Some(token(&ledger.writer)?), DemoLedgerTool::NAME)?;
             assert_eq!(payload(&not_allowed)?["code"], "FORBIDDEN");
@@ -2538,16 +2562,24 @@ fn demo_host_tool_provisions_only_the_host_managed_path() -> TestResult {
             };
             assert_eq!(call(json!({"path":"ignored.db"}))?["code"], "VALIDATION");
             assert_eq!(call(json!({"books":[]}))?["code"], "VALIDATION");
+            assert_eq!(call(json!({"as_of":"2027-02-30"}))?["code"], "VALIDATION");
+            assert_eq!(call(json!({"as_of":20_270_101}))?["code"], "VALIDATION");
             assert!(!destination.exists());
-            let result = call(json!({"country":"CA", "books":[{"kind":"sole_proprietorship"}]}))?;
+            // A pinned anchor keeps the books independent of the wall clock.
+            let anchor = chrono::NaiveDate::from_ymd_opt(2027, 1, 1).ok_or("anchor")?;
+            let result = call(json!({
+                "country":"CA", "books":[{"kind":"sole_proprietorship"}], "as_of": anchor
+            }))?;
             assert_eq!(result["is_demo"], true);
             assert_eq!(result["books"], 1);
+            assert_eq!(result["as_of"], anchor.to_string());
             assert_eq!(call(json!({}))?["code"], "VALIDATION");
 
             let demo = Db::open_existing(&destination, Some(&PASSPHRASE.into()))?;
             db::verification::VerifiedLedger::read(&demo)?;
             let companies = db::list_companies(demo.read())?;
             assert_eq!(companies[0].name, "Fictional Juniper Workshop 1");
+            assert_current_demo_book(&demo, companies[0].slug.clone(), anchor)?;
             let seeds = db::list_audit(
                 demo.read(),
                 &db::ListAuditParams {
