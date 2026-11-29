@@ -300,6 +300,9 @@ pub(crate) struct TxnList {
     /// Include both the original and reversal in results and counts.
     #[serde(default)]
     pub include_reversed: bool,
+    /// Match entry filters against lines a recategorization moved away and their offsets.
+    #[serde(default)]
+    pub include_recategorized: bool,
     #[serde(default)]
     pub count: bool,
 }

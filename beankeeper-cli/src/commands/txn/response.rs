@@ -25,6 +25,7 @@ use crate::db::{
     holds::{EntryStatus, SettlementOutcome, SettlementResult},
     ids::{EntryId, TransactionId},
     proposals::{Proposal, ProposalCreation},
+    recategorized::MovedLine,
     transactions::PostResult,
 };
 use crate::error::CliError;
@@ -39,6 +40,8 @@ pub(super) struct ListPage {
     pub rows: Vec<TransactionRow>,
     pub entries: HashMap<TransactionId, Vec<EntryRow>>,
     pub links: HashMap<TransactionId, Vec<TxnLink>>,
+    /// The original transaction each recategorization correction on the page corrects.
+    pub recategorizes: HashMap<TransactionId, TransactionId>,
     pub pagination: Pagination,
 }
 
@@ -48,6 +51,7 @@ pub(super) struct TransactionDetails {
     pub attachments: Vec<AttachmentRow>,
     pub clearings: HashMap<EntryId, Vec<Clearing>>,
     pub links: Vec<TxnLink>,
+    pub moved: Vec<MovedLine>,
 }
 
 pub(super) enum ReviewProposal {
@@ -130,6 +134,15 @@ struct TransactionWithLinks<'a, T> {
 }
 
 #[derive(Serialize)]
+struct DetailsJson<'a, T> {
+    #[serde(flatten)]
+    transaction: TransactionWithLinks<'a, T>,
+    /// Lines an active recategorization moved to another account.
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    recategorized: &'a [MovedLine],
+}
+
+#[derive(Serialize)]
 struct LinkJson<'a> {
     #[serde(flatten)]
     link: &'a TxnLink,
@@ -137,14 +150,67 @@ struct LinkJson<'a> {
     desktop_path: Option<String>,
 }
 
+#[derive(Serialize)]
+struct ListRowJson<'a, T> {
+    #[serde(flatten)]
+    transaction: TransactionWithLinks<'a, T>,
+    /// The original transaction, when this row is a recategorization correction.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recategorizes: Option<TransactionId>,
+}
+
+impl ListPage {
+    /// The rows as a table, then one line per correction naming its original.
+    fn write_table(&self, use_color: bool, out: &mut dyn Write) -> Result<(), CliError> {
+        writeln!(
+            out,
+            "{}",
+            table::render_transaction_list(&self.rows, use_color)
+        )?;
+        for row in &self.rows {
+            if let Some(original) = self.recategorizes.get(&row.id) {
+                writeln!(
+                    out,
+                    "Transaction {} recategorizes transaction {original}.",
+                    row.id
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One sentence describing an active move of a line on the shown transaction.
+fn write_moved_line(moved: &MovedLine, out: &mut dyn Write) -> Result<(), CliError> {
+    let (verb, preposition) = if moved.split {
+        ("split", "into")
+    } else {
+        ("moved", "to")
+    };
+    writeln!(
+        out,
+        "Entry {} {verb} from {} {preposition} {} by transaction {} on {}. Use receipt {} to undo it.",
+        moved.entry_id,
+        moved.from_account,
+        moved.to_accounts.join(", "),
+        moved.correction_id,
+        moved.date,
+        moved.receipt_id
+    )?;
+    Ok(())
+}
+
 impl Serialize for ListPage {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         json::transaction_list_data(&self.rows, &self.entries)
             .into_iter()
             .zip(&self.rows)
-            .map(|(transaction, row)| TransactionWithLinks {
-                transaction,
-                links: self.links.get(&row.id).map_or(&[], Vec::as_slice),
+            .map(|(transaction, row)| ListRowJson {
+                transaction: TransactionWithLinks {
+                    transaction,
+                    links: self.links.get(&row.id).map_or(&[], Vec::as_slice),
+                },
+                recategorizes: self.recategorizes.get(&row.id).copied(),
             })
             .collect::<Vec<_>>()
             .serialize(serializer)
@@ -160,9 +226,12 @@ impl Serialize for TransactionDetails {
             &self.clearings,
         )
         .map_err(S::Error::custom)?;
-        TransactionWithLinks {
-            transaction,
-            links: &self.links,
+        DetailsJson {
+            transaction: TransactionWithLinks {
+                transaction,
+                links: &self.links,
+            },
+            recategorized: &self.moved,
         }
         .serialize(serializer)
     }
@@ -347,13 +416,7 @@ impl TxnResponse {
             TxnData::List(page) if format == OutputFormat::Csv => {
                 write!(out, "{}", csv::render_transactions(&page.rows)?)?;
             }
-            TxnData::List(page) => {
-                writeln!(
-                    out,
-                    "{}",
-                    table::render_transaction_list(&page.rows, use_color)
-                )?;
-            }
+            TxnData::List(page) => page.write_table(use_color, out)?,
             TxnData::Count(count) => writeln!(out, "{count}")?,
             TxnData::Details(details) if format == OutputFormat::Csv => {
                 write!(
@@ -372,6 +435,9 @@ impl TxnResponse {
                 writeln!(out, "{rendered}")?;
                 for link in &details.links {
                     writeln!(out, "{}", link.spec())?;
+                }
+                for moved in &details.moved {
+                    write_moved_line(moved, out)?;
                 }
                 if !details.attachments.is_empty() {
                     writeln!(
