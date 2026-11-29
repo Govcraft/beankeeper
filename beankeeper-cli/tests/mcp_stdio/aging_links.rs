@@ -435,3 +435,80 @@ fn mcp_writes_refuse_new_references_with_the_reserved_prefix() -> TestResult {
     assert_eq!(listed["data"]["count"], 0);
     Ok(())
 }
+
+#[test]
+fn txn_link_refuses_a_reversed_payment_link_and_warns_when_direction_is_unknown() -> TestResult {
+    let dir = tempdir()?;
+    let path = dir.path().join("direction.db");
+    seed(&path)?;
+    let mut client = open_client(&path)?;
+    client.success(
+        "account_create",
+        &json!({"company":"acme", "code":"1200", "name":"Receivables", "account_type":"asset"}),
+    )?;
+    let invoice = id(&client.success("txn_post", &charge("INV-1", "100.00", "2026-03-01"))?)?;
+    let paid = payment("PAY-1", "100.00", "2026-03-05", "");
+    let mut paid = paid;
+    paid.as_object_mut().map(|fields| fields.remove("meta"));
+    let pay = id(&client.success("txn_post", &paid)?)?;
+
+    // Charge -> payment is refused with the right order named.
+    let reversed = client.call(
+        "txn_link",
+        &json!({"company":"acme", "source_id":invoice, "target_id":pay, "kind":"payment"}),
+    )?;
+    assert_eq!(reversed["result"]["isError"], true, "{reversed}");
+    let error = super::payload(&reversed)?;
+    assert_eq!(error["code"], "VALIDATION");
+    let expected = format!(
+        "payment link is reversed: transaction #{invoice} is the charge and #{pay} the payment \
+         on account 1200; record it as `txn link {pay} {invoice} --kind payment` (source = the \
+         payment, target = the charge it paid)"
+    );
+    assert_eq!(
+        error["message"].as_str(),
+        Some(expected.as_str()),
+        "{error}"
+    );
+    // The CLI refuses it the same way, and nothing was recorded.
+    let cli = bk(&path)?
+        .args(["--company", "acme", "txn", "link"])
+        .args([invoice.to_string(), pay.to_string()])
+        .args(["--kind", "payment"])
+        .assert()
+        .failure();
+    let stderr = String::from_utf8_lossy(&cli.get_output().stderr).into_owned();
+    assert!(stderr.contains(&expected), "{stderr}");
+
+    // Payment -> charge is accepted without a warning.
+    let linked = client.success(
+        "txn_link",
+        &json!({"company":"acme", "source_id":pay, "target_id":invoice, "kind":"payment"}),
+    )?;
+    assert!(linked.get("warnings").is_none(), "{linked}");
+
+    // Two charges share the account but neither settles: accepted, with a
+    // warning in the result.
+    let other = id(&client.success("txn_post", &charge("INV-2", "5.00", "2026-03-02"))?)?;
+    let unknown = client.success(
+        "txn_link",
+        &json!({"company":"acme", "source_id":other, "target_id":invoice, "kind":"payment"}),
+    )?;
+    let warning = unknown["warnings"][0].as_str().unwrap_or_default();
+    assert!(
+        warning.starts_with(&format!(
+            "could not tell which transaction is the payment: #{other} and #{invoice}"
+        )),
+        "{unknown}"
+    );
+    // Other kinds are never checked: a charge may relate to a payment.
+    let mut second = payment("PAY-2", "1.00", "2026-03-06", "");
+    second.as_object_mut().map(|fields| fields.remove("meta"));
+    let refund = id(&client.success("txn_post", &second)?)?;
+    let related = client.success(
+        "txn_link",
+        &json!({"company":"acme", "source_id":invoice, "target_id":refund, "kind":"related"}),
+    )?;
+    assert!(related.get("warnings").is_none(), "{related}");
+    Ok(())
+}
