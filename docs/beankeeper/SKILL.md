@@ -483,7 +483,7 @@ validated names and paths supplied through `--ledger`.
 - Call `txn_post` with `debits` and `credits` arrays of `{account, amount, memo?}`. Amounts are decimal strings in major units. Direct grants post immediately. Propose-only grants return a pending proposal. Supply a stable `reference` and `on_conflict: "skip"` for retries of posted references. Find a pending reference with `txn_proposals`. `meta` is a map of string keys to string values; `tax` is an array of `account=category` strings.
 - Call `txn_meta_set` with `company`, exactly one of `id` or `reference`, and `values: {"status":"pending"}`. Legacy arrays such as `["status=pending"]` still work. `txn_meta_unset` takes the same selector and `keys: ["status"]`. Report the returned `receipt` to the owner. Pass it with `company` to `audit_undo` using your signed bookkeeper grant when they ask for a correction. Read-only mode omits both write tools.
 - Call `txn_reverse` with `company` and the original `id` to create a linked mirror posting; optional fields are `date`, `description`, and `reference`. Supply the same explicit `reference` on retries to get `skipped: true` and `existing_id`. Reconciled transactions cannot be reversed. Existing clearings stay on the original; reversal entries start uncleared. This write tool is absent in read-only mode.
-- Call `txn_list` or `txn_show` to inspect posted entries. Lists, counts, and pagination totals hide both sides of reversed pairs by default. Include them with MCP `"include_reversed": true` or CLI `bk txn list --include-reversed`. `txn_list` filters such as `direction` and `limit` are optional; `limit` defaults to 50 and `-1` returns every match. Use `report` with the required `kind` (for example `trial-balance`, `ledger`, or `cash-flow`) and the corresponding CLI options in snake_case.
+- Call `txn_list` or `txn_show` to inspect posted entries. Lists, counts, and pagination totals hide both sides of reversed pairs by default. Include them with MCP `"include_reversed": true` or CLI `bk txn list --include-reversed`. Use `report` with `kind` (for example `trial-balance`, `ledger`, or `cash-flow`) and the corresponding CLI options in snake_case.
 - For `report` with `kind: "reconciliation"`, `mode` accepts `bank` (default) or `settlement`. Settlement mode requires `statement` and accepts `link_key` (default `applies_to`) for payment-to-charge metadata links.
 - Use `security_create`, `security_list`, and `security_price` to register symbols, inspect them and record price observations. Trade with `investment_buy` / `investment_sell`, inspect basis with `investment_lots`, and value positions with `investment_holdings`. Quantities and input money are decimal strings; `company` is required. Read-only mode retains the three inspection tools and hides the four writes. See [securities and investment lots](#securities-and-investment-lots) for account setup and trade rules.
 - Use `budget_list`, `budget_set`, `budget_delete`, and `txn_clear` for their CLI equivalents. Budget deletion is confirmed by calling the tool. `txn_clear.batch` accepts an in-memory array of `{reference, amount?}` rows with an `account`; it never reads a file or stdin.
@@ -515,6 +515,15 @@ postings carry the reserved `beankeeper_source` metadata key with value `demo`.
 Use `bk audit log --action demo_seed` or MCP `audit_log` with action `demo_seed`
 to see who initialized the sample books. [Demo report and audit notes](../reports.md)
 
+Demo books are dated over the current month and the two months before it, and
+no posting is later than the day they were created, so default report periods
+show figures. Sales are typed invoices and purchases are typed bills for
+fictional customers and vendors, with payments applied by `document_allocate`.
+When the owner asks you to extend the demo, follow the same pattern: create or
+reuse counterparties, issue invoices and bills with `document_draft` and
+`document_issue`, post each payment once and apply it with `document_allocate`.
+Do not record invoices as plain journals linked afterwards with `applies_to`.
+
 To tailor the books, ask about the owner's country, broad work situation, book
 types, account types, and currencies. Send only those choices as a JSON profile.
 Use `bk init --demo --path tailored.db --profile -` with the profile on stdin,
@@ -525,8 +534,9 @@ uses fictional names and amounts and keeps the interview in memory.
 [Profile example and defaults](../../README.md#tailor-the-demo-to-your-situation)
 
 Desktop hosts can provision a separate demo ledger with
-`beankeeper_cli::commands::init::create_demo_ledger_from_profile` or serve
-`beankeeper_cli::mcp::DemoLedgerTool`. Configure the generated ledger's access and
+`beankeeper_cli::commands::init::create_demo_ledger_from_profile`, passing
+`DemoAnchor::today()`, or serve `beankeeper_cli::mcp::DemoLedgerTool`, which
+reports the date in `as_of`. Configure the generated ledger's access and
 policy before serving it. [Host configuration](../mcp-host-tools.md#tailored-demo-books)
 
 ## Period close and locking

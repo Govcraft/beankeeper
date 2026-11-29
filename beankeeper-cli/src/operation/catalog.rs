@@ -61,7 +61,7 @@ macro_rules! ledger_operations {
             AgentLimitShow => ("agent.limit.show", Read, cli_only(LocalAdministration)),
             AgentList => ("agent.list", Read, cli_only(LocalAdministration)),
             PolicyShow => ("policy.show", Read, cli_only(LocalAdministration)),
-            Report => ("report", Read, mcp_only(ReportKinds, report, Report, "Run a financial report for company. Set kind to the report to run (required); each kind below lists the fields it accepts. Use chart=true for supported charts and chart_all=true for all series. Optional fields unless marked required:
+            Report => ("report", Read, mcp_only(ReportKinds, report, Report, "Run a financial report for company. Use chart=true for supported charts and chart_all=true for all series. Optional fields unless marked required:
 - trend: metric (required), from, to, period, currency, compare, explain_change.
 - trial-balance: from, to or as_of, account_type, currency, period, compare, explain_change.
 - balance: account (required), from, to or as_of, currency, compare, explain_change.

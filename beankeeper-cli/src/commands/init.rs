@@ -9,11 +9,12 @@ use tempfile::NamedTempFile;
 use crate::cli::Cli;
 use crate::db::connection::Db;
 use crate::db::{Actor, CreateAccountParams, verification::VerifiedLedger};
-pub use crate::demo::DemoProfile;
+pub use crate::demo::{DemoAnchor, DemoProfile};
 use crate::error::CliError;
 use crate::operation::Operation;
 use crate::passphrase;
 
+mod demo_documents;
 mod demo_features;
 mod tailored;
 
@@ -53,8 +54,9 @@ impl DemoSelection {
 /// Creates a new database file (or overwrites if `--force`), optionally
 /// encrypted with a passphrase. When `--demo` is set, populates the database
 /// with three sample companies (two business + one personal), charts of
-/// accounts, intercompany-linked transactions, and Q1 2025 feature examples
-/// for automation, budgets, taxes, investments, loans, and settlement.
+/// accounts, intercompany-linked transactions, customers, vendors, typed
+/// invoices and bills, and feature examples for automation, budgets, taxes,
+/// investments, loans, and settlement, dated over the months up to today.
 ///
 /// # Errors
 ///
@@ -119,14 +121,19 @@ pub(super) fn run_selected(
         std::fs::remove_file(db_path)?;
     }
 
+    // The command boundary is the only place that reads the clock.
+    let anchor = DemoAnchor::today();
     match demo {
         DemoSelection::Off { .. } => {
             Db::open(db_path, passphrase.as_ref())?;
         }
         DemoSelection::Walkthrough { .. } => {
-            create_demo_ledger(db_path, passphrase.as_ref(), &cli.principal())?;
+            create_demo_ledger(db_path, passphrase.as_ref(), &cli.principal(), anchor)?;
             if !cli.verbosity.quiet {
-                eprintln!("[ok] Populated demo data (3 companies, Q1 2025 walkthrough data)");
+                eprintln!(
+                    "[ok] Populated demo data (3 companies, walkthrough data through {})",
+                    anchor.date()
+                );
             }
         }
         DemoSelection::Profile(profile) => {
@@ -135,6 +142,7 @@ pub(super) fn run_selected(
                 passphrase.as_ref(),
                 &cli.principal(),
                 &profile,
+                anchor,
             )?;
             if !cli.verbosity.quiet {
                 eprintln!("[ok] Populated tailored synthetic demo books");
@@ -173,7 +181,9 @@ impl DemoLedger {
 ///
 /// The built-in fixtures use the normal audited company, account and posting
 /// operations. The caller creates the companies and records the `demo_seed`
-/// event. A synthetic actor writes the generated activity. A supplied passphrase
+/// event. A synthetic actor writes the generated activity. Every date is
+/// derived from `anchor`, and no posting is dated after it; pass
+/// [`DemoAnchor::today`] for books that look current. A supplied passphrase
 /// encrypts the new database. The caller configures access and policy before
 /// serving the ledger.
 ///
@@ -184,17 +194,20 @@ pub fn create_demo_ledger(
     path: &Path,
     passphrase: Option<&SecretString>,
     actor: &Actor,
+    anchor: DemoAnchor,
 ) -> Result<DemoLedger, CliError> {
     stage_demo_ledger(path, passphrase, actor, |db| {
         seed_companies(db, actor)?;
-        populate_demo_data(db)
+        populate_demo_data(db, anchor)
     })
 }
 
 /// Create a verified ledger containing synthetic books shaped by an interview.
 ///
 /// The profile is used in memory. The ledger contains generated sample data
-/// and the normal demo provenance marker. A supplied passphrase encrypts it.
+/// and the normal demo provenance marker. Generation is determined by the
+/// profile and `anchor`: activity covers the months up to the anchor and no
+/// posting is dated after it. A supplied passphrase encrypts the ledger.
 /// # Errors
 /// Returns an error if the destination is occupied, a sidecar is present, the
 /// passphrase is empty, or the ledger cannot be created, verified or published.
@@ -203,9 +216,10 @@ pub fn create_demo_ledger_from_profile(
     passphrase: Option<&SecretString>,
     actor: &Actor,
     profile: &DemoProfile,
+    anchor: DemoAnchor,
 ) -> Result<DemoLedger, CliError> {
     stage_demo_ledger(path, passphrase, actor, |db| {
-        tailored::seed(db, actor, profile)
+        tailored::seed(db, actor, profile, anchor)
     })
 }
 
@@ -258,7 +272,7 @@ fn post(
     context: (&Db, &crate::db::Actor),
     company: &str,
     desc: &str,
-    date: &str,
+    date: NaiveDate,
     entries: &[PostEntryParams],
     reference: (&str, Option<crate::db::ids::TransactionId>),
 ) -> Result<crate::db::ids::TransactionId, CliError> {
@@ -268,7 +282,7 @@ fn post(
 fn post_with_metadata(
     context: (&Db, &crate::db::Actor),
     company: &str,
-    description_and_date: (&str, &str),
+    description_and_date: (&str, NaiveDate),
     entries: &[PostEntryParams],
     reference: (&str, Option<crate::db::ids::TransactionId>),
     metadata: Option<&str>,
@@ -289,7 +303,7 @@ fn post_with_metadata(
                 description: desc,
                 metadata,
                 currency: beankeeper::types::Currency::USD,
-                date: date.parse::<crate::cli::CalendarDateArg>()?.into(),
+                date,
                 entries,
                 correlate: correlate.map(Into::into),
                 reference: Some(reference),
@@ -304,6 +318,12 @@ fn post_with_metadata(
 }
 
 use crate::db::{amounts::PositiveMinorUnits, transactions::PostEntryParams};
+use chrono::NaiveDate;
+
+/// Month name used in recurring demo descriptions, such as "March office rent".
+fn month_name(date: NaiveDate) -> String {
+    date.format("%B").to_string()
+}
 
 fn demo_amount(amount: i64) -> PositiveMinorUnits {
     amount
@@ -385,16 +405,27 @@ fn dr_memo(code: &str, amount: i64, memo: &str) -> PostEntryParams {
 /// - Owner invests into acme-consulting from personal funds
 /// - acme-consulting pays acme-products for software licences
 /// - acme-consulting pays the owner (salary draw to personal)
-fn populate_demo_data(db: &Db) -> Result<(), CliError> {
+///
+/// Activity covers the anchor's month and the two months before it, so this
+/// month, the prior month and the year to date all contain entries.
+fn populate_demo_data(db: &Db, anchor: DemoAnchor) -> Result<(), CliError> {
     let actor = &Actor::demo();
     seed_accounts(db, actor)?;
-    seed_consulting_transactions(db, actor)?;
-    seed_products_transactions(db, actor)?;
-    seed_personal_transactions(db, actor)?;
-    seed_intercompany_transactions(db, actor)?;
-    demo_features::seed(db, actor)?;
+    seed_consulting_transactions(db, actor, anchor)?;
+    seed_products_transactions(db, actor, anchor)?;
+    seed_personal_transactions(db, actor, anchor)?;
+    seed_intercompany_transactions(db, actor, anchor)?;
+    demo_features::seed(db, actor, anchor)?;
 
     Ok(())
+}
+
+fn open_items<'a>(
+    db: &'a Db,
+    actor: &'a Actor,
+    company: &'a crate::db::companies::CompanySlug,
+) -> demo_documents::OpenItems<'a> {
+    demo_documents::OpenItems { db, actor, company }
 }
 
 /// Create the three demo companies.
@@ -742,88 +773,132 @@ fn seed_personal_accounts(db: &Db, actor: &crate::db::Actor) -> Result<(), CliEr
 }
 
 /// Seed the acme-consulting demo transactions.
-fn seed_consulting_transactions(db: &Db, actor: &crate::db::Actor) -> Result<(), CliError> {
+fn seed_consulting_transactions(
+    db: &Db,
+    actor: &crate::db::Actor,
+    anchor: DemoAnchor,
+) -> Result<(), CliError> {
     // C1. Owner invests $25,000 into consulting LLC
-    let _c1 = post(
+    post(
         (db, actor),
         "acme-consulting",
         "Owner capital contribution",
-        "2025-01-01",
+        anchor.month_day(2, 1),
         &[dr("1000", 2_500_000), cr("3000", 2_500_000)],
         ("AC-001", None),
     )?;
 
-    // C2. Pay January rent
-    post(
-        (db, actor),
-        "acme-consulting",
-        "January office rent",
-        "2025-01-05",
-        &[dr_tax("5000", 250_000, "rent"), cr("1000", 250_000)],
-        ("AC-002", None),
-    )?;
+    // C2-C3. Office rent for the two months before this one. This month's
+    // rent is the pending schedule in `demo_features`.
+    for (months_back, reference) in [(2, "AC-002"), (1, "AC-003")] {
+        let date = anchor.month_day(months_back, 5);
+        post(
+            (db, actor),
+            "acme-consulting",
+            &format!("{} office rent", month_name(date)),
+            date,
+            &[dr_tax("5000", 250_000, "rent"), cr("1000", 250_000)],
+            (reference, None),
+        )?;
+    }
+    seed_consulting_documents(db, actor, anchor)
+}
 
-    // C3. Invoice client for January consulting
-    post(
-        (db, actor),
-        "acme-consulting",
-        "Invoice #101 - Globex Corp",
-        "2025-01-15",
-        &[dr("1100", 1_200_000), cr_tax("4000", 1_200_000, "income")],
-        ("AC-003", None),
-    )?;
+/// Customer invoices in each aging state and supplier bills, settled by allocation.
+fn seed_consulting_documents(
+    db: &Db,
+    actor: &crate::db::Actor,
+    anchor: DemoAnchor,
+) -> Result<(), CliError> {
+    use crate::db::{counterparties::CounterpartyRole, documents::DocumentKind};
 
-    // C4. Collect payment from Globex
-    post(
-        (db, actor),
-        "acme-consulting",
-        "Payment from Globex Corp",
-        "2025-01-28",
-        &[dr("1000", 1_200_000), cr("1100", 1_200_000)],
-        ("AC-004", None),
+    let company = "acme-consulting".parse()?;
+    let items = open_items(db, actor, &company);
+    let globex = items.party("Globex Corp (fictional)", CounterpartyRole::Customer, 30)?;
+    let initech = items.party("Initech (fictional)", CounterpartyRole::Customer, 30)?;
+    let supplier = items.party(
+        "Paper Trail Supply (fictional)",
+        CounterpartyRole::Vendor,
+        30,
     )?;
-
-    // C5. Buy office supplies
-    post(
-        (db, actor),
-        "acme-consulting",
-        "Office supplies - paper and toner",
-        "2025-02-03",
-        &[dr_tax("5200", 27_500, "supplies"), cr("1000", 27_500)],
-        ("AC-005", None),
-    )?;
-
-    // C6. Invoice client for February consulting
-    post(
-        (db, actor),
-        "acme-consulting",
-        "Invoice #102 - Initech",
-        "2025-02-15",
-        &[dr("1100", 850_000), cr_tax("4000", 850_000, "income")],
-        ("AC-006", None),
-    )?;
-
-    // C7. Pay February rent
-    post(
-        (db, actor),
-        "acme-consulting",
-        "February office rent",
-        "2025-02-05",
-        &[dr_tax("5000", 250_000, "rent"), cr("1000", 250_000)],
-        ("AC-007", None),
-    )?;
-
+    // Fully paid, overdue, partly paid and not yet due under net-30 terms:
+    // (number, customer, amount, issued days ago, payment days ago and amount).
+    for (number, party, amount, issued, payment) in [
+        ("INV-101", &globex, 1_200_000, 58, Some((44, 1_200_000))),
+        ("INV-102", &initech, 850_000, 48, None),
+        ("INV-103", &globex, 600_000, 20, Some((5, 250_000))),
+        ("INV-104", &initech, 400_000, 0, None),
+    ] {
+        let document = items.issue(&demo_documents::DemoDocument {
+            kind: DocumentKind::Invoice,
+            number,
+            party,
+            control: "1100",
+            account: "4000",
+            description: "Consulting services",
+            amount: demo_amount(amount),
+            issued: anchor.days_before(issued),
+            due: None,
+        })?;
+        if let Some((days_ago, paid)) = payment {
+            let on = anchor.days_before(days_ago);
+            let id = post(
+                (db, actor),
+                "acme-consulting",
+                &format!("Customer payment for {number}"),
+                on,
+                &[dr("1000", paid), cr("1100", paid)],
+                (&format!("AC-PAY-{number}"), None),
+            )?;
+            items.allocate(id, on, &document, demo_amount(paid))?;
+        }
+    }
+    // Paper and toner: last month's bill is paid; this month's is still open.
+    for (number, months_back, amount, paid) in [
+        ("BILL-201", 1, 27_500, Some(18)),
+        ("BILL-202", 0, 18_000, None),
+    ] {
+        let document = items.issue(&demo_documents::DemoDocument {
+            kind: DocumentKind::Bill,
+            number,
+            party: &supplier,
+            control: "2000",
+            account: "5200",
+            description: "Office supplies - paper and toner",
+            amount: demo_amount(amount),
+            issued: anchor.month_day(months_back, 3),
+            due: None,
+        })?;
+        if let Some(day) = paid {
+            let on = anchor.month_day(months_back, day);
+            let id = post(
+                (db, actor),
+                "acme-consulting",
+                &format!("Supplier payment for {number}"),
+                on,
+                &[dr("2000", amount), cr("1000", amount)],
+                (&format!("AC-PAY-{number}"), None),
+            )?;
+            items.allocate(id, on, &document, demo_amount(amount))?;
+        }
+    }
     Ok(())
 }
 
 /// Seed the acme-products demo transactions.
-fn seed_products_transactions(db: &Db, actor: &crate::db::Actor) -> Result<(), CliError> {
+fn seed_products_transactions(
+    db: &Db,
+    actor: &crate::db::Actor,
+    anchor: DemoAnchor,
+) -> Result<(), CliError> {
+    use crate::db::{counterparties::CounterpartyRole, documents::DocumentKind};
+
     // P1. Owner invests $15,000 into products company
-    let _p1 = post(
+    post(
         (db, actor),
         "acme-products",
         "Owner capital contribution",
-        "2025-01-01",
+        anchor.month_day(2, 1),
         &[dr("1000", 1_500_000), cr("3000", 1_500_000)],
         ("AP-001", None),
     )?;
@@ -833,7 +908,7 @@ fn seed_products_transactions(db: &Db, actor: &crate::db::Actor) -> Result<(), C
         (db, actor),
         "acme-products",
         "Initial widget inventory (500 units)",
-        "2025-01-08",
+        anchor.month_day(2, 8),
         &[
             dr_memo("1200", 500_000, "500 widgets @ $10"),
             cr("1000", 500_000),
@@ -841,143 +916,170 @@ fn seed_products_transactions(db: &Db, actor: &crate::db::Actor) -> Result<(), C
         ("AP-002", None),
     )?;
 
-    // P3. Sell 100 widgets to retail customer
+    // P3. Shipping costs for the first month
+    let shipped = anchor.month_day(2, 31);
     post(
         (db, actor),
         "acme-products",
-        "Widget sale - 100 units",
-        "2025-01-20",
-        &[dr("1100", 250_000), cr_tax("4000", 250_000, "income")],
+        &format!("Shipping costs - {}", month_name(shipped)),
+        shipped,
+        &[dr_tax("5100", 35_000, "shipping"), cr("1000", 35_000)],
         ("AP-003", None),
     )?;
 
-    // P4. Record COGS for that sale
-    post(
-        (db, actor),
-        "acme-products",
-        "COGS - 100 widgets sold",
-        "2025-01-20",
-        &[dr_tax("5000", 100_000, "cogs"), cr("1200", 100_000)],
-        ("AP-004", None),
-    )?;
-
-    // P5. Collect payment from retail customer
-    post(
-        (db, actor),
-        "acme-products",
-        "Payment received - widget sale",
-        "2025-02-01",
-        &[dr("1000", 250_000), cr("1100", 250_000)],
-        ("AP-005", None),
-    )?;
-
-    // P6. Pay shipping costs
-    post(
-        (db, actor),
-        "acme-products",
-        "Shipping costs - January",
-        "2025-01-31",
-        &[dr_tax("5100", 35_000, "shipping"), cr("1000", 35_000)],
-        ("AP-006", None),
-    )?;
-
+    // P4-P7. Invoiced widget sales with their cost of goods sold. The first
+    // invoice is paid in full; this month's invoice is not yet due.
+    let company = "acme-products".parse()?;
+    let items = open_items(db, actor, &company);
+    let retailer = items.party("Bright Retail (fictional)", CounterpartyRole::Customer, 30)?;
+    for (number, units, issued, cogs_reference, payment) in [
+        (
+            "INV-P-001",
+            100,
+            anchor.month_day(2, 20),
+            "AP-004",
+            Some(anchor.month_day(1, 1)),
+        ),
+        ("INV-P-002", 60, anchor.month_day(0, 6), "AP-006", None),
+    ] {
+        let price = units * 2_500;
+        let document = items.issue(&demo_documents::DemoDocument {
+            kind: DocumentKind::Invoice,
+            number,
+            party: &retailer,
+            control: "1100",
+            account: "4000",
+            description: &format!("Widget sale - {units} units"),
+            amount: demo_amount(price),
+            issued,
+            due: None,
+        })?;
+        post(
+            (db, actor),
+            "acme-products",
+            &format!("COGS - {units} widgets sold"),
+            issued,
+            &[
+                dr_tax("5000", units * 1_000, "cogs"),
+                cr("1200", units * 1_000),
+            ],
+            (cogs_reference, None),
+        )?;
+        if let Some(on) = payment {
+            let id = post(
+                (db, actor),
+                "acme-products",
+                &format!("Customer payment for {number}"),
+                on,
+                &[dr("1000", price), cr("1100", price)],
+                ("AP-005", None),
+            )?;
+            items.allocate(id, on, &document, demo_amount(price))?;
+        }
+    }
     Ok(())
 }
 
 /// Seed the personal-books demo transactions.
-fn seed_personal_transactions(db: &Db, actor: &crate::db::Actor) -> Result<(), CliError> {
-    // R1. Starting balance (savings)
-    post(
-        (db, actor),
-        "personal",
-        "Opening balance - savings",
-        "2025-01-01",
-        &[dr("1100", 5_000_000), cr("3000", 5_000_000)],
-        ("PR-001", None),
-    )?;
+fn seed_personal_transactions(
+    db: &Db,
+    actor: &crate::db::Actor,
+    anchor: DemoAnchor,
+) -> Result<(), CliError> {
+    use crate::db::counterparties::CounterpartyRole;
 
-    // R2. Starting balance (checking)
-    post(
-        (db, actor),
-        "personal",
-        "Opening balance - checking",
-        "2025-01-01",
-        &[dr("1000", 500_000), cr("3000", 500_000)],
-        ("PR-002", None),
-    )?;
+    let company = "personal".parse()?;
+    let items = open_items(db, actor, &company);
+    let landlord = items.party("Maple Apartments (fictional)", CounterpartyRole::Vendor, 0)?;
+    let grocer = items.party("Orchard Market (fictional)", CounterpartyRole::Vendor, 0)?;
 
-    // R3. Pay personal rent
-    post(
-        (db, actor),
-        "personal",
-        "January apartment rent",
-        "2025-01-03",
-        &[dr_tax("5000", 180_000, "housing"), cr("1000", 180_000)],
-        ("PR-003", None),
-    )?;
+    // R1-R2. Starting balances in savings and checking
+    for (description, account, amount, reference) in [
+        ("Opening balance - savings", "1100", 5_000_000, "PR-001"),
+        ("Opening balance - checking", "1000", 500_000, "PR-002"),
+    ] {
+        post(
+            (db, actor),
+            "personal",
+            description,
+            anchor.month_day(2, 1),
+            &[dr(account, amount), cr("3000", amount)],
+            (reference, None),
+        )?;
+    }
 
-    // R4. Groceries
-    post(
+    // R3-R5. Apartment rent each month, paid to the same landlord
+    for (months_back, reference) in [(2, "PR-003"), (1, "PR-004"), (0, "PR-005")] {
+        let date = anchor.month_day(months_back, 3);
+        let id = post(
+            (db, actor),
+            "personal",
+            &format!("{} apartment rent", month_name(date)),
+            date,
+            &[dr_tax("5000", 180_000, "housing"), cr("1000", 180_000)],
+            (reference, None),
+        )?;
+        items.associate(&landlord, id)?;
+    }
+
+    // R6. Groceries on the credit card
+    let groceries = post(
         (db, actor),
         "personal",
         "Weekly groceries",
-        "2025-01-07",
+        anchor.month_day(2, 7),
         &[dr_tax("5100", 18_550, "food"), cr("2000", 18_550)],
-        ("PR-004", None),
+        ("PR-006", None),
     )?;
+    items.associate(&grocer, groceries)?;
 
-    // R5. Utilities
+    // R7. Utilities
     post(
         (db, actor),
         "personal",
         "Electric and internet",
-        "2025-01-15",
+        anchor.month_day(2, 15),
         &[dr_tax("5200", 21_000, "utilities"), cr("1000", 21_000)],
-        ("PR-005", None),
+        ("PR-007", None),
     )?;
 
-    // R6. Pay February rent
-    post(
-        (db, actor),
-        "personal",
-        "February apartment rent",
-        "2025-02-03",
-        &[dr_tax("5000", 180_000, "housing"), cr("1000", 180_000)],
-        ("PR-006", None),
-    )?;
-
-    // R7. Investment dividend
+    // R8. Investment dividend
     post(
         (db, actor),
         "personal",
         "Quarterly dividend - index fund",
-        "2025-01-31",
+        anchor.month_day(2, 31),
         &[dr("1100", 32_000), cr_tax("4100", 32_000, "investment")],
-        ("PR-007", None),
+        ("PR-008", None),
     )?;
 
     Ok(())
 }
 
 /// Seed the intercompany demo transactions (mirror pairs with correlation).
-fn seed_intercompany_transactions(db: &Db, actor: &crate::db::Actor) -> Result<(), CliError> {
+fn seed_intercompany_transactions(
+    db: &Db,
+    actor: &crate::db::Actor,
+    anchor: DemoAnchor,
+) -> Result<(), CliError> {
     // IC1. Owner funds acme-consulting from personal savings
     //   personal side: savings down, receivable from consulting up
     //   consulting side: already recorded as C1 above — but that was equity.
     //   This is a separate loan: owner lends $5,000 to consulting.
+    let lent = anchor.month_day(2, 2);
     let ic1_personal = post(
         (db, actor),
         "personal",
         "Loan to Acme Consulting",
-        "2025-01-02",
+        lent,
         &[dr("1500", 500_000), cr("1100", 500_000)],
         ("IC-001-P", None),
     )?;
-    let _ic1_consulting = post(
+    post(
         (db, actor),
         "acme-consulting",
         "Loan from owner (personal)",
-        "2025-01-02",
+        lent,
         &[dr("1000", 500_000), cr("2500", 500_000)],
         ("IC-001-C", Some(ic1_personal)),
     )?;
@@ -985,24 +1087,25 @@ fn seed_intercompany_transactions(db: &Db, actor: &crate::db::Actor) -> Result<(
     // IC2. acme-consulting buys software licences from acme-products
     //   consulting side: software expense, payable to acme-products
     //   products side: receivable from consulting, licence revenue
+    let licensed = anchor.month_day(1, 1);
     let ic2_consulting = post(
         (db, actor),
         "acme-consulting",
         "Software licences from Acme Products",
-        "2025-02-01",
+        licensed,
         &[dr_tax("5100", 360_000, "software"), cr("2000", 360_000)],
         ("IC-002-C", None),
     )?;
-    let _ic2_products = post(
+    post(
         (db, actor),
         "acme-products",
         "Licence sale to Acme Consulting",
-        "2025-02-01",
+        licensed,
         &[dr("1500", 360_000), cr_tax("4100", 360_000, "income")],
         ("IC-002-P", Some(ic2_consulting)),
     )?;
 
-    // IC3. Payroll – February salary with withholdings (split transaction)
+    // IC3. Payroll – last month's salary with withholdings (split transaction)
     //
     //   Gross: $5,000.00
     //     Federal withholding:  $600.00  (12%)
@@ -1025,11 +1128,13 @@ fn seed_intercompany_transactions(db: &Db, actor: &crate::db::Actor) -> Result<(
     //     CR  4000 Salary Income        $5,000.00  (gross)
     //
     //   Intercompany link is on the net cash transfer ($3,767.50).
+    let paid = anchor.month_day(1, 15);
+    let month = month_name(paid);
     let ic3_consulting = post(
         (db, actor),
         "acme-consulting",
-        "February payroll - owner salary",
-        "2025-02-15",
+        &format!("{month} payroll - owner salary"),
+        paid,
         &[
             dr_tax("5300", 500_000, "payroll"),
             cr_tax("2600", 60_000, "payroll-tax"),
@@ -1039,11 +1144,11 @@ fn seed_intercompany_transactions(db: &Db, actor: &crate::db::Actor) -> Result<(
         ],
         ("IC-003-C", None),
     )?;
-    let _ic3_personal = post(
+    post(
         (db, actor),
         "personal",
-        "February paycheck from Acme Consulting",
-        "2025-02-15",
+        &format!("{month} paycheck from Acme Consulting"),
+        paid,
         &[
             dr("1000", 376_750),
             dr_tax("5300", 60_000, "fed-tax"),
@@ -1057,19 +1162,20 @@ fn seed_intercompany_transactions(db: &Db, actor: &crate::db::Actor) -> Result<(
     // IC4. acme-consulting settles intercompany payable to acme-products
     //   consulting side: pay down AP, cash out
     //   products side: receive cash, clear receivable
+    let settled = anchor.month_day(1, 20);
     let ic4_consulting = post(
         (db, actor),
         "acme-consulting",
         "Payment to Acme Products - licence invoice",
-        "2025-02-20",
+        settled,
         &[dr("2000", 360_000), cr("1000", 360_000)],
         ("IC-004-C", None),
     )?;
-    let _ic4_products = post(
+    post(
         (db, actor),
         "acme-products",
         "Payment from Acme Consulting",
-        "2025-02-20",
+        settled,
         &[dr("1000", 360_000), cr("1500", 360_000)],
         ("IC-004-P", Some(ic4_consulting)),
     )?;
@@ -1082,6 +1188,11 @@ mod tests {
     use super::*;
     use crate::db::Db;
     use crate::db::test_support::fixture_actor;
+    use beankeeper::types::Currency;
+
+    fn anchor() -> DemoAnchor {
+        DemoAnchor::new(NaiveDate::from_ymd_opt(2026, 3, 31).unwrap_or_default())
+    }
 
     #[test]
     fn desktop_demo_is_encrypted_and_published_to_a_new_path() -> Result<(), CliError> {
@@ -1090,7 +1201,7 @@ mod tests {
         let passphrase = SecretString::from(tempfile::tempdir()?.path().display().to_string());
         let actor = Actor::new("desktop-demo".parse()?);
 
-        let demo = create_demo_ledger(&path, Some(&passphrase), &actor)?;
+        let demo = create_demo_ledger(&path, Some(&passphrase), &actor, anchor())?;
         assert_eq!(demo.path(), path);
         assert!(Db::open_snapshot(demo.path(), None).is_err());
         let db = Db::open_snapshot(demo.path(), Some(&passphrase))?;
@@ -1100,7 +1211,7 @@ mod tests {
 
         let before = std::fs::read(&path)?;
         assert!(matches!(
-            create_demo_ledger(&path, None, &actor),
+            create_demo_ledger(&path, None, &actor, anchor()),
             Err(CliError::Validation(_))
         ));
         assert_eq!(std::fs::read(&path)?, before);
@@ -1118,7 +1229,7 @@ mod tests {
             crate::db::create_company(grant, &company, &"Owner's books".parse()?, None)
         })?;
         assert!(matches!(
-            create_demo_ledger(&path, None, &actor),
+            create_demo_ledger(&path, None, &actor, anchor()),
             Err(CliError::Validation(_))
         ));
         let companies = crate::db::list_companies(db.read())?;
@@ -1131,7 +1242,7 @@ mod tests {
     fn demo_data_populates_and_balances() -> Result<(), Box<dyn std::error::Error>> {
         let db = Db::open_in_memory()?;
         seed_companies(&db, &fixture_actor("initializer"))?;
-        populate_demo_data(&db)?;
+        populate_demo_data(&db, anchor())?;
 
         // Verify all three companies exist
         let companies = crate::db::list_companies(db.read())?;
@@ -1182,7 +1293,7 @@ mod tests {
     fn demo_intercompany_correlations_are_linked() -> Result<(), Box<dyn std::error::Error>> {
         let db = Db::open_in_memory()?;
         seed_companies(&db, &fixture_actor("initializer"))?;
-        populate_demo_data(&db)?;
+        populate_demo_data(&db, anchor())?;
 
         // No orphaned correlations — every intercompany pair should be fully linked
         let orphans =
@@ -1191,6 +1302,157 @@ mod tests {
             orphans.is_empty(),
             "expected no orphaned correlations, found {}: {orphans:?}",
             orphans.len()
+        );
+        Ok(())
+    }
+
+    pub(super) type Fingerprint = Vec<(String, NaiveDate, String, i64, i64)>;
+    pub(super) type TestResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+    /// Dates, descriptions and per-account totals; IDs and timestamps vary by run.
+    pub(super) fn fingerprint(db: &Db, currencies: &[Currency]) -> TestResult<Fingerprint> {
+        VerifiedLedger::read(db)?;
+        let mut fingerprint = Vec::new();
+        for company in crate::db::list_companies(db.read())? {
+            let scope = crate::db::companies::Company::bind(db.read(), company.slug.clone())?;
+            let rows = crate::db::list_transactions(
+                &scope,
+                &crate::db::ListTransactionParams {
+                    limit: 1_000,
+                    ..Default::default()
+                },
+            )?;
+            assert!(rows.len() < 1_000, "fingerprint must see every posting");
+            fingerprint.extend(
+                rows.into_iter()
+                    .map(|row| (company.slug.to_string(), row.date, row.description, 0, 0)),
+            );
+            for &currency in currencies {
+                let balances =
+                    crate::db::compute_trial_balance(&scope, None, None, None, currency)?;
+                fingerprint.extend(balances.into_iter().map(|row| {
+                    let label = format!("{currency} {}", row.code);
+                    let date = NaiveDate::default();
+                    (
+                        company.slug.to_string(),
+                        date,
+                        label,
+                        row.debit_total,
+                        row.credit_total,
+                    )
+                }));
+            }
+        }
+        fingerprint.sort();
+        Ok(fingerprint)
+    }
+
+    /// Revenue and expense accounts with entries in the window.
+    pub(super) fn activity(
+        db: &Db,
+        slug: &str,
+        (from, to): (NaiveDate, NaiveDate),
+        currency: Currency,
+    ) -> TestResult<Vec<crate::db::BalanceRow>> {
+        let scope = crate::db::companies::Company::bind(db.read(), slug.parse()?)?;
+        Ok(
+            crate::db::compute_trial_balance(&scope, None, Some(from), Some(to), currency)?
+                .into_iter()
+                .filter(|row| {
+                    matches!(
+                        row.account_type,
+                        beankeeper::types::AccountType::Revenue
+                            | beankeeper::types::AccountType::Expense
+                    ) && row.debit_total + row.credit_total > 0
+                })
+                .collect(),
+        )
+    }
+
+    /// This month, the prior month and the year to date, ending at the anchor.
+    pub(super) fn current_periods(
+        anchor: DemoAnchor,
+    ) -> TestResult<[(&'static str, (NaiveDate, NaiveDate)); 3]> {
+        use chrono::Datelike;
+
+        let date = anchor.date();
+        let month_start = anchor.month_day(0, 1);
+        let prior_end = month_start.pred_opt().ok_or("prior month")?;
+        let year_start = NaiveDate::from_ymd_opt(date.year(), 1, 1).ok_or("year start")?;
+        Ok([
+            ("this month", (month_start, date)),
+            ("prior month", (anchor.month_day(1, 1), prior_end)),
+            ("year to date", (year_start, date)),
+        ])
+    }
+
+    fn walkthrough(anchor: DemoAnchor) -> TestResult<(Db, Fingerprint)> {
+        let db = Db::open_in_memory()?;
+        seed_companies(&db, &fixture_actor("initializer"))?;
+        populate_demo_data(&db, anchor)?;
+        let fingerprint = fingerprint(&db, &[Currency::USD])?;
+        Ok((db, fingerprint))
+    }
+
+    #[test]
+    fn walkthrough_is_dated_from_the_anchor_and_deterministic() -> TestResult<()> {
+        // Month end, leap day, the first day of a year and a mid-January anchor.
+        for (year, month, day) in [(2026, 3, 31), (2028, 2, 29), (2027, 1, 1), (2027, 1, 15)] {
+            let date = NaiveDate::from_ymd_opt(year, month, day).ok_or("anchor")?;
+            let anchor = DemoAnchor::new(date);
+            let (db, first) = walkthrough(anchor)?;
+            let (_, second) = walkthrough(anchor)?;
+            assert_eq!(first, second, "{date}: generation must be deterministic");
+            assert!(
+                first.iter().all(|row| row.1 <= date),
+                "{date}: no posting may follow the anchor"
+            );
+            for slug in ["acme-consulting", "acme-products", "personal"] {
+                for (period, window) in current_periods(anchor)? {
+                    assert!(
+                        !activity(&db, slug, window, Currency::USD)?.is_empty(),
+                        "{date}: {slug} has no income or expenses for {period}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn walkthrough_invoices_cover_each_aging_state() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::db::documents::{DocumentKind, DocumentSettlementStatus, open_items_as_of};
+
+        let anchor = anchor();
+        let (db, _) = walkthrough(anchor)?;
+        let scope = crate::db::companies::Company::bind(db.read(), "acme-consulting".parse()?)?;
+        let open = open_items_as_of(&scope, anchor.date())?;
+        let find = |number: &str| {
+            open.iter()
+                .find(|item| item.document.number.as_str() == number)
+        };
+        assert!(
+            find("INV-101").is_none_or(|item| item.status == DocumentSettlementStatus::Paid),
+            "the invoice is paid"
+        );
+        let overdue = find("INV-102").ok_or("overdue invoice")?;
+        assert_eq!(overdue.days_overdue, 18);
+        assert_eq!(
+            overdue.document.counterparty.name.as_str(),
+            "Initech (fictional)"
+        );
+        let partial = find("INV-103").ok_or("partly paid invoice")?;
+        assert_eq!(partial.status, DocumentSettlementStatus::Partial);
+        assert_eq!(partial.open_minor, 350_000);
+        assert_eq!(partial.days_overdue, 0);
+        let current = find("INV-104").ok_or("invoice not yet due")?;
+        assert_eq!(current.status, DocumentSettlementStatus::Open);
+        assert!(NaiveDate::from(current.document.due_date) > anchor.date());
+        let bill = find("BILL-202").ok_or("open bill")?;
+        assert_eq!(bill.document.kind, DocumentKind::Bill);
+        assert!(
+            find("BILL-201").is_none_or(|item| item.status == DocumentSettlementStatus::Paid),
+            "the bill is paid"
         );
         Ok(())
     }

@@ -12,8 +12,12 @@ use serde_json::json;
 
 use super::{HostTool, HostToolEffect, HostToolHandler, catalog, tool_error};
 use crate::{
-    capability::Capability, commands::init::create_demo_ledger_from_profile, db::Actor,
-    demo::DemoProfile, error::CliError, identity::VerifiedAgent,
+    capability::Capability,
+    commands::init::create_demo_ledger_from_profile,
+    db::Actor,
+    demo::{DemoAnchor, DemoProfile},
+    error::CliError,
+    identity::VerifiedAgent,
 };
 
 /// An opt-in host tool that creates synthetic books in one fresh local file.
@@ -73,12 +77,15 @@ impl HostToolHandler for DemoLedgerTool {
         };
         let path = self.path.clone();
         let passphrase = self.passphrase.clone();
+        // The tool call is the boundary that reads the clock for the generator.
+        let anchor = DemoAnchor::today();
         let result = tokio::task::spawn_blocking(move || {
-            create_demo_ledger_from_profile(&path, passphrase.as_ref(), &actor, &profile)?;
+            create_demo_ledger_from_profile(&path, passphrase.as_ref(), &actor, &profile, anchor)?;
             Ok(CallToolResult::structured(json!({
                 "summary": "Created verified synthetic demo books.",
                 "is_demo": true,
                 "books": profile.books().len(),
+                "as_of": anchor.date(),
             })))
         })
         .await;

@@ -14,7 +14,7 @@ use std::sync::Arc;
 use super::{
     LedgerAccess, LedgerServer,
     dispatch::{self, IntoRequest},
-    inputs, union_tags,
+    inputs,
 };
 use crate::{
     error::CliError,
@@ -47,7 +47,6 @@ pub(super) fn input_schema<Input: JsonSchema>(name: &str) -> Map<String, Value> 
     );
     schema.remove("title");
     schema.remove("description");
-    union_tags::publish(&mut schema);
     schema
 }
 

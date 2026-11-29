@@ -621,7 +621,8 @@ EXAMPLES:\n  \
         #[arg(long)]
         force: bool,
 
-        /// Populate the database with multi-company sample data and feature examples.
+        /// Populate the database with multi-company sample data and feature examples,
+        /// dated over the current month and the two months before it.
         #[arg(long)]
         demo: bool,
 

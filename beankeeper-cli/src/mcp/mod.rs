@@ -13,7 +13,6 @@ pub(crate) mod inputs;
 mod report_input;
 mod setup_investment_input;
 mod targets;
-mod union_tags;
 
 pub use catalog::LedgerTool;
 pub use demo::DemoLedgerTool;

@@ -1,4 +1,7 @@
 //! Execute the README's demo commands so dates and examples cannot drift.
+//!
+//! The demo is dated from today, so expectations that depend on the calendar
+//! are computed from the same anchor the command uses.
 
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -6,6 +9,8 @@ use std::path::Path;
 use std::process::Command;
 
 use assert_cmd::cargo::CommandCargoExt;
+use beankeeper_cli::demo::DemoAnchor;
+use chrono::Datelike;
 use serde_json::Value;
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -38,7 +43,14 @@ fn run(path: &Path, args: &[String]) -> Result<Value, Box<dyn Error>> {
     Ok(response)
 }
 
-fn walkthrough_commands() -> Result<Vec<Vec<String>>, Box<dyn Error>> {
+/// Expand the shell substitutions the README uses for the current year and month.
+fn expand_dates(line: &str, anchor: DemoAnchor) -> String {
+    let date = anchor.date();
+    line.replace("\"$(date +%Y)\"", &date.year().to_string())
+        .replace("\"$(date +%m)\"", &format!("{:02}", date.month()))
+}
+
+fn walkthrough_commands(anchor: DemoAnchor) -> Result<Vec<Vec<String>>, Box<dyn Error>> {
     let readme = include_str!("../../README.md");
     let section = readme
         .split_once("## Demo Mode\n")
@@ -59,7 +71,8 @@ fn walkthrough_commands() -> Result<Vec<Vec<String>>, Box<dyn Error>> {
             // Walkthrough commands use whitespace-separated arguments, with
             // optional quotes around single words (e.g. "payroll").
             commands.push(
-                args.split_whitespace()
+                expand_dates(args, anchor)
+                    .split_whitespace()
                     .map(|arg| arg.trim_matches('"').to_owned())
                     .collect(),
             );
@@ -73,8 +86,9 @@ fn walkthrough_commands() -> Result<Vec<Vec<String>>, Box<dyn Error>> {
 fn readme_demo_reports_show_seeded_features() -> TestResult {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("demo.db");
+    let anchor = DemoAnchor::today();
     let mut results = BTreeMap::new();
-    for args in walkthrough_commands()? {
+    for args in walkthrough_commands(anchor)? {
         let response = run(&path, &args)?;
         let name = response["meta"]["command"]
             .as_str()
@@ -85,6 +99,7 @@ fn readme_demo_reports_show_seeded_features() -> TestResult {
     let balance = results.get("report.balance-sheet").ok_or("balance sheet")?;
     assert!(balance["total_assets"].as_i64().is_some_and(|n| n > 0));
     assert_eq!(balance["balanced"], true);
+    // Every year-to-date example falls in the anchor's month.
     let tax = results.get("report.schedule-c").ok_or("Schedule C")?;
     let lines = tax["lines"].as_array().ok_or("mapped Schedule C lines")?;
     for (line, expected) in [("11", 150_000), ("16c", 6_000), ("22", 12_000)] {
@@ -117,7 +132,7 @@ fn readme_demo_reports_show_seeded_features() -> TestResult {
     assert_eq!(schedules[0]["status"], "pending");
     let preview = results.get("schedule.run").ok_or("schedule preview")?;
     assert_eq!(preview.as_array().map(Vec::len), Some(1));
-    assert_eq!(preview[0]["date"], "2025-03-05");
+    assert_eq!(preview[0]["date"], anchor.month_day(0, 5).to_string());
     assert!(preview[0]["transaction_id"].is_null());
 
     let loan = results.get("loan.schedule").ok_or("loan schedule")?;
@@ -144,15 +159,82 @@ fn readme_demo_reports_show_seeded_features() -> TestResult {
         &["--company", "acme-consulting", "schedule", "list"].map(str::to_owned),
     )?;
     assert_eq!(after["data"], *schedules);
+    // This month's rent is budgeted but still pending in the schedule.
     let budget = results.get("report.budget-variance").ok_or("rent budget")?;
-    assert_eq!(budget["totals"]["budget"], 750_000);
-    assert_eq!(budget["totals"]["actual"], 500_000);
+    assert_eq!(budget["totals"]["budget"], 250_000);
+    assert_eq!(budget["totals"]["actual"], 0);
+    assert_current_open_items(&results, anchor)?;
     let verification = results.get("verify").ok_or("ledger verification")?;
     assert_eq!(
         verification["schema_version"],
         i64::from(beankeeper_cli::db::current_schema_version())
     );
     assert_eq!(verification["status"], "healthy");
+    Ok(())
+}
+
+/// This month, the year to date and the typed invoices all have something to show.
+fn assert_current_open_items(results: &BTreeMap<String, Value>, anchor: DemoAnchor) -> TestResult {
+    let summary = results.get("summary").ok_or("summary")?;
+    assert_eq!(
+        summary["periods"]["current"]["to"],
+        anchor.date().to_string()
+    );
+    let income = summary["comparison"]["series"]
+        .as_array()
+        .ok_or("summary series")?
+        .iter()
+        .find(|series| series["id"] == "income")
+        .ok_or("income series")?;
+    assert!(
+        income["current"].as_i64().is_some_and(|n| n > 0),
+        "{income}"
+    );
+    assert!(income["prior"].as_i64().is_some_and(|n| n > 0), "{income}");
+    let statement = results
+        .get("report.income-statement")
+        .ok_or("income statement")?;
+    assert_eq!(statement["from"], format!("{}-01-01", anchor.date().year()));
+    assert!(statement["total_revenue"].as_i64().is_some_and(|n| n > 0));
+
+    let aging = results.get("document.aging").ok_or("document aging")?;
+    let item = |number: &str| {
+        aging["items"]
+            .as_array()
+            .and_then(|items| {
+                items
+                    .iter()
+                    .find(|item| item["document"]["number"] == number)
+            })
+            .ok_or_else(|| format!("missing {number}"))
+    };
+    assert_eq!(item("INV-101")?["status"], "paid");
+    assert_eq!(item("INV-102")?["status"], "open");
+    assert_eq!(item("INV-102")?["days_overdue"], 18);
+    assert_eq!(item("INV-103")?["status"], "partial");
+    assert_eq!(item("INV-103")?["open_minor"], 350_000);
+    let current = item("INV-104")?;
+    assert_eq!(current["status"], "open");
+    assert_eq!(current["document"]["issue_date"], anchor.date().to_string());
+    assert_eq!(current["days_overdue"], 0);
+    assert_eq!(item("BILL-202")?["document"]["kind"], "bill");
+
+    let receivables = results.get("report.aging").ok_or("receivables aging")?;
+    let groups = receivables["accounts"][0]["groups"]
+        .as_array()
+        .ok_or("aging groups")?;
+    let names: Vec<_> = groups
+        .iter()
+        .filter_map(|group| group["counterparty"].as_str())
+        .collect();
+    assert_eq!(names.len(), groups.len(), "every group has a counterparty");
+    for customer in ["Globex Corp (fictional)", "Initech (fictional)"] {
+        assert!(
+            names.iter().any(|name| name.starts_with(customer)),
+            "{names:?}"
+        );
+    }
+    assert_eq!(receivables["account_balance"], 1_600_000);
     Ok(())
 }
 

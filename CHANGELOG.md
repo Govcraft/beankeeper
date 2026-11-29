@@ -6,11 +6,9 @@ releases use `beankeeper-cli-vX.Y.Z`; library releases have independent versions
 
 ## [Unreleased]
 
-### Fixed
+### Changed
 
-- Publish the MCP `report` `kind` and `txn_clear` `target` fields as required top-level properties so clients that ignore `oneOf` can choose a variant. (#382)
-- Stop marking the optional MCP `txn_list` `direction` filter as required. (#382)
-- Describe the MCP `txn_list` `limit` bounds and default instead of storage-engine behavior. (#382)
+- Date demo books over the current month and the two months before it, and record their sales and purchases as typed invoices and bills for fictional customers and vendors with payments applied by allocation. Embedded hosts pass a `DemoAnchor` to `create_demo_ledger` and `create_demo_ledger_from_profile`; `demo_ledger_create` returns the date as `as_of`. ([#385](https://github.com/Govcraft/beankeeper/issues/385))
 
 ## [0.43.0] - 2026-11-28
 

@@ -2470,6 +2470,29 @@ fn composed_router_rejects_duplicate_and_reserved_tool_names() -> TestResult {
     Ok(())
 }
 
+/// The books end today and record sales as typed invoices.
+fn assert_current_demo_book(
+    demo: &Db,
+    slug: db::companies::CompanySlug,
+    today: chrono::NaiveDate,
+) -> TestResult {
+    let book = db::companies::Company::bind(demo.read(), slug)?;
+    let params = db::ListTransactionParams {
+        limit: -1,
+        ..Default::default()
+    };
+    let rows = db::list_transactions(&book, &params)?;
+    assert!(rows.iter().all(|row| row.date <= today));
+    assert!(rows.iter().any(|row| row.date == today));
+    let open = db::documents::open_items_as_of(&book, today)?;
+    let invoices = open
+        .iter()
+        .filter(|item| item.document.kind == db::documents::DocumentKind::Invoice)
+        .count();
+    assert_eq!(invoices, 4);
+    Ok(())
+}
+
 #[test]
 fn demo_host_tool_provisions_only_the_host_managed_path() -> TestResult {
     use beankeeper_cli::mcp::{DemoLedgerTool, http_router_with_host_tools};
@@ -2539,12 +2562,15 @@ fn demo_host_tool_provisions_only_the_host_managed_path() -> TestResult {
             let result = call(json!({"country":"CA", "books":[{"kind":"sole_proprietorship"}]}))?;
             assert_eq!(result["is_demo"], true);
             assert_eq!(result["books"], 1);
+            let today = beankeeper_cli::demo::DemoAnchor::today().date();
+            assert_eq!(result["as_of"], today.to_string());
             assert_eq!(call(json!({}))?["code"], "VALIDATION");
 
             let demo = Db::open_existing(&destination, Some(&PASSPHRASE.into()))?;
             db::verification::VerifiedLedger::read(&demo)?;
             let companies = db::list_companies(demo.read())?;
             assert_eq!(companies[0].name, "Fictional Juniper Workshop 1");
+            assert_current_demo_book(&demo, companies[0].slug.clone(), today)?;
             let seeds = db::list_audit(
                 demo.read(),
                 &db::ListAuditParams {

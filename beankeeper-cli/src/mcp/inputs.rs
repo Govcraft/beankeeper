@@ -292,7 +292,6 @@ pub(crate) struct TxnList {
     #[serde(default, deserialize_with = "deserialize_structured")]
     pub meta: Vec<String>,
     pub tax_category: Option<String>,
-    #[serde(default)]
     #[schemars(schema_with = "optional_direction_schema")]
     pub direction: Option<DebitOrCredit>,
     /// Include both the original and reversal in results and counts.
