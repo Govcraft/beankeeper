@@ -770,6 +770,12 @@ In direct mode the agent receives a summary, amounts and account codes, a
 `bk audit undo RECEIPT`. The new journal offsets the source account and
 posts the same amount to the destination. The original bank entry and
 statement history stay intact.
+To split one line across several accounts, such as a processor payout that
+nets sales, fees, and chargebacks, pass `split` lines instead of
+`to_account`, or repeat `--split ACCOUNT:AMOUNT[:MEMO]` with optional
+`--tax ACCOUNT=CATEGORY` on the CLI. Amounts are on the source line's side, negative for the opposite side,
+and must total the source line. The split posts one journal with one receipt
+and undoes as a unit.
 
 See the [MCP command reference](docs/beankeeper/references/commands.md#mcp) for
 tool arguments and the [intentional CLI-only mutations](docs/beankeeper/references/commands.md#intentional-cli-only-mutations)
@@ -1575,6 +1581,12 @@ The bounded import also matches holds through `bk setup statement-import` and
 `ledger_setup_statement_import`. For MCP use `hold_amount_tolerance` and
 `hold_posting_window_days`. Direct grants return an audited batch receipt for
 one-step undo. Propose-only grants return proposal IDs and their matched hold IDs.
+
+A local MCP agent can import a statement without pasting it. Save the export
+in the `imports` folder beside the ledger file, such as `~/books/imports/` for
+`~/books/beankeeper.db`, and the agent passes `file: "january.csv"` instead of
+`content`. Only plain names inside that folder are read. Paths, links and remote
+connections are refused with `STATEMENT_FILE`.
 
 ### Output Formats
 

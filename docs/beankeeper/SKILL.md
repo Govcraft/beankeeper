@@ -51,7 +51,12 @@ bookkeeper in either write mode can call `ledger_setup_book_create`, `ledger_set
 
 Use `ledger_setup_opening_post` for opening balances and
 `ledger_setup_statement_import` for CSV or OFX/QFX statement text. Reuse
-the same reference and inputs on a retry. Report completed changes in plain
+the same reference and inputs on a retry. On a local connection, ask the owner
+to save the export in the `imports` folder beside the ledger file and pass its
+name as `file` instead of pasting `content`. Supply exactly one of the two.
+Confirm the preview's `row_count` and `source_sha256` with the owner. On
+`STATEMENT_FILE`, explain `details.reason` in plain words. For reason
+`unavailable`, send `content` instead. Report completed changes in plain
 language, distinguish newly imported postings from preexisting matches, and
 offer owner undo using the returned `receipt_id`. With an existing propose-only
 credential, opening balances return a `proposal_id` and statement imports
@@ -187,6 +192,39 @@ one matching line. After the move, explain what changed using the returned
 amount and account codes, offer the optional `desktop_path`, and offer
 one-step undo with `audit_undo` and the returned `receipt_id`. For exact
 retries, reuse `posting_reference` and set `on_conflict` to `skip`.
+
+When one bank line combines several things, such as a processor payout that
+nets sales, fees, and chargebacks, split it in the same call: pass `split`
+lines (`account`, decimal `amount`, optional `tax_category` and `memo`)
+instead of `to_account`. On the CLI, repeat `--split ACCOUNT:AMOUNT[:MEMO]`
+and tag lines with `--tax ACCOUNT=CATEGORY`, as with `bk txn post`; the memo
+and category are kept verbatim, colons included. Amounts are on the source
+line's side. A negative amount posts on the opposite side, so a net deposit
+of 95.00 can become `{"account":"4000","amount":"100.00"}` and
+`{"account":"6100","amount":"-5.00"}`. The amounts must total the source
+line. A line left on the source account keeps the source line's tax category
+unless it names one. The split posts one correcting journal with one receipt, and
+`audit_undo` reverses all of its lines together. Do not post separate
+adjusting entries for the rest of the line.
+
+Account listings show what an account holds now. While a move stands, a
+`txn_list` call with any entry filter (`account`, `tax_category`,
+`direction`, or an amount bound) hides the moved line and the correction's
+offsetting line, and lists the correction under the destination accounts. A
+split line kept on the source account stays listed there. A listed
+correction also matches `description`, `reference` and `meta` filters through
+the transaction it corrects, and carries `recategorizes` with that
+transaction's ID. With `from` or `to`, a move is hidden only when the original
+and the correction both fall in the window, so period listings agree with
+period balances. Counts and pagination totals follow the same rule. Pass
+`"include_recategorized": true` (`--include-recategorized`) for the full
+history. `txn_show` on the original lists each active move in
+`recategorized` with `to_accounts`, `split`, `correction_id` and
+`receipt_id`. To confirm that a suspense account is drained, check that its
+listing is empty, or read `net_debit_total` and `net_credit_total` from
+`report` with `kind: "balance"` (`net_total_debits` and `net_total_credits`
+per account for `kind: "ledger"`). Undoing a move restores the original
+listing.
 
 For a card authorization, use `txn_post` with `status: "pending"` or
 `bk txn post --status pending`. Supply one debit and one credit on different
@@ -483,7 +521,7 @@ validated names and paths supplied through `--ledger`.
 - Call `txn_post` with `debits` and `credits` arrays of `{account, amount, memo?}`. Amounts are decimal strings in major units. Direct grants post immediately. Propose-only grants return a pending proposal. Supply a stable `reference` and `on_conflict: "skip"` for retries of posted references. Find a pending reference with `txn_proposals`. `meta` is a map of string keys to string values; `tax` is an array of `account=category` strings.
 - Call `txn_meta_set` with `company`, exactly one of `id` or `reference`, and `values: {"status":"pending"}`. Legacy arrays such as `["status=pending"]` still work. `txn_meta_unset` takes the same selector and `keys: ["status"]`. Report the returned `receipt` to the owner. Pass it with `company` to `audit_undo` using your signed bookkeeper grant when they ask for a correction. Read-only mode omits both write tools.
 - Call `txn_reverse` with `company` and the original `id` to create a linked mirror posting; optional fields are `date`, `description`, and `reference`. Supply the same explicit `reference` on retries to get `skipped: true` and `existing_id`. Reconciled transactions cannot be reversed. Existing clearings stay on the original; reversal entries start uncleared. This write tool is absent in read-only mode.
-- Call `txn_list` or `txn_show` to inspect posted entries. Lists, counts, and pagination totals hide both sides of reversed pairs by default. Include them with MCP `"include_reversed": true` or CLI `bk txn list --include-reversed`. `txn_list` filters such as `direction` and `limit` are optional; `limit` defaults to 50 and `-1` returns every match. Use `report` with the required `kind` (for example `trial-balance`, `ledger`, or `cash-flow`) and the corresponding CLI options in snake_case.
+- Call `txn_list` or `txn_show` to inspect posted entries. Lists, counts, and pagination totals hide both sides of reversed pairs by default. Include them with MCP `"include_reversed": true` or CLI `bk txn list --include-reversed`. Lists with an entry filter (`account`, `tax_category`, `direction` or an amount bound) also hide lines a recategorization moved away; include them with `"include_recategorized": true` or `--include-recategorized`. `txn_list` filters such as `direction` and `limit` are optional; `limit` defaults to 50 and `-1` returns every match. Use `report` with the required `kind` (for example `trial-balance`, `ledger`, or `cash-flow`) and the corresponding CLI options in snake_case.
 - For `report` with `kind: "reconciliation"`, `mode` accepts `bank` (default) or `settlement`. Settlement mode requires `statement` and accepts `link_key` (default `applies_to`) for payment-to-charge metadata links.
 - Use `security_create`, `security_list`, and `security_price` to register symbols, inspect them and record price observations. Trade with `investment_buy` / `investment_sell`, inspect basis with `investment_lots`, and value positions with `investment_holdings`. Quantities and input money are decimal strings; `company` is required. Read-only mode retains the three inspection tools and hides the four writes. See [securities and investment lots](#securities-and-investment-lots) for account setup and trade rules.
 - Use `budget_list`, `budget_set`, `budget_delete`, and `txn_clear` for their CLI equivalents. Budget deletion is confirmed by calling the tool. `txn_clear.batch` accepts an in-memory array of `{reference, amount?}` rows with an `account`; it never reads a file or stdin.
@@ -579,7 +617,7 @@ older binaries. `verify` detects mismatched or missing cutoff state.
 | `bk txn link SOURCE TARGET --kind KIND` | Record a same-book relationship and return a receipt for one-step undo |
 | `bk txn settle-hold` | Replace a card authorization with the actual posted charge and retain its history. |
 | `bk txn reverse ID` | Apply or propose a linked mirror transaction (alias `void`). Reconciled originals cannot be reversed. |
-| `bk txn recategorize` | Move one posted line between accounts and return a receipt for one-step undo. |
+| `bk txn recategorize` | Move one posted line to another account, or split it across several, and return a receipt for one-step undo. |
 | `bk txn show ID` | Display a single transaction with entries, their cleared/remaining amounts and individual clearings |
 | `bk bank-feed connect/disconnect/sync` | Map a Plaid account, disconnect it, or poll it using host credentials. Sync stages activity for review. |
 | `bk bank-feed connections/show/list/review` | Inspect the connection and staged transactions before choosing a match. |

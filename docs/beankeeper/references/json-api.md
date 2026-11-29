@@ -63,6 +63,7 @@ The `companies` array contains the exported companies with their accounts and tr
 | `UNDO_INELIGIBLE` | Current ledger state blocks the receipt's undo (exit 3) |
 | `UNAUTHORIZED` | Missing required, invalid, expired, revoked or untrusted agent token (exit 6) |
 | `FORBIDDEN` | Verified token lacks the required capability (exit 7) |
+| `STATEMENT_FILE` | A named statement file cannot be used (exit 3). `error.details.reason` is `unavailable`, `folder_unavailable`, `missing`, `not_regular`, `too_large` or `unreadable`. Details may include `file`, `folder` and `max_bytes`, never file contents. |
 | `GENERAL` | Other error |
 | `IO` | File I/O error |
 
@@ -377,6 +378,14 @@ The atomic audit action is `reverse`, associated with the original ID;
 Results and pagination totals hide both sides of reversed pairs by default.
 Pass `--include-reversed` on the CLI or `"include_reversed": true` in MCP to
 include them. The same filter applies when requesting only the count.
+Account, tax category, direction and amount filters also skip lines an active
+recategorization moved away, with the correction's offsetting lines, when
+the original and the correction both fall inside any `from`/`to` window. A
+correction then also matches description, reference and metadata filters
+through the transaction it corrects. Pass `--include-recategorized` or
+`"include_recategorized": true` to match every stored line. A row that is a
+recategorization correction carries `recategorizes`, the ID of the
+transaction it corrects; other rows omit the key.
 
 ```json
 {
@@ -453,10 +462,16 @@ values: `"uncleared"`, `"cleared"`, `"reconciled"`.
     "type": "asset",
     "currency": "USD",
     "debit_total": 500000,
-    "credit_total": 250000
+    "credit_total": 250000,
+    "net_debit_total": 500000,
+    "net_credit_total": 250000
   }
 }
 ```
+
+`net_debit_total` and `net_credit_total` leave out reversed pairs and active
+recategorization moves whose lines all fall in the period. They always give
+the same balance as the gross totals.
 
 ### `report income-statement`
 
@@ -617,12 +632,17 @@ are on the account's `normal_balance` side (negative = abnormal side).
         ],
         "total_debits": 0,
         "total_credits": 250000,
+        "net_total_debits": 0,
+        "net_total_credits": 250000,
         "closing_balance": -150000
       }
     ]
   }
 }
 ```
+
+`net_total_debits` and `net_total_credits` leave out reversed pairs and active
+recategorization moves whose lines on the account all appear in the statement.
 
 `from`/`to` are `null` when not given. Omitting `--currency` when the company
 has transactions in several currencies returns a `VALIDATION` error
@@ -993,6 +1013,14 @@ entries and `attachments` included. Each entry also carries:
 - `clearings`: the entry's clearings, oldest first, each with `id`, `amount`,
   `cleared_date`, `reconciled_date` (`null` unless `status` is `reconciled`),
   `statement` (or `null`) and `status` (`cleared` or `reconciled`).
+
+When an active recategorization moved a line on this transaction,
+`recategorized` lists each move with `entry_id`, `from_account`,
+`to_accounts` (destination accounts in request order; a split lists each,
+including the source account if it keeps part of the line), `split`,
+`correction_id` (the correcting transaction), `receipt_id` (for `audit_undo`)
+and `date`. The key is omitted when nothing was moved, and stored entries
+are unchanged.
 
 ```json
 {

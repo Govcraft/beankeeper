@@ -28,7 +28,10 @@ use crate::db::{
     ids::TransactionId,
     metadata_filter::{self, MetadataFilter},
     proposals::{self, ProposalId},
-    transactions::{self, ListTransactionParams, ReversalVisibility, TransactionValueFilter},
+    transactions::{
+        self, ListTransactionParams, RecategorizationVisibility, ReversalVisibility,
+        TransactionValueFilter,
+    },
 };
 use crate::error::CliError;
 use crate::identity::{Approve, Granted, Post, ResolveProposal};
@@ -250,6 +253,7 @@ fn show_transaction(db: &Db, company: CompanySlug, id: TransactionId) -> Result<
         let (row, entries) = transactions::get_transaction(&scope, id)?;
         let attachments = attachments::list_attachments(&scope, id)?;
         let links = txn_links::for_transaction(&scope, id, ReversalVisibility::Include)?;
+        let moved = crate::db::recategorized::moved_lines(&scope, id)?;
         let clearings = entries
             .iter()
             .map(|entry| {
@@ -263,6 +267,7 @@ fn show_transaction(db: &Db, company: CompanySlug, id: TransactionId) -> Result<
             attachments,
             clearings,
             links,
+            moved,
         })))
     })
 }
@@ -322,6 +327,7 @@ impl TryFrom<&TxnRecategorizeArgs> for Recategorization {
             id: args.id,
             reference: args.reference.clone(),
             to_account: args.to_account.clone(),
+            split: recategorize::tag_split_lines(args.split.clone(), &args.tax)?,
             from_account: args.from_account.clone(),
             entry_id: args.entry_id,
             date: args.date.map(Into::into),
@@ -431,6 +437,7 @@ pub struct ListRequest {
     pub(super) tax_category: Option<String>,
     pub(super) direction: Option<DebitOrCredit>,
     pub(super) include_reversed: ReversalVisibility,
+    pub(super) include_recategorized: RecategorizationVisibility,
     pub(super) count: bool,
 }
 
@@ -458,6 +465,7 @@ impl TryFrom<&TxnListArgs> for ListRequest {
             tax_category: args.tax_category.clone(),
             direction: args.direction,
             include_reversed: args.include_reversed.into(),
+            include_recategorized: args.include_recategorized.into(),
             count: args.count,
         })
     }
@@ -481,6 +489,7 @@ impl ListRequest {
                 tax_category_filter: self.tax_category.as_deref(),
                 direction_filter: self.direction,
                 include_reversed: self.include_reversed,
+                include_recategorized: self.include_recategorized,
             };
             if self.count {
                 return transactions::count_transactions(&scope, &params).map(TxnData::Count);
@@ -501,11 +510,14 @@ impl ListRequest {
                         .map(|links| (row.id, links))
                 })
                 .collect::<Result<_, _>>()?;
+            let ids: Vec<TransactionId> = rows.iter().map(|row| row.id).collect();
+            let recategorizes = crate::db::recategorized::corrected_originals(&scope, &ids)?;
             let pagination = Pagination::new(params.limit, params.offset, rows.len(), total);
             Ok(TxnData::List(ListPage {
                 rows,
                 entries,
                 links,
+                recategorizes,
                 pagination,
             }))
         })

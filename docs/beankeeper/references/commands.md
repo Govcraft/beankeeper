@@ -311,8 +311,8 @@ rejected. See the [HTTP client example](../../../README.md#streamable-http) and
 | `txn_approve`, `txn_reject` | `company`, proposal `id`; reject accepts optional `reason`; approval applies a posting or rename atomically, rejection also serves proposer withdrawal |
 | `txn_meta_set`, `txn_meta_unset` | `company`, exactly one of `id` or `reference`; set takes `values: {"status":"pending"}` and accepts legacy `["status=pending"]`; unset takes `keys: ["status"]`. Both return `receipt` and `desktop_path` on changes. |
 | `txn_reverse` | `company`, original transaction `id`; optional `date`, `description`, `reference` |
-| `txn_recategorize` | `company`, exactly one of the original transaction's `id` or `reference`, and `to_account`; optional `from_account`, `entry_id`, `date`, `tax_category`, `description`, `posting_reference`, `on_conflict` |
-| `txn_list`, `txn_show` | `company`; list accepts optional CLI filters in snake_case, including `direction`, `limit` (0 to 4294967295 rows or `-1` for every match; default 50), `offset`, `count`, `include_reversed`, and repeated `meta` filters; show accepts `id` |
+| `txn_recategorize` | `company`, exactly one of the original transaction's `id` or `reference`, and exactly one of `to_account` or `split` (2 to 100 lines of `account`, signed decimal `amount`, optional `tax_category` and `memo`); optional `from_account`, `entry_id`, `date`, `tax_category` (with `to_account` only), `description`, `posting_reference`, `on_conflict` |
+| `txn_list`, `txn_show` | `company`; list accepts optional CLI filters in snake_case, including `direction`, `limit` (0 to 4294967295 rows or `-1` for every match; default 50), `offset`, `count`, `include_reversed`, `include_recategorized`, and repeated `meta` filters; show accepts `id` |
 | `payroll_preview` | Preview aggregate payroll and return a reviewed import digest |
 | `payroll_import` | Post or propose the exact reviewed aggregate payroll journal |
 | `payroll_show` | Read the payroll liabilities and their reconciled withdrawals |
@@ -400,7 +400,9 @@ new transaction `id`, `original_id`, `receipt_id`, structured movement data,
 a plain-language summary, and a Desktop receipt path. An exact retry with the
 same `posting_reference` and `on_conflict: "skip"` returns the same IDs with
 `skipped: true`. Use `audit_undo` with `receipt_id` as its `receipt`.
-Propose-only bookkeepers use the existing proposal flow.
+Propose-only bookkeepers use the existing proposal flow. A split result
+replaces `to_account` with `split`, one entry per posted line with its
+`account`, `direction`, minor-unit `amount`, and any `tax_category` or `memo`.
 
 MCP monetary results include the same `_display` companions as CLI JSON.
 `txn_list` and `audit_log` expose pagination in the tool result’s `_meta.pagination`
@@ -437,6 +439,20 @@ defaults to “Opening balances.”
 The optional `csv` field describes CSV headers and amount direction. Both
 write modes identify identical `preexisting` matches. Direct imports also
 return the `created` postings and Direct openings return a `transaction_id`.
+
+Instead of `content`, a local connection accepts `file`: the plain name of a
+statement the owner saved in the `imports` folder beside the ledger file, for
+example `~/books/imports/january.csv` for `~/books/beankeeper.db`. Supply
+exactly one of `content` and `file`. `ledger_setup_statement_preview` accepts
+the same choice. A file must be a regular file, not a link, within the same
+1 MiB bound and UTF-8 check as `content`, and both sources produce the same
+`source_sha256`. Paths, traversal and links are refused. A missing, oversized
+or unreadable file returns `STATEMENT_FILE` with `details.reason` and never
+echoes its contents. Stdio `bk mcp serve` and a loopback `--http` bind read
+files. A remote bind and a host-embedded server return `STATEMENT_FILE` with
+reason `unavailable`, so send `content` there. The preview includes
+`row_count` and `source_sha256` to confirm the file matches the owner's
+export. The CLI reads any local path: `bk setup statement-import home january.csv ...`.
 
 In propose-only mode, an opening returns `proposal_id` and an import returns
 `proposals` with a `reference` and `proposal_id` for each new row. The import
@@ -930,6 +946,8 @@ bk --company acme txn list --count   # Count only, no rows
 - `--direction {debit|credit}`: Filter entry direction
 - `--limit N` (default: 50), `--offset N` (default: 0): Pagination. JSON includes `meta.pagination` with filtered totals and `has_more`; table output signals truncation on stderr unless quiet.
 - `--include-reversed`: Include both sides of reversed pairs in matching rows, counts, and pagination totals. MCP uses `"include_reversed": true`. Both sides are hidden by default.
+- `--include-recategorized`: Let `--account`, `--tax-category`, `--direction` and amount filters match lines that an active recategorization moved away, and the correction's offsetting lines. By default, whenever one of those entry filters is given, those lines are hidden, so an account listing shows only what the account holds now and a fully drained account lists nothing. Without an entry filter nothing is hidden. A split line kept on the source account is not hidden. While lines are hidden, a correction also matches `--description`, `--reference`, `--metadata` and `--filter-metadata` through the transaction it corrects. With `--from` or `--to`, a move is hidden only when the original and the correction both fall in the window; a move that crosses the window lists both lines as stored, matching `report balance` for the same dates. Counts and pagination totals follow the same rule. MCP uses `"include_recategorized": true`.
+- A recategorization correction in the results carries `recategorizes` with the ID of the transaction it corrects, and the table prints a "Transaction N recategorizes transaction M." line below the rows.
 - `--count`: Return count only
 
 ### `bk txn meta set/unset`
@@ -1011,13 +1029,49 @@ the destination. Use `--tax-category` to override the destination tax
 category. The date defaults to the original transaction date. To correct a
 line again after an undo, choose an open date on or after that undo.
 
+To divide one line across several accounts, repeat
+`--split ACCOUNT:AMOUNT[:MEMO]` instead of `--to-account`, and set tax
+categories with `--tax ACCOUNT=CATEGORY`, the same forms `bk txn post` uses:
+
+```bash
+bk --company acme txn recategorize --reference PAYOUT-0301 \
+  --split 4000:100.00 --split '6100:-2.90:Processor fees: March' \
+  --split '6150:-12.10:Chargeback' --tax 4000=sched-c:1 \
+  --tax 6100=sched-c:10 --posting-reference SPLIT-0301
+```
+
+Everything after the second colon of `--split` is the memo and everything
+after the first `=` of `--tax` is the category, so both keep any colons
+exactly. A `--tax` value tags every split line on its account. Naming an
+account twice, or an account without a `--split` line, is refused. To give
+two lines on the same account different categories, use the MCP `split`
+lines, which carry `tax_category` per line.
+
+Decimal amounts are on the source line's side. A negative amount posts on
+the opposite side, so a net deposit can be grossed up into revenue less fees
+and chargebacks. The amounts must total the source line exactly, and a split
+needs 2 to 100 lines. Each line takes its own tax category, or the account's
+default, and its own memo, or the source line's memo. A line on the source
+account without a category keeps the source line's category, so the part left
+in place stays in the same tax bucket. `--tax-category` does
+not apply to a split. The split posts one journal that offsets the source
+line and adds every split line, returns one receipt, and undoes as a unit.
+A line on the source account is allowed, which leaves that part in place.
+
 The command refuses reconciled originals, reversals, pending holds,
 settlements, and investment trades. Use the returned receipt with
 `bk --company acme audit undo RECEIPT` to reverse the new posting in one step.
-Transaction lists show the original and the active adjustment. After undo,
-they hide the adjustment and its mirror by default and continue to show the
-original. Use `--include-reversed` or MCP `"include_reversed": true` to see the
-undone pair.
+Transaction lists show the original and the active adjustment. Filtered by
+the source account, they hide the original while the move stands, along with
+the adjustment's offsetting line; filtered by the destination, they show the
+adjustment. Use `--include-recategorized` or MCP `"include_recategorized": true`
+to list every stored line. `txn show` on the original lists each active move
+in `recategorized` with `entry_id`, `from_account`, `to_accounts` (every
+destination account, including the source account when a split keeps part
+of the line there), `split`, `correction_id`, `receipt_id` and `date`. After undo, lists hide the
+adjustment and its mirror by default and show the original under its source
+account again. Use `--include-reversed` or MCP `"include_reversed": true` to
+see the undone pair.
 
 ### `bk txn reverse ID`
 
@@ -1452,6 +1506,13 @@ bk --company acme report balance --account 1000 --from 2026-01-01 --to 2026-03-3
 bk --company acme report balance --account 1000 --currency MXN
 ```
 
+`debit_total` and `credit_total` are gross activity. `net_debit_total` and
+`net_credit_total` remove reversed pairs and active recategorization moves
+whose lines all fall in the period, so a drained suspense account shows zero
+net activity. A correction with one side outside the period stays counted, and
+the net balance always equals the gross balance. The table prints the net
+totals below the balance.
+
 ### `bk group-report income-statement` and `bk group-report balance-sheet`
 
 Use this report to review companies together when they share a ledger and
@@ -1608,6 +1669,12 @@ bk --company acme --format csv report ledger --account 1000
   statement stays consistent; the table prints the active filter and JSON lists
   it in `metadata_filters`. Without `--account`, only accounts with matching
   activity are listed.
+
+JSON adds `net_total_debits` and `net_total_credits` beside `total_debits` and
+`total_credits` for each account, and the table adds a "Net of corrections"
+row. Net totals remove reversed pairs and active recategorization moves whose
+lines on the account all appear in the statement, so they never change the
+closing balance. CSV output is unchanged.
 
 **CSV:** one flat row per statement line. Columns: `account_code`,
 `account_name`, `account_type`, `currency`, `row_type`, `date`,
