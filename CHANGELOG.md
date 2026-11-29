@@ -41,6 +41,7 @@ releases use `beankeeper-cli-vX.Y.Z`; library releases have independent versions
 
 ### Fixed
 
+- Statement preview and import tools no longer offer the `file` input on connections that accept inline content only (remote servers, embedded hosts and host-opened ledgers), so an agent is not shown an option that can only be refused. A `file` sent there still returns the typed `STATEMENT_FILE` error. ([#379](https://github.com/Govcraft/beankeeper/issues/379))
 - Match `%`, `_` and `\` literally in `txn list` and `txn_list` `description` and `metadata` filters instead of treating them as wildcards. ([#377](https://github.com/Govcraft/beankeeper/issues/377))
 - A retry of a bulk batch that was partly reversed reports `members_in_effect` and `members_reversed` and says how many moves are still in effect, and sets `batch_undone` only when none are. ([#377](https://github.com/Govcraft/beankeeper/issues/377))
 - Publish the MCP `report` `kind` and `txn_clear` `target` fields as required top-level properties so clients that ignore `oneOf` can choose a variant. (#382)
