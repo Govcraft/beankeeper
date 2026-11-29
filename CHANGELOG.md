@@ -8,10 +8,13 @@ releases use `beankeeper-cli-vX.Y.Z`; library releases have independent versions
 
 ### Added
 
+- Account aging reports how much was matched by link and how much oldest-first, in `matching` (JSON), a `Matching:` line with a note when any amount was matched FIFO (table) and four matching columns (CSV), and lists the settlements applied to each open charge (`applied[]`, and a table and CSV column with `--detail`). ([#386](https://github.com/Govcraft/beankeeper/issues/386))
+- Aging, settlement reconciliation and summary attention honour `txn link PAYMENT CHARGE --kind payment` as a link from the payment to the charge, with the same checks as `applies_to`, and report a metadata link that disagrees with it as `disagrees_with_payment_link`. ([#386](https://github.com/Govcraft/beankeeper/issues/386))
 - Link a payment to a transaction ID unambiguously with `"applies_to":"txn:122"`. Posting, proposal and import results report in `settlement_link` what an `applies_to` value resolves to now, with warnings, and never reject the write. ([#387](https://github.com/Govcraft/beankeeper/issues/387))
 
 ### Changed
 
+- `report aging` honours payment links by default (`--method specific`); use `--method fifo` to apply every settlement to the oldest charges. Books without links age exactly as before. ([#386](https://github.com/Govcraft/beankeeper/issues/386))
 - Aging and settlement reconciliation name the transaction each link resolved to and how (`reference`, `explicit_id` or `integer_fallback`). A digits-only link now matches a reference anywhere in the company before falling back to a transaction ID. ([#387](https://github.com/Govcraft/beankeeper/issues/387))
 
 ### Fixed

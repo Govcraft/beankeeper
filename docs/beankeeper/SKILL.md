@@ -145,7 +145,9 @@ its age under `report aging --filter-metadata status=disputed`.
 
 Use `bk --company acme --json txn link 43 42 --kind refund` or call `txn_link`
 with `{"company":"acme","source_id":43,"target_id":42,"kind":"refund"}`.
-Point a refund at its original charge or a payment at its invoice. Other
+Point a refund at its original charge or a payment at its invoice. A
+`payment` link (source = payment, target = charge) is honoured by `report
+aging`, settlement reconciliation and summary attention items. Other
 kinds are `transfer`, `adjustment`, `recategorization`, and `related`.
 Use the `links` array from either transaction in `txn_show` or `txn_list`.
 Lists hide links to either side of a reversed pair unless you pass
@@ -672,7 +674,7 @@ older binaries. `verify` detects mismatched or missing cutoff state.
 | `bk report 1099` | Vendor debit totals from payee metadata, filtered by threshold |
 | `bk report budget-variance` | Budget vs actual comparison |
 | `bk report ledger` | General ledger / account statement with running balances |
-| `bk report aging` | Receivables/payables aging buckets (FIFO or specific invoice matching, by transaction date) |
+| `bk report aging` | Receivables/payables aging buckets (linked settlements first, then FIFO, by transaction date) |
 | `bk reconcile statement/list` | Match and lock monthly statements, get an undo receipt, and list account months that still need statements |
 | `bk report reconciliation` | Bank balances by default; `--mode settlement --statement ID` compares AR/AP charge applications with statement net, listing short pays, overpays and linked/unmatched credits. Supports metadata filters/grouping |
 | `bk contractor-tax review/worksheet/preview` | Review dated contractor payments and prepare or preview the redacted 2025 worksheet |
@@ -1071,7 +1073,7 @@ bk --company acme report aging --account 1100                     # AR as of tod
 bk --company acme report aging --account 2000 --as-of 2026-03-31  # AP
 bk --company acme report aging --account 1100 --buckets 15,45 --group-by-metadata customer
 bk --company acme report aging --account 1100 --group-by customer --detail   # list open invoices
-bk --company acme report aging --account 1100 --method specific              # honour applies_to links
+bk --company acme report aging --account 1100 --method fifo                  # ignore links, oldest first
 bk --company acme report aging --account 1110 --account 1120                 # several sub-ledgers
 bk --company acme report aging --account 1100 --include-children            # 1100 plus 11xx children
 bk --company acme report aging --account 1100 --filter-metadata status=disputed
@@ -1094,12 +1096,21 @@ keep their original age; unapplied credit is not shown under a filter.
 - To age per customer or vendor, post with JSON metadata such as
   `-m '{"customer":"Globex"}'`. Missing keys and non-JSON metadata go to
   `(unassigned)`.
-- Settlements are applied FIFO by default. To pay a specific invoice, post the
-  invoice with a reference (`-r INV-102`) and the payment, credit note or
-  reversal with `-m '{"applies_to":"INV-102"}'`, then run with
-  `--method specific`. Excess and unlinked amounts fall back to FIFO; broken
-  links are warned about and listed in `data.unmatched_links`, each naming the
-  transaction it `resolved` to and how (`resolved_by`).
+- Linked settlements are applied to their charge by default (`method:
+  "specific"`). Link a payment, credit note or reversal to its invoice with
+  `bk txn link PAYMENT INVOICE --kind payment` (MCP `txn_link`), or post the
+  invoice with a reference (`-r INV-102`) and the payment with
+  `-m '{"applies_to":"INV-102"}'`. Excess and unlinked amounts fall back to
+  FIFO; `--method fifo` ignores every link. Broken links are warned about and
+  listed in `data.unmatched_links` (`source` is `payment_link` or `metadata`),
+  each naming the transaction it `resolved` to and how (`resolved_by`). When a
+  settlement has payment links they are used, and a metadata link that names
+  other transactions is listed as `disagrees_with_payment_link`.
+- Read `data.matching` before you report ages: `linked` and `fifo` give the
+  number of settlements and the amount applied each way. Any `fifo` amount
+  means some ages assume oldest-first payment; say so, and offer to link the
+  payments. Each open item's `applied[]` lists the settlements applied to it
+  with `by: "link"` or `"fifo"`; table output shows them with `--detail`.
 - Link by transaction id only with `"applies_to":"txn:57"` (or `--meta
   applies_to=txn:57`). Any other string is a reference, so `"#122"` means the
   reference `#122`. A digits-only string such as `"122"` matches a reference
@@ -1227,7 +1238,9 @@ Clear payment entries too if useful; they do not net away charge applications.
 Inspect `charges[].short_pay` and `charges[].overpay` as well as `reconciled`.
 Unlinked or unusably linked credits appear in `unmatched_settlements` with
 reasons and never reduce open charges through FIFO. Each settlement's `links[]`
-names the transaction every link resolved to, using the aging rules above.
+names the transaction every link resolved to, using the aging rules above,
+with its `source` (`payment_link` or `metadata`). Payment links from
+`txn link PAYMENT CHARGE --kind payment` count and take precedence.
 Charge reversals reduce
 expected commissions and appear separately as negative charges. Use `--link-key`
 for another metadata key. Filters and grouping select original charge metadata.

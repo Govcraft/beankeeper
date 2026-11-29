@@ -18,10 +18,25 @@ or MCP `txn_list` with `{"company":"personal","meta":["beankeeper_source=demo"]}
 
 ## Payment links in aging and settlement reports
 
-`bk report aging --method specific`, settlement-mode reconciliation and the
-summary's aged-balance attention items match a payment to the charge named in
-its `applies_to` metadata. Each target resolves against every posted
-transaction in the company:
+`bk report aging` (whose default method is `specific`), settlement-mode
+reconciliation and the summary's aged-balance attention items match a payment
+to the charge it is linked to. Link it with
+`bk txn link PAYMENT CHARGE --kind payment` (MCP `txn_link` with
+`kind: "payment"`) or name the charge in its `applies_to` metadata. Payment
+links get the same checks as metadata links and are used when present; a
+metadata link that names other transactions is reported as
+`disagrees_with_payment_link`. `bk report aging --method fifo` ignores every
+link.
+
+Aging reports how the result was reached. `matching` gives the number of
+settlements and the amount applied by link and oldest-first (FIFO), at the top
+level, per account and per counterparty group, and every open item lists the
+settlements applied to it in `applied[]`. The table prints a `Matching:` line
+and a `Note:` when any amount was applied FIFO, since those ages assume the
+oldest charges were paid first. CSV adds the four matching columns, and an
+`applied` column with `--detail`.
+
+Each metadata target resolves against every posted transaction in the company:
 
 - `"txn:57"` names transaction 57. Use this form to link by ID, since `--meta`
   and MCP `meta` values are strings. A malformed `txn:` value is invalid.

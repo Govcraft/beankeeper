@@ -932,11 +932,14 @@ with a positive application on this statement, otherwise zero.
 
 Settlement rows have `entry_id`, `transaction_id`, `date`, `reference`,
 `description`, `metadata`, positive `amount`, `charge_transaction_ids` in link
-order, `excess`, `reasons`, and `links`: one `{link, resolved, reason}` per
-target in order, where `resolved` has the shape shown under `txn post` (or
-`null`) and `reason` is `null` for an applied link. Reasons use aging's snake-case vocabulary:
+order, `excess`, `reasons`, and `links`: one `{source, link, resolved, reason}` per
+target in order, where `source` is `payment_link` or `metadata`, `resolved` has
+the shape shown under `txn post` (or `null`) and `reason` is `null` for an
+applied link. Typed `payment` links are used when present, as in aging; a
+metadata link naming other transactions is listed first with reason
+`disagrees_with_payment_link`. Reasons use aging's snake-case vocabulary:
 `not_found`, `not_on_account`, `not_a_charge`, `charge_after_settlement`,
-`after_as_of`, `invalid`, plus `missing_link`. Links can be references,
+`after_as_of`, `invalid`, `disagrees_with_payment_link`, plus `missing_link`. Links can be references,
 `txn:<id>` strings, JSON integer ids, or arrays, with the same company-wide
 resolution as aging. Arrays allocate
 in order; excess remains on the last valid charge and is counted in its overpay.
@@ -1285,18 +1288,19 @@ Amounts are minor units. `counterparty` is `null` (and `group_by` is `null`) whe
 
 The report has two views of the same open items:
 
-- `accounts[]`: one section per aged account (code order), each with its own `groups`, `totals`, `account_balance` and `unmatched_links`. Each section is identical to a single-account run of that account.
+- `accounts[]`: one section per aged account (code order), each with its own `groups`, `totals`, `matching`, `account_balance` and `unmatched_links`. Each section is identical to a single-account run of that account.
 - `groups[]`: the counterparty groups combined across accounts (with one account, the same as that account's `groups`). `--group-across-accounts` only changes table and CSV output; JSON always has both views.
 
 Top-level `totals` are the sums of the per-account totals, `account_balance` is the sum of the accounts' balances (normal direction, as of `as_of`, in `currency`), and `unmatched_links` holds every account's links. Without a metadata filter, `totals.net` (= `total_open - unapplied_credit`) always equals `account_balance`, both overall and per account.
 
 - `include_children` and `group_across_accounts` echo the flags.
 - `metadata_filters` lists the `--filter-metadata` pairs as `{ "key", "value" }` (`[]` without them). With a filter, groups and items contain only matching open charges (after every settlement was applied), groups without matching items are dropped, `unapplied_credit` is `0`, and `account_balance` stays unfiltered, so `totals.net` no longer equals it.
-- `method` is `"fifo"` or `"specific"`; `basis` is `"fifo-by-transaction-date"` or `"specific-then-fifo-by-transaction-date"` accordingly.
-- `link_key` is the metadata key used for links with `"specific"` (default `"applies_to"`), `null` with `"fifo"`.
+- `method` is `"specific"` (the default) or `"fifo"`; `basis` is `"specific-then-fifo-by-transaction-date"` or `"fifo-by-transaction-date"` accordingly.
+- `link_key` is the metadata key used for links with `"specific"` (default `"applies_to"`), `null` with `"fifo"`. Typed `payment` links (`txn link PAYMENT CHARGE --kind payment`) are honoured with `"specific"` whatever the key.
+- `matching` (top level, per account and per group) says how settlements were applied: `linked` and `fifo`, each `{settlements, amount, amount_display}`. `settlements` counts the settlements with an amount applied that way (one applied partly each way counts in both); `amount` is the total applied that way, in minor units. Unapplied credit consumed by a later charge counts as `fifo`. It covers every settlement, also under a metadata filter. A non-zero `fifo.amount` means some ages assume oldest-first payment.
 - `net` is negative and `net_credit` is `true` when a group (or the totals) is in net credit, i.e. settlements exceed the open charges.
-- `open_items[].account` is the account the charge is on; `reference` is the charge's transaction reference, or `null`. `open_items` is always present (`--detail` only affects table and CSV output).
-- `unmatched_links` lists settlement links that were not honoured (always `[]` with `"fifo"`); each settlement was applied FIFO instead (`fallback: "fifo"`). `account` is the account the settlement is on. `link` is the value as found in metadata (string, number, or the raw invalid value; `txn:` ids in lowercase). `resolved` is the transaction the link resolved to, with the shape shown under `txn post` (`resolved_by` is `reference`, `explicit_id` or `integer_fallback`), or `null` when it names none. `reason` is one of `not_found`, `not_on_account`, `not_a_charge`, `charge_after_settlement`, `after_as_of`, `other_counterparty`, `other_account`, `invalid` (see `commands.md`). `counterparty` is the settlement's group (`null` when not grouping); `settlement_amount` is its full amount.
+- `open_items[].account` is the account the charge is on; `reference` is the charge's transaction reference, or `null`. `open_items` is always present (`--detail` only affects table and CSV output). Each open item's `applied[]` lists the settlement amounts applied to it in order: `settlement_transaction_id`, `settlement_date`, `amount`, `amount_display` and `by` (`"link"` or `"fifo"`).
+- `unmatched_links` lists settlement links that were not honoured (always `[]` with `"fifo"`); each settlement was applied FIFO instead (`fallback: "fifo"`), except that a metadata link overridden by the settlement's payment links has `fallback: "payment_link"`. `account` is the account the settlement is on. `source` is `"payment_link"` or `"metadata"`. `link` is the value as found in metadata (string, number, or the raw invalid value; `txn:` ids in lowercase), or `"txn:<id>"` for a payment link. `resolved` is the transaction the link resolved to, with the shape shown under `txn post` (`resolved_by` is `reference`, `explicit_id`, `integer_fallback` or `payment_link`), or `null` when it names none. `reason` is one of `not_found`, `not_on_account`, `not_a_charge`, `charge_after_settlement`, `after_as_of`, `other_counterparty`, `other_account`, `invalid`, `disagrees_with_payment_link` (see `commands.md`). `counterparty` is the settlement's group (`null` when not grouping); `settlement_amount` is its full amount.
 
 Two receivable accounts grouped by customer, filtered to disputed charges (the second account's section and the `Initech` group are elided):
 
@@ -1313,6 +1317,10 @@ Two receivable accounts grouped by customer, filtered to disputed charges (the s
     "method": "specific",
     "link_key": "applies_to",
     "basis": "specific-then-fifo-by-transaction-date",
+    "matching": {
+      "linked": { "settlements": 0, "amount": 0, "amount_display": "0.00" },
+      "fifo": { "settlements": 1, "amount": 2000, "amount_display": "20.00" }
+    },
     "buckets": [
       { "label": "Current", "min_days": 0, "max_days": 0 },
       { "label": "1-30", "min_days": 1, "max_days": 30 },
@@ -1335,6 +1343,10 @@ Two receivable accounts grouped by customer, filtered to disputed charges (the s
             "unapplied_credit": 0,
             "net": 10000,
             "net_credit": false,
+            "matching": {
+              "linked": { "settlements": 0, "amount": 0, "amount_display": "0.00" },
+              "fifo": { "settlements": 0, "amount": 0, "amount_display": "0.00" }
+            },
             "open_items": [
               {
                 "account": "1210",
@@ -1345,7 +1357,8 @@ Two receivable accounts grouped by customer, filtered to disputed charges (the s
                 "age_days": 55,
                 "bucket": "30+",
                 "original_amount": 10000,
-                "open_amount": 10000
+                "open_amount": 10000,
+                "applied": []
               }
             ]
           }
@@ -1360,6 +1373,10 @@ Two receivable accounts grouped by customer, filtered to disputed charges (the s
           "unapplied_credit": 0,
           "net": 10000,
           "net_credit": false
+        },
+        "matching": {
+          "linked": { "settlements": 0, "amount": 0, "amount_display": "0.00" },
+          "fifo": { "settlements": 0, "amount": 0, "amount_display": "0.00" }
         },
         "account_balance": 11000,
         "unmatched_links": []
@@ -1377,6 +1394,10 @@ Two receivable accounts grouped by customer, filtered to disputed charges (the s
         "unapplied_credit": 0,
         "net": 10000,
         "net_credit": false,
+        "matching": {
+          "linked": { "settlements": 0, "amount": 0, "amount_display": "0.00" },
+          "fifo": { "settlements": 0, "amount": 0, "amount_display": "0.00" }
+        },
         "open_items": [
           {
             "account": "1210",
@@ -1387,7 +1408,8 @@ Two receivable accounts grouped by customer, filtered to disputed charges (the s
             "age_days": 55,
             "bucket": "30+",
             "original_amount": 10000,
-            "open_amount": 10000
+            "open_amount": 10000,
+            "applied": []
           }
         ]
       }
@@ -1411,6 +1433,7 @@ Two receivable accounts grouped by customer, filtered to disputed charges (the s
         "settlement_date": "2026-02-11",
         "settlement_amount": 2000,
         "counterparty": "(unassigned)",
+        "source": "metadata",
         "link": "INV-1",
         "resolved": {
           "transaction_id": 1,
