@@ -555,7 +555,9 @@ to see who initialized the sample books. [Demo report and audit notes](../report
 
 Demo books are dated over the current month and the two months before it, and
 no posting is later than the day they were created, so default report periods
-show figures. Sales are typed invoices and purchases are typed bills for
+show figures. `bk init --demo --as-of YYYY-MM-DD` ends them on another date.
+Invoices and bills post without tax categories; the walkthrough's tax report
+examples are tagged journals paid on receipt this month. Sales are typed invoices and purchases are typed bills for
 fictional customers and vendors, with payments applied by `document_allocate`.
 When the owner asks you to extend the demo, follow the same pattern: create or
 reuse counterparties, issue invoices and bills with `document_draft` and
@@ -574,7 +576,7 @@ uses fictional names and amounts and keeps the interview in memory.
 Desktop hosts can provision a separate demo ledger with
 `beankeeper_cli::commands::init::create_demo_ledger_from_profile`, passing
 `DemoAnchor::today()`, or serve `beankeeper_cli::mcp::DemoLedgerTool`, which
-reports the date in `as_of`. Configure the generated ledger's access and
+accepts an optional `as_of` date and reports the date it used in `as_of`. Configure the generated ledger's access and
 policy before serving it. [Host configuration](../mcp-host-tools.md#tailored-demo-books)
 
 ## Period close and locking

@@ -630,6 +630,12 @@ EXAMPLES:\n  \
         /// Requires --demo and a fresh path.
         #[arg(long, value_name = "JSON_OR_PATH")]
         profile: Option<OsString>,
+
+        /// Last date of the demo books (YYYY-MM-DD, default: today). Activity
+        /// covers that month and the two before it; nothing is dated later.
+        /// Requires --demo.
+        #[arg(long, value_name = "DATE")]
+        as_of: Option<CalendarDateArg>,
     },
 
     /// Manage the ledger's local trust root.

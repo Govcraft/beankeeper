@@ -9,7 +9,11 @@ example commands and the three company slugs.
 Customer and supplier activity uses typed invoices and bills linked to
 fictional counterparties. Use `document aging` (MCP `document_aging`) for due
 dates and open balances, and `report aging --group-by-counterparty` to group the
-receivable account by customer. Settlement account `1150` keeps one
+receivable account by customer. Invoices and bills post without a tax
+category, so `report tax-summary` and `report schedule-c` show the tagged
+journals instead: a gross-receipts retainer, a workshop fee, store sales and
+their cost, supplies, contractor payments and loan interest, all dated this
+month. Settlement account `1150` keeps one
 journal-level charge and payment linked through `applies_to` for the account
 aging and settlement reports.
 

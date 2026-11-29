@@ -1,7 +1,9 @@
 //! Execute the README's demo commands so dates and examples cannot drift.
 //!
-//! The demo is dated from today, so expectations that depend on the calendar
-//! are computed from the same anchor the command uses.
+//! The README's report commands rely on defaults that read today's date in
+//! each command. The test anchors `bk init` to one date, computes every
+//! calendar-dependent expectation from that same value, and reruns the
+//! walkthrough if the date changes while it runs.
 
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -70,12 +72,14 @@ fn walkthrough_commands(anchor: DemoAnchor) -> Result<Vec<Vec<String>>, Box<dyn 
         } else if in_shell && let Some(args) = line.strip_prefix("bk ") {
             // Walkthrough commands use whitespace-separated arguments, with
             // optional quotes around single words (e.g. "payroll").
-            commands.push(
-                expand_dates(args, anchor)
-                    .split_whitespace()
-                    .map(|arg| arg.trim_matches('"').to_owned())
-                    .collect(),
-            );
+            let mut command: Vec<String> = expand_dates(args, anchor)
+                .split_whitespace()
+                .map(|arg| arg.trim_matches('"').to_owned())
+                .collect();
+            if command.first().is_some_and(|name| name == "init") {
+                command.extend(["--as-of".into(), anchor.date().to_string()]);
+            }
+            commands.push(command);
         }
     }
     assert!(!commands.is_empty(), "README must contain demo commands");
@@ -84,9 +88,19 @@ fn walkthrough_commands(anchor: DemoAnchor) -> Result<Vec<Vec<String>>, Box<dyn 
 
 #[test]
 fn readme_demo_reports_show_seeded_features() -> TestResult {
+    for _ in 0..2 {
+        let anchor = DemoAnchor::today();
+        let outcome = readme_walkthrough(anchor);
+        if DemoAnchor::today() == anchor {
+            return outcome;
+        }
+    }
+    Err("the date changed during both walkthrough runs".into())
+}
+
+fn readme_walkthrough(anchor: DemoAnchor) -> TestResult {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("demo.db");
-    let anchor = DemoAnchor::today();
     let mut results = BTreeMap::new();
     for args in walkthrough_commands(anchor)? {
         let response = run(&path, &args)?;
@@ -102,12 +116,26 @@ fn readme_demo_reports_show_seeded_features() -> TestResult {
     // Every year-to-date example falls in the anchor's month.
     let tax = results.get("report.schedule-c").ok_or("Schedule C")?;
     let lines = tax["lines"].as_array().ok_or("mapped Schedule C lines")?;
-    for (line, expected) in [("11", 150_000), ("16c", 6_000), ("22", 12_000)] {
+    for (line, expected) in [
+        ("1", 150_000),
+        ("11", 150_000),
+        ("16c", 6_000),
+        ("22", 12_000),
+    ] {
         let row = lines
             .iter()
             .find(|row| row["line"] == line)
             .ok_or("tax line")?;
         assert_eq!(row["net"], expected, "Schedule C line {line}");
+    }
+    // Typed documents carry no tax category; the tagged journals fill the tax summary.
+    let categories = results.get("report.tax-summary").ok_or("tax summary")?;
+    let rows = categories.as_array().ok_or("tax summary rows")?;
+    for category in ["income", "sched-c:1", "sched-c:22", "supplies"] {
+        assert!(
+            rows.iter().any(|row| row["tax_category"] == category),
+            "tax summary has no {category}: {categories}"
+        );
     }
     let vendors = results.get("report.1099").ok_or("1099 report")?;
     assert_eq!(vendors["vendors"][0]["total"], 150_000);
@@ -159,10 +187,12 @@ fn readme_demo_reports_show_seeded_features() -> TestResult {
         &["--company", "acme-consulting", "schedule", "list"].map(str::to_owned),
     )?;
     assert_eq!(after["data"], *schedules);
-    // This month's rent is budgeted but still pending in the schedule.
-    let budget = results.get("report.budget-variance").ok_or("rent budget")?;
-    assert_eq!(budget["totals"]["budget"], 250_000);
-    assert_eq!(budget["totals"]["actual"], 0);
+    // This month's office supplies: a $180 bill, $120 and $100 purchases.
+    let budget = results
+        .get("report.budget-variance")
+        .ok_or("supplies budget")?;
+    assert_eq!(budget["totals"]["budget"], 30_000);
+    assert_eq!(budget["totals"]["actual"], 40_000);
     assert_current_open_items(&results, anchor)?;
     let verification = results.get("verify").ok_or("ledger verification")?;
     assert_eq!(

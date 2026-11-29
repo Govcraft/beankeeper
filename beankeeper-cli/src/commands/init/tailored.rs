@@ -2,32 +2,28 @@
 
 use beankeeper::{
     error::BeanError,
-    types::{AccountType, Currency, Money, NonNegativeMoney, PositiveMoney},
+    types::{AccountType, CashClass, Currency, Money, NonNegativeMoney, PositiveMoney},
 };
 use chrono::NaiveDate;
 
 use super::{
-    cr_amount,
-    demo_documents::{DemoDocument, OpenItems},
-    dr_amount,
+    cr_amount, dr_amount,
+    sink::{Account, DemoSink, Document, Feature, Journal},
 };
 use crate::{
     db::{
-        self, Actor, CreateAccountParams, Db, PostResult,
         amounts::PositiveMinorUnits,
+        audit::setup::books::BookPurpose,
         companies::CompanySlug,
-        counterparties::{CounterpartyId, CounterpartyRole},
+        counterparties::CounterpartyRole,
         documents::DocumentKind,
-        ids::{PartnerTransactionId, TransactionId},
-        investments::{self, BuyParams, PriceParams, SecurityParams},
-        transactions::{ConflictStrategy, PostTransactionParams},
+        investments::{BuyParams, PriceParams, SecurityParams},
     },
     demo::{
         CompanyKind, DemoAccountKind, DemoAnchor, DemoBookProfile, DemoIndustry, DemoProfile,
         WorkShape,
     },
     error::CliError,
-    identity::{Admin, Granted, Post},
 };
 
 /// Receivable and payable control accounts in business books.
@@ -36,25 +32,22 @@ const PAYABLES: &str = "2100";
 /// Net payment terms given to every fictional customer and vendor.
 const TERMS_DAYS: u16 = 30;
 
-pub(super) fn seed(
-    db: &Db,
-    initializer: &Actor,
+/// Request the books for a profile. What is requested depends only on the
+/// profile and the anchor.
+pub(super) fn generate<S: DemoSink>(
+    sink: &S,
     profile: &DemoProfile,
     anchor: DemoAnchor,
 ) -> Result<(), CliError> {
-    let generator = Generator {
-        db,
-        actor: Actor::demo(),
-        anchor,
-    };
+    let generator = Generator { sink, anchor };
     let mut books = Vec::new();
     for (index, choices) in profile.books().iter().enumerate() {
         let number = index + 1;
-        let slug = format!("demo-book-{number}").parse()?;
-        let name = choices.kind.name(number).parse()?;
-        Granted::<Admin>::with_db(db, initializer, |grant| {
-            db::create_company(grant, &slug, &name, None)
-        })?;
+        let slug: CompanySlug = format!("demo-book-{number}").parse()?;
+        sink.company(&slug, &choices.kind.name(number), None)?;
+        // A real setup records the purpose and functional currency. Without
+        // them, a book with several currencies cannot issue documents.
+        sink.book_profile(&slug, choices.kind.purpose(), profile.primary_currency())?;
         let scenario = Scenario::for_book(profile.work_shape(), choices.kind, choices.industry);
         let parties = generator.parties(&slug, &scenario)?;
         for currency in profile.currencies() {
@@ -89,6 +82,13 @@ impl CompanyKind {
         }
     }
 
+    const fn purpose(self) -> BookPurpose {
+        match self {
+            Self::Personal => BookPurpose::Personal,
+            Self::SoleProprietorship | Self::Llc | Self::Corporation => BookPurpose::Business,
+        }
+    }
+
     const fn equity_activity(self) -> &'static str {
         match self {
             Self::Personal => "Owner Contributions",
@@ -118,14 +118,10 @@ impl DemoAccountKind {
         }
     }
 
-    const fn cash_class(self) -> beankeeper::types::CashClass {
+    const fn cash_class(self) -> CashClass {
         match self {
-            Self::Checking | Self::Savings | Self::PaymentApp | Self::Cash => {
-                beankeeper::types::CashClass::Cash
-            }
-            Self::CreditCard | Self::Loan | Self::Investment => {
-                beankeeper::types::CashClass::NonCash
-            }
+            Self::Checking | Self::Savings | Self::PaymentApp | Self::Cash => CashClass::Cash,
+            Self::CreditCard | Self::Loan | Self::Investment => CashClass::NonCash,
         }
     }
 
@@ -134,9 +130,8 @@ impl DemoAccountKind {
     }
 }
 
-struct Generator<'a> {
-    db: &'a Db,
-    actor: Actor,
+struct Generator<'a, S> {
+    sink: &'a S,
     anchor: DemoAnchor,
 }
 
@@ -147,25 +142,27 @@ struct PrimaryBook {
 }
 
 /// The fictional customer (or payer) and vendor linked to a book's activity.
-struct Parties {
-    customer: CounterpartyId,
-    vendor: CounterpartyId,
+struct Parties<P> {
+    customer: P,
+    vendor: P,
 }
 
-impl Generator<'_> {
-    fn open_items<'a>(&'a self, slug: &'a CompanySlug) -> OpenItems<'a> {
-        OpenItems {
-            db: self.db,
-            actor: &self.actor,
-            company: slug,
-        }
-    }
-
-    fn parties(&self, slug: &CompanySlug, scenario: &Scenario) -> Result<Parties, CliError> {
-        let items = self.open_items(slug);
+impl<S: DemoSink> Generator<'_, S> {
+    fn parties(
+        &self,
+        slug: &CompanySlug,
+        scenario: &Scenario,
+    ) -> Result<Parties<S::Party>, CliError> {
         Ok(Parties {
-            customer: items.party(scenario.customer, CounterpartyRole::Customer, TERMS_DAYS)?,
-            vendor: items.party(scenario.vendor, CounterpartyRole::Vendor, TERMS_DAYS)?,
+            customer: self.sink.party(
+                slug,
+                scenario.customer,
+                CounterpartyRole::Customer,
+                TERMS_DAYS,
+            )?,
+            vendor: self
+                .sink
+                .party(slug, scenario.vendor, CounterpartyRole::Vendor, TERMS_DAYS)?,
         })
     }
 
@@ -198,20 +195,14 @@ impl Generator<'_> {
                 ("Fictional owner draw", "Fictional owner draw received")
             };
             let id = sending.post(date, outgoing, ("3100", &company.cash), amount, None)?;
-            receiving.post(
-                date,
-                incoming,
-                (&household.cash, "3100"),
-                amount,
-                Some(id.into()),
-            )?;
+            receiving.post(date, incoming, (&household.cash, "3100"), amount, Some(id))?;
         }
         Ok(())
     }
 }
 
-struct Book<'a> {
-    generator: &'a Generator<'a>,
+struct Book<'a, S> {
+    generator: &'a Generator<'a, S>,
     slug: &'a CompanySlug,
     currency: Currency,
 }
@@ -221,13 +212,17 @@ struct FinancialAccount {
     code: String,
 }
 
-impl Book<'_> {
+impl<S: DemoSink> Book<'_, S> {
+    fn sink(&self) -> &S {
+        self.generator.sink
+    }
+
     fn seed_currency(
         &self,
         profile: &DemoProfile,
         book: &DemoBookProfile,
         scenario: &Scenario,
-        parties: &Parties,
+        parties: &Parties<S::Party>,
     ) -> Result<String, CliError> {
         let primary = profile.primary_currency();
         let mut accounts = Vec::new();
@@ -289,19 +284,10 @@ impl Book<'_> {
             Some(number) => format!("{} {number} ({})", kind.name(), self.currency),
             None => format!("{} ({})", kind.name(), self.currency),
         };
-        let row = self.account(&code, &name, kind.account_type())?;
-        db::audit::cash_classification::submit(
-            self.generator.db,
-            &self.generator.actor,
-            self.slug,
-            code.parse()
-                .map_err(|error| CliError::Validation(format!("{error}")))?,
-            kind.cash_class(),
-        )?;
-        Ok(FinancialAccount {
-            kind,
-            code: row.code,
-        })
+        self.account(&code, &name, kind.account_type())?;
+        self.sink()
+            .cash_class(self.slug, &code, kind.cash_class())?;
+        Ok(FinancialAccount { kind, code })
     }
 
     fn seed_journal(
@@ -309,7 +295,7 @@ impl Book<'_> {
         kind: CompanyKind,
         cash: &str,
         scenario: &Scenario,
-        parties: &Parties,
+        parties: &Parties<S::Party>,
         primary: bool,
     ) -> Result<(), CliError> {
         // Typed documents use the book's functional currency, which is the primary one.
@@ -340,7 +326,6 @@ impl Book<'_> {
         if open_items {
             return self.seed_open_items(cash, scenario, parties);
         }
-        let items = self.generator.open_items(self.slug);
         for (months_back, income, expense) in [(2, 3_680, 420), (1, 4_120, 510), (0, 3_940, 465)] {
             let id = self.post(
                 anchor.month_day(months_back, 4),
@@ -349,7 +334,7 @@ impl Book<'_> {
                 self.amount(income)?,
                 None,
             )?;
-            items.associate(&parties.customer, id)?;
+            self.sink().associate(self.slug, &parties.customer, id)?;
             let id = self.post(
                 anchor.month_day(months_back, 9),
                 scenario.expense,
@@ -357,7 +342,7 @@ impl Book<'_> {
                 self.amount(expense)?,
                 None,
             )?;
-            items.associate(&parties.vendor, id)?;
+            self.sink().associate(self.slug, &parties.vendor, id)?;
         }
         Ok(())
     }
@@ -367,10 +352,10 @@ impl Book<'_> {
         &self,
         cash: &str,
         scenario: &Scenario,
-        parties: &Parties,
+        parties: &Parties<S::Party>,
     ) -> Result<(), CliError> {
         let anchor = self.generator.anchor;
-        let items = self.generator.open_items(self.slug);
+        let sink = self.sink();
         // Fully paid, overdue, partly paid and not yet due under net-30 terms.
         let invoices = [
             ("INV-1001", 3_680, 58, Some((44, 3_680))),
@@ -379,22 +364,24 @@ impl Book<'_> {
             ("INV-1004", 2_860, 0, None),
         ];
         for (number, amount, issued_days_ago, payment) in invoices {
-            let document = items.issue(&DemoDocument {
-                kind: DocumentKind::Invoice,
-                number,
-                party: &parties.customer,
-                control: RECEIVABLES,
-                account: "4000",
-                description: scenario.income,
-                amount: self.amount(amount)?,
-                issued: anchor.days_before(issued_days_ago),
-                due: None,
-            })?;
+            let document = sink.issue(
+                self.slug,
+                &Document {
+                    kind: DocumentKind::Invoice,
+                    number,
+                    party: &parties.customer,
+                    control: RECEIVABLES,
+                    account: "4000",
+                    description: scenario.income,
+                    amount: self.amount(amount)?,
+                    issued: anchor.days_before(issued_days_ago),
+                },
+            )?;
             if let Some((paid_days_ago, paid)) = payment {
                 let (on, paid) = (anchor.days_before(paid_days_ago), self.amount(paid)?);
                 let description = format!("Payment from {}", scenario.customer);
                 let id = self.post(on, &description, (cash, RECEIVABLES), paid, None)?;
-                items.allocate(id, on, &document, paid)?;
+                sink.allocate(self.slug, id, on, &document, paid)?;
             }
         }
         // Monthly bills. The current month's bill is still open.
@@ -404,22 +391,24 @@ impl Book<'_> {
             ("BILL-2003", 0, 465),
         ] {
             let amount = self.amount(amount)?;
-            let document = items.issue(&DemoDocument {
-                kind: DocumentKind::Bill,
-                number,
-                party: &parties.vendor,
-                control: PAYABLES,
-                account: "5000",
-                description: scenario.expense,
-                amount,
-                issued: anchor.month_day(months_back, 9),
-                due: None,
-            })?;
+            let document = sink.issue(
+                self.slug,
+                &Document {
+                    kind: DocumentKind::Bill,
+                    number,
+                    party: &parties.vendor,
+                    control: PAYABLES,
+                    account: "5000",
+                    description: scenario.expense,
+                    amount,
+                    issued: anchor.month_day(months_back, 9),
+                },
+            )?;
             if months_back > 0 {
                 let on = anchor.month_day(months_back, 20);
                 let description = format!("Payment to {}", scenario.vendor);
                 let id = self.post(on, &description, (PAYABLES, cash), amount, None)?;
-                items.allocate(id, on, &document, amount)?;
+                sink.allocate(self.slug, id, on, &document, amount)?;
             }
         }
         Ok(())
@@ -430,7 +419,7 @@ impl Book<'_> {
         cash: &str,
         account: &FinancialAccount,
         investments: bool,
-        (expense, vendor): (&str, &CounterpartyId),
+        (expense, vendor): (&str, &S::Party),
     ) -> Result<(), CliError> {
         let code = account.code.as_str();
         let (description, debit, credit, amount) = match account.kind {
@@ -454,7 +443,7 @@ impl Book<'_> {
         )?;
         match account.kind {
             DemoAccountKind::CreditCard => {
-                self.generator.open_items(self.slug).associate(vendor, id)?;
+                self.sink().associate(self.slug, vendor, id)?;
                 self.post(
                     anchor.month_day(0, 12),
                     "Sample card payment",
@@ -478,69 +467,47 @@ impl Book<'_> {
     }
 
     fn investment(&self, cash: &str, asset: &str) -> Result<(), CliError> {
-        let db = self.generator.db;
-        let actor = &self.generator.actor;
         let symbol = format!("DEMO-{asset}");
-        Granted::<Post>::with_db(db, actor, |grant| {
-            investments::create_security(
-                grant,
-                self.slug,
-                &SecurityParams {
-                    symbol: symbol.parse()?,
-                    name: "Fictional Paper Comet Fund".parse()?,
-                    currency: self.currency,
-                },
-            )
-        })?;
-        let cost = PositiveMoney::new(self.money(296)).map_err(BeanError::from)?;
-        Granted::<Post>::with_db(db, actor, |grant| {
-            investments::buy(
-                grant,
-                self.slug,
-                &BuyParams {
-                    symbol: symbol.clone(),
-                    quantity: "4".parse().map_err(BeanError::from)?,
-                    cost,
-                    date: self.generator.anchor.month_day(1, 16),
-                    asset: asset.into(),
-                    cash: cash.into(),
-                    reference: None,
-                },
-            )
-        })?;
-        let price = NonNegativeMoney::new(self.money(81)).map_err(BeanError::from)?;
-        Granted::<Post>::with_db(db, actor, |grant| {
-            investments::record_price(
-                grant,
-                self.slug,
-                &PriceParams {
-                    symbol,
-                    date: self.generator.anchor.date(),
-                    price,
-                },
-            )
-        })?;
-        Ok(())
+        self.sink().feature(
+            self.slug,
+            Feature::Security(SecurityParams {
+                symbol: symbol.parse()?,
+                name: "Fictional Paper Comet Fund".parse()?,
+                currency: self.currency,
+            }),
+        )?;
+        self.sink().feature(
+            self.slug,
+            Feature::Buy(BuyParams {
+                symbol: symbol.clone(),
+                quantity: "4".parse().map_err(BeanError::from)?,
+                cost: PositiveMoney::new(self.money(296)).map_err(BeanError::from)?,
+                date: self.generator.anchor.month_day(1, 16),
+                asset: asset.into(),
+                cash: cash.into(),
+                reference: None,
+            }),
+        )?;
+        self.sink().feature(
+            self.slug,
+            Feature::Price(PriceParams {
+                symbol,
+                date: self.generator.anchor.date(),
+                price: NonNegativeMoney::new(self.money(81)).map_err(BeanError::from)?,
+            }),
+        )
     }
 
-    fn account(
-        &self,
-        code: &str,
-        name: &str,
-        account_type: AccountType,
-    ) -> Result<db::AccountRow, CliError> {
-        Granted::<Admin>::with_db(self.generator.db, &self.generator.actor, |grant| {
-            db::create_account(
-                grant,
-                &CreateAccountParams {
-                    company_slug: self.slug,
-                    code,
-                    name,
-                    account_type,
-                    default_tax_category: None,
-                },
-            )
-        })
+    fn account(&self, code: &str, name: &str, kind: AccountType) -> Result<(), CliError> {
+        self.sink().account(
+            self.slug,
+            &Account {
+                code,
+                name,
+                kind,
+                tax: None,
+            },
+        )
     }
 
     fn amount(&self, major: u16) -> Result<PositiveMinorUnits, CliError> {
@@ -566,28 +533,17 @@ impl Book<'_> {
         description: &str,
         (debit, credit): (&str, &str),
         amount: PositiveMinorUnits,
-        correlate: Option<PartnerTransactionId>,
-    ) -> Result<TransactionId, CliError> {
-        let actor = &self.generator.actor;
-        Granted::<Post>::with_db(self.generator.db, actor, |grant| {
-            db::post_transaction(
-                grant,
-                &PostTransactionParams {
-                    company_slug: self.slug,
-                    description,
-                    metadata: None,
-                    currency: self.currency,
-                    date,
-                    entries: &[dr_amount(debit, amount), cr_amount(credit, amount)],
-                    correlate,
-                    reference: None,
-                    on_conflict: ConflictStrategy::Error,
-                    actor,
-                },
-            )
-        })
-        .map(|result| match result {
-            PostResult::Created(id) | PostResult::Skipped(id) => id,
+        correlate: Option<S::Txn>,
+    ) -> Result<S::Txn, CliError> {
+        self.sink().post(&Journal {
+            company: self.slug,
+            description,
+            date,
+            currency: self.currency,
+            entries: &[dr_amount(debit, amount), cr_amount(credit, amount)],
+            reference: None,
+            correlate,
+            metadata: None,
         })
     }
 }
@@ -706,15 +662,19 @@ impl Scenario {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use beankeeper::types::Currency;
     use chrono::NaiveDate;
     use serde_json::json;
 
     use super::*;
     use crate::{
-        commands::init::tests::{Fingerprint, TestResult, activity, current_periods, fingerprint},
+        commands::init::{
+            sink::LedgerSink,
+            tests::{Fingerprint, TestResult, activity, current_periods, fingerprint},
+        },
         db::{
+            Db,
             companies::Company,
             documents::{DocumentSettlementStatus, open_items_as_of},
             test_support::fixture_actor,
@@ -722,7 +682,8 @@ mod tests {
         demo::CountryCode,
     };
 
-    const INDUSTRIES: [&str; 4] = ["general", "professional_services", "retail", "trades"];
+    pub(in crate::commands::init) const INDUSTRIES: [&str; 4] =
+        ["general", "professional_services", "retail", "trades"];
 
     /// Month end, leap day, a year boundary, mid-January and a late-November anchor.
     fn anchors() -> TestResult<Vec<DemoAnchor>> {
@@ -742,7 +703,8 @@ mod tests {
         .collect()
     }
 
-    fn profile(
+    /// A household and an LLC with financial accounts and investments.
+    pub(in crate::commands::init) fn profile(
         primary: Currency,
         industry: &str,
         secondary: &[Currency],
@@ -763,9 +725,40 @@ mod tests {
         .parse()?)
     }
 
-    fn generate(profile: &DemoProfile, anchor: DemoAnchor) -> TestResult<(Db, Fingerprint)> {
+    /// The distinct primary currencies that the supported countries resolve to.
+    pub(in crate::commands::init) fn country_currencies() -> TestResult<Vec<Currency>> {
+        let mut primaries = Vec::new();
+        for country in CountryCode::assigned() {
+            let currency = json!({ "country": country.to_string() })
+                .to_string()
+                .parse::<DemoProfile>()?
+                .primary_currency();
+            if !primaries.contains(&currency) {
+                primaries.push(currency);
+            }
+        }
+        assert!(primaries.len() >= 10, "{primaries:?}");
+        Ok(primaries)
+    }
+
+    /// Generate the books in memory, as `initializer`.
+    pub(in crate::commands::init) fn ledger(
+        profile: &DemoProfile,
+        anchor: DemoAnchor,
+    ) -> TestResult<Db> {
         let db = Db::open_in_memory()?;
-        seed(&db, &fixture_actor("initializer"), profile, anchor)?;
+        let initializer = fixture_actor("initializer");
+        let sink = LedgerSink {
+            db: &db,
+            initializer: &initializer,
+            demo: crate::db::Actor::demo(),
+        };
+        generate(&sink, profile, anchor)?;
+        Ok(db)
+    }
+
+    fn generated(profile: &DemoProfile, anchor: DemoAnchor) -> TestResult<(Db, Fingerprint)> {
+        let db = ledger(profile, anchor)?;
         let currencies: Vec<_> = profile.currencies().collect();
         let fingerprint = fingerprint(&db, &currencies)?;
         Ok((db, fingerprint))
@@ -828,23 +821,95 @@ mod tests {
 
     #[test]
     fn every_country_currency_generates_current_verified_books() -> TestResult<()> {
-        let mut primaries = Vec::new();
-        for country in CountryCode::assigned() {
-            let currency = json!({ "country": country.to_string() })
-                .to_string()
-                .parse::<DemoProfile>()?
-                .primary_currency();
-            if !primaries.contains(&currency) {
-                primaries.push(currency);
-            }
-        }
-        assert!(primaries.len() >= 10, "{primaries:?}");
         let anchors = anchors()?;
-        for (index, &currency) in primaries.iter().enumerate() {
+        for (index, currency) in country_currencies()?.into_iter().enumerate() {
             let anchor = anchors[index % anchors.len()];
             let industry = INDUSTRIES[index % INDUSTRIES.len()];
-            let (db, generated) = generate(&profile(currency, industry, &[])?, anchor)?;
+            let (db, generated) = generated(&profile(currency, industry, &[])?, anchor)?;
             assert_current(&db, &generated, currency, anchor)?;
+        }
+        Ok(())
+    }
+
+    /// An agent extending multi-currency demo books can issue a new invoice and bill.
+    #[test]
+    fn multi_currency_books_accept_new_typed_documents() -> TestResult<()> {
+        for anchor in anchors()? {
+            let profile = profile(Currency::MXN, "general", &[Currency::USD])?;
+            let db = ledger(&profile, anchor)?;
+            let agent = fixture_actor("extending-agent");
+            let extension = LedgerSink {
+                db: &db,
+                initializer: &agent,
+                demo: agent.clone(),
+            };
+            for slug in ["demo-book-1", "demo-book-2"] {
+                let company: CompanySlug = slug.parse()?;
+                let household = slug == "demo-book-1";
+                if household {
+                    extension.account(
+                        &company,
+                        &Account {
+                            code: PAYABLES,
+                            name: "Bills to Pay",
+                            kind: AccountType::Liability,
+                            tax: None,
+                        },
+                    )?;
+                } else {
+                    let customer = extension.party(
+                        &company,
+                        "Fictional Extension Customer",
+                        CounterpartyRole::Customer,
+                        TERMS_DAYS,
+                    )?;
+                    extension.issue(
+                        &company,
+                        &Document {
+                            kind: DocumentKind::Invoice,
+                            number: "INV-EXT-1",
+                            party: &customer,
+                            control: RECEIVABLES,
+                            account: "4000",
+                            description: "Extension work",
+                            amount: 100_000_i64.try_into()?,
+                            issued: anchor.date(),
+                        },
+                    )?;
+                }
+                let vendor = extension.party(
+                    &company,
+                    "Fictional Extension Vendor",
+                    CounterpartyRole::Vendor,
+                    TERMS_DAYS,
+                )?;
+                extension.issue(
+                    &company,
+                    &Document {
+                        kind: DocumentKind::Bill,
+                        number: "BILL-EXT-1",
+                        party: &vendor,
+                        control: PAYABLES,
+                        account: "5000",
+                        description: "Extension supplies",
+                        amount: 20_000_i64.try_into()?,
+                        issued: anchor.date(),
+                    },
+                )?;
+                let book = Company::bind(db.read(), company.clone())?;
+                let issued = open_items_as_of(&book, anchor.date())?
+                    .into_iter()
+                    .filter(|item| item.document.number.as_str().contains("-EXT-"))
+                    .collect::<Vec<_>>();
+                assert_eq!(issued.len(), if household { 1 } else { 2 });
+                assert!(
+                    issued
+                        .iter()
+                        .all(|item| item.document.currency == Currency::MXN),
+                    "{slug} documents use the primary currency"
+                );
+            }
+            crate::db::verification::VerifiedLedger::read(&db)?;
         }
         Ok(())
     }
@@ -854,8 +919,8 @@ mod tests {
         let secondary = [Currency::USD, Currency::JPY, Currency::BHD];
         for anchor in anchors()? {
             let profile = profile(Currency::MXN, "professional_services", &secondary)?;
-            let (db, first) = generate(&profile, anchor)?;
-            let (_, second) = generate(&profile, anchor)?;
+            let (db, first) = generated(&profile, anchor)?;
+            let (_, second) = generated(&profile, anchor)?;
             assert_eq!(
                 first,
                 second,

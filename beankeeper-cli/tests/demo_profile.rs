@@ -250,50 +250,88 @@ fn positive(value: &Value) -> bool {
     value.as_i64().is_some_and(|amount| amount > 0)
 }
 
+/// This month, last month and the year to date have activity, and nothing is
+/// dated after the anchor.
+fn assert_current_periods(path: &Path, company: &str, anchor: &str) -> TestResult {
+    let summary = data(path, &["--company", company, "summary", "--to", anchor])?;
+    assert_eq!(summary["periods"]["current"]["to"], anchor);
+    for series in summary["comparison"]["series"]
+        .as_array()
+        .ok_or("summary series")?
+        .iter()
+        .filter(|series| series["id"] != "left_over")
+    {
+        assert!(
+            positive(&series["current"]),
+            "{company} this month: {series}"
+        );
+        assert!(positive(&series["prior"]), "{company} last month: {series}");
+    }
+    let statement = data(
+        path,
+        &[
+            "--company",
+            company,
+            "report",
+            "income-statement",
+            "--to",
+            anchor,
+        ],
+    )?;
+    let year = anchor.get(..4).ok_or("anchor year")?;
+    assert_eq!(statement["from"], format!("{year}-01-01"));
+    assert!(
+        positive(&statement["total_revenue"]),
+        "{company} year to date"
+    );
+    assert!(
+        positive(&statement["total_expenses"]),
+        "{company} year to date"
+    );
+    let rows = data(
+        path,
+        &["--company", company, "txn", "list", "--limit", "-1"],
+    )?;
+    for row in rows.as_array().ok_or("transactions")? {
+        assert!(
+            row["date"].as_str().is_some_and(|date| date <= anchor),
+            "{company}: {row}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn cli_profile_books_are_current_with_customers_and_typed_documents() -> TestResult {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("current.db");
-    // `bk init` anchors the books to today, the same date reports default to.
-    let today = DemoAnchor::today().date();
+    // The first day of a year is the hardest anchor: this month and the year
+    // to date are a single day, and the prior month is in the previous year.
+    // Reports end on the same date that `bk init` anchors the books to, the
+    // date they would default to on that day.
+    let anchor = "2027-01-01";
     let profile = r#"{"work_shape":"employee","books":[
         {"kind":"personal"},{"kind":"llc","industry":"trades"}
     ]}"#;
-    data(&path, &["init", "--demo", "--profile", profile])?;
+    data(
+        &path,
+        &["init", "--demo", "--profile", profile, "--as-of", anchor],
+    )?;
     for company in ["demo-book-1", "demo-book-2"] {
-        let summary = data(&path, &["--company", company, "summary"])?;
-        for series in summary["comparison"]["series"]
-            .as_array()
-            .ok_or("summary series")?
-            .iter()
-            .filter(|series| series["id"] != "left_over")
-        {
-            assert!(
-                positive(&series["current"]),
-                "{company} this month: {series}"
-            );
-            assert!(positive(&series["prior"]), "{company} last month: {series}");
-        }
-        let statement = data(&path, &["--company", company, "report", "income-statement"])?;
-        assert!(
-            positive(&statement["total_revenue"]),
-            "{company} year to date"
-        );
-        assert!(
-            positive(&statement["total_expenses"]),
-            "{company} year to date"
-        );
-        let rows = data(
-            &path,
-            &["--company", company, "txn", "list", "--limit", "-1"],
-        )?;
-        for row in rows.as_array().ok_or("transactions")? {
-            let date: chrono::NaiveDate = row["date"].as_str().ok_or("date")?.parse()?;
-            assert!(date <= today, "{company}: {row}");
-        }
+        assert_current_periods(&path, company, anchor)?;
     }
 
-    let aging = data(&path, &["--company", "demo-book-2", "document", "aging"])?;
+    let aging = data(
+        &path,
+        &[
+            "--company",
+            "demo-book-2",
+            "document",
+            "aging",
+            "--as-of",
+            anchor,
+        ],
+    )?;
     let items = aging["items"].as_array().ok_or("aging items")?;
     let invoices: Vec<_> = items
         .iter()
@@ -329,6 +367,8 @@ fn cli_profile_books_are_current_with_customers_and_typed_documents() -> TestRes
                 "--account",
                 account,
                 "--group-by-counterparty",
+                "--as-of",
+                anchor,
             ],
         )?;
         let groups = report["accounts"][0]["groups"]
@@ -447,6 +487,12 @@ fn cli_accepts_inline_file_and_stdin_profiles_at_fresh_paths() -> TestResult {
     let result = serde_json::from_slice::<Value>(&output.stderr)?;
     assert_eq!(result["error"]["code"], "VALIDATION");
     assert!(!invalid.exists());
+    let undated = dir.path().join("undated.db");
+    let output = bk(&undated)
+        .args(["init", "--as-of", "2027-01-01"])
+        .output()?;
+    assert!(!output.status.success(), "--as-of requires --demo");
+    assert!(!undated.exists());
     Ok(())
 }
 
