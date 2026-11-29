@@ -193,9 +193,11 @@ fn split_recategorization_matches_across_cli_and_mcp() -> TestResult {
         "--reference",
         "original-category",
         "--split",
-        "4100:13.00:services",
+        "4100:13.00",
         "--split",
-        "6100:-0.50::Processor fee",
+        "6100:-0.50:Processor fee",
+        "--tax",
+        "4100=services",
         "--posting-reference",
         "split-fix",
     ]))?;
@@ -432,5 +434,236 @@ fn recategorize_schema_offers_split_beside_to_account() -> TestResult {
     let required = schema["required"].as_array().cloned().unwrap_or_default();
     assert!(!required.contains(&json!("to_account")));
     assert!(!required.contains(&json!("split")));
+    Ok(())
+}
+
+fn entry_summary(agent: &mut Client, id: &Value) -> Result<Vec<Value>, Box<dyn Error>> {
+    let shown = agent.success("txn_show", &json!({"company":"acme","id":id}))?;
+    Ok(shown[0]["entries"]
+        .as_array()
+        .ok_or("missing lines")?
+        .iter()
+        .map(|line| {
+            json!([
+                line["account_code"],
+                line["direction"],
+                line["amount"],
+                line["tax_category"],
+                line["memo"]
+            ])
+        })
+        .collect())
+}
+
+#[test]
+fn cli_split_keeps_colons_in_tax_categories_and_memos() -> TestResult {
+    let fixture = Fixture::new(true)?;
+    let credential = fixture.issue("split_colons", "ledger/read,ledger/post", &[])?;
+    let mut agent = fixture.client(&credential)?;
+    let mut owner = fixture.client(&fixture.owner)?;
+    create_recategory(&mut owner)?;
+    create_fee_account(&mut owner)?;
+    let original = agent.success("txn_post", &posting("split-colons"))?;
+
+    let cli = cli_data(fixture.command(&credential)?.args([
+        "txn",
+        "recategorize",
+        "--reference",
+        "split-colons",
+        "--split",
+        "4100:13.00:Gross: card sale",
+        "--split",
+        "6100:-0.50:Fee: 2.9% + 0.30",
+        "--tax",
+        "4100=sched-c:1",
+        "--tax",
+        "6100=sched-c:10",
+        "--posting-reference",
+        "split-colons-fix",
+    ]))?;
+    assert_eq!(
+        cli["split"],
+        json!([
+            {"account":"4100","direction":"credit","amount":1300,
+             "tax_category":"sched-c:1","memo":"Gross: card sale"},
+            {"account":"6100","direction":"debit","amount":50,
+             "tax_category":"sched-c:10","memo":"Fee: 2.9% + 0.30"}
+        ])
+    );
+    assert_eq!(
+        entry_summary(&mut agent, &cli["id"])?[1..],
+        [
+            json!(["4100", "credit", 1300, "sched-c:1", "Gross: card sale"]),
+            json!(["6100", "debit", 50, "sched-c:10", "Fee: 2.9% + 0.30"]),
+        ]
+    );
+
+    // The same request over MCP is an exact retry of the CLI correction.
+    let mcp = agent.success(
+        "txn_recategorize",
+        &json!({
+            "company":"acme","reference":"split-colons",
+            "split":[
+                {"account":"4100","amount":"13.00","tax_category":"sched-c:1","memo":"Gross: card sale"},
+                {"account":"6100","amount":"-0.50","tax_category":"sched-c:10","memo":"Fee: 2.9% + 0.30"}
+            ],
+            "posting_reference":"split-colons-fix","on_conflict":"skip"
+        }),
+    )?;
+    assert_eq!(mcp["skipped"], true);
+    assert_eq!(mcp["receipt_id"], cli["receipt_id"]);
+    assert_eq!(mcp["original_id"], original["id"]);
+
+    let id = original["id"].to_string();
+    for (flags, expected) in [
+        (&["--tax", "4000=sched-c:1"][..], "no --split line"),
+        (
+            &["--tax", "4100=sched-c:1", "--tax", "4100=sched-c:2"][..],
+            "more than once",
+        ),
+        (&["--tax", "4100"][..], "Expected ACCOUNT=CATEGORY"),
+    ] {
+        let output = fixture
+            .command(&credential)?
+            .args(["txn", "recategorize", "--id", &id])
+            .args(["--split", "4100:13.00", "--split", "6100:-0.50"])
+            .args(flags)
+            .output()?;
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{stderr}");
+    }
+    let output = fixture
+        .command(&credential)?
+        .args(["txn", "recategorize", "--id", &id])
+        .args(["--to-account", "4100", "--tax", "4100=sched-c:1"])
+        .output()?;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--split"));
+    assert_eq!(count(&mut agent, false)?, json!({"count":2}));
+    Ok(())
+}
+
+/// Net debit activity by tax category from the tax summary.
+fn tax_rows(owner: &mut Client) -> Result<Vec<(Value, Value)>, Box<dyn Error>> {
+    let report = owner.success(
+        "report",
+        &json!({"company":"acme","kind":"tax-summary","from":"2026-01-01","to":"2026-12-31","currency":"USD"}),
+    )?;
+    let rows = report["categories"]
+        .as_array()
+        .or_else(|| report.as_array())
+        .ok_or_else(|| format!("unexpected tax summary {report}"))?;
+    Ok(rows
+        .iter()
+        .map(|row| {
+            let net = row["debit_total"].as_i64().unwrap_or_default()
+                - row["credit_total"].as_i64().unwrap_or_default();
+            (row["tax_category"].clone(), json!(net))
+        })
+        .collect())
+}
+
+#[test]
+fn debit_split_keeping_part_on_the_source_keeps_its_tax_category() -> TestResult {
+    let fixture = Fixture::new(true)?;
+    let credential = fixture.issue("split_expense", "ledger/read,ledger/post", &[])?;
+    let mut agent = fixture.client(&credential)?;
+    let mut owner = fixture.client(&fixture.owner)?;
+    create_fee_account(&mut owner)?;
+    owner.success(
+        "account_create",
+        &json!({"company":"acme","code":"5100","name":"Supplies","account_type":"expense"}),
+    )?;
+    let original = agent.success(
+        "txn_post",
+        &json!({
+            "company":"acme","description":"Office order","date":"2026-03-01","currency":"USD",
+            "reference":"office-order",
+            "debits":[{"account":"5100","amount":"100.00","memo":"Order 7"}],
+            "credits":[{"account":"1000","amount":"100.00"}],
+            "tax":["5100=sched-c:22"]
+        }),
+    )?;
+    let before = tax_rows(&mut owner)?;
+
+    let result = cli_data(fixture.command(&credential)?.args([
+        "txn",
+        "recategorize",
+        "--reference",
+        "office-order",
+        "--split",
+        "5100:60.00",
+        "--split",
+        "6100:40.00:Card fee: March",
+        "--tax",
+        "6100=sched-c:10",
+    ]))?;
+    assert_eq!(result["original_id"], original["id"]);
+    assert_eq!(result["from_account"], "5100");
+    assert_eq!(result["direction"], "debit");
+    assert_eq!(
+        entry_summary(&mut agent, &result["id"])?,
+        [
+            json!(["5100", "credit", 10000, "sched-c:22", "Order 7"]),
+            json!(["5100", "debit", 6000, "sched-c:22", "Order 7"]),
+            json!(["6100", "debit", 4000, "sched-c:10", "Card fee: March"]),
+        ]
+    );
+    let after = tax_rows(&mut owner)?;
+    let net = |rows: &[(Value, Value)], category: &str| {
+        rows.iter()
+            .find(|(tag, _)| tag == category)
+            .map(|(_, net)| net.clone())
+    };
+    assert_eq!(net(&before, "sched-c:22"), Some(json!(10000)), "{before:?}");
+    assert_eq!(net(&after, "sched-c:22"), Some(json!(6000)), "{after:?}");
+    assert_eq!(net(&after, "sched-c:10"), Some(json!(4000)), "{after:?}");
+    assert_eq!(after.len(), 2, "no untagged remainder: {after:?}");
+    agent.success("verify", &json!({}))?;
+    Ok(())
+}
+
+#[test]
+fn split_refuses_excess_decimals_and_reconciled_originals() -> TestResult {
+    let fixture = Fixture::new(true)?;
+    let credential = fixture.issue("split_refusals", "ledger/read,ledger/post", &[])?;
+    let mut agent = fixture.client(&credential)?;
+    let mut owner = fixture.client(&fixture.owner)?;
+    create_recategory(&mut owner)?;
+    create_fee_account(&mut owner)?;
+    let original = agent.success("txn_post", &posting("split-refusals"))?;
+    let selector = json!({"id":original["id"]});
+
+    let mut request = gross_up(&selector);
+    request["split"][0]["amount"] = json!("13.005");
+    request["split"][1]["amount"] = json!("-0.505");
+    let excess = payload(&agent.call("txn_recategorize", &request)?)?;
+    assert_eq!(excess["code"], "VALIDATION", "{excess}");
+    assert!(
+        message(&excess).contains("too many decimal places"),
+        "{excess}"
+    );
+    let output = fixture
+        .command(&credential)?
+        .args(["txn", "recategorize", "--id", &original["id"].to_string()])
+        .args(["--split", "4100:13.005", "--split", "6100:-0.505"])
+        .output()?;
+    assert!(!output.status.success());
+    let error: Value = serde_json::from_slice(&output.stderr)?;
+    assert_eq!(error["error"], excess);
+
+    let shown = agent.success("txn_show", &json!({"company":"acme","id":original["id"]}))?;
+    owner.success(
+        "txn_clear",
+        &json!({
+            "company":"acme","target":"entry","transaction_id":original["id"],
+            "entry":shown[0]["entries"][0]["id"],"date":"2026-03-31","status":"reconciled"
+        }),
+    )?;
+    let reconciled = payload(&agent.call("txn_recategorize", &gross_up(&selector))?)?;
+    assert_eq!(reconciled["code"], "RECATEGORIZE_BLOCKED");
+    assert!(message(&reconciled).contains("reconciled"), "{reconciled}");
+    assert_eq!(count(&mut agent, false)?, json!({"count":1}));
     Ok(())
 }

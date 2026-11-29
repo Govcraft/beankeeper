@@ -769,8 +769,8 @@ posts the same amount to the destination. The original bank entry and
 statement history stay intact.
 To split one line across several accounts, such as a processor payout that
 nets sales, fees, and chargebacks, pass `split` lines instead of
-`to_account`, or repeat `--split ACCOUNT:AMOUNT[:TAX_CATEGORY[:MEMO]]` on the
-CLI. Amounts are on the source line's side, negative for the opposite side,
+`to_account`, or repeat `--split ACCOUNT:AMOUNT[:MEMO]` with optional
+`--tax ACCOUNT=CATEGORY` on the CLI. Amounts are on the source line's side, negative for the opposite side,
 and must total the source line. The split posts one journal with one receipt
 and undoes as a unit.
 

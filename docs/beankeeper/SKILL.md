@@ -191,12 +191,14 @@ retries, reuse `posting_reference` and set `on_conflict` to `skip`.
 When one bank line combines several things, such as a processor payout that
 nets sales, fees, and chargebacks, split it in the same call: pass `split`
 lines (`account`, decimal `amount`, optional `tax_category` and `memo`)
-instead of `to_account`. On the CLI, repeat
-`--split ACCOUNT:AMOUNT[:TAX_CATEGORY[:MEMO]]`. Amounts are on the source
+instead of `to_account`. On the CLI, repeat `--split ACCOUNT:AMOUNT[:MEMO]`
+and tag lines with `--tax ACCOUNT=CATEGORY`, as with `bk txn post`; the memo
+and category are kept verbatim, colons included. Amounts are on the source
 line's side. A negative amount posts on the opposite side, so a net deposit
 of 95.00 can become `{"account":"4000","amount":"100.00"}` and
 `{"account":"6100","amount":"-5.00"}`. The amounts must total the source
-line. The split posts one correcting journal with one receipt, and
+line. A line left on the source account keeps the source line's tax category
+unless it names one. The split posts one correcting journal with one receipt, and
 `audit_undo` reverses all of its lines together. Do not post separate
 adjusting entries for the rest of the line.
 

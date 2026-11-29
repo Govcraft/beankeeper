@@ -8,7 +8,11 @@ releases use `beankeeper-cli-vX.Y.Z`; library releases have independent versions
 
 ### Added
 
-- Split one posted line across several accounts in a single recategorization with `txn_recategorize` `split` lines or repeated `bk txn recategorize --split`, posting one journal with one receipt that undoes as a unit. ([#383](https://github.com/Govcraft/beankeeper/issues/383))
+- Split one posted line across several accounts in a single recategorization with `txn_recategorize` `split` lines or repeated `bk txn recategorize --split ACCOUNT:AMOUNT[:MEMO]` with `--tax ACCOUNT=CATEGORY`, posting one journal with one receipt that undoes as a unit. A line kept on the source account keeps the source line's tax category. ([#383](https://github.com/Govcraft/beankeeper/issues/383))
+
+### Changed
+
+- Advance the ledger schema to v56 so releases that cannot read split recategorization receipts refuse the book instead of failing to list its receipts. ([#383](https://github.com/Govcraft/beankeeper/issues/383))
 
 ### Fixed
 

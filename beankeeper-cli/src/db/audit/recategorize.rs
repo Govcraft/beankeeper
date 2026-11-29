@@ -254,24 +254,100 @@ impl From<(AccountCode, SplitAmount, Option<String>, Option<String>)> for SplitL
     }
 }
 
-/// Parse the CLI form `ACCOUNT:AMOUNT[:TAX_CATEGORY[:MEMO]]`.
+/// Parse the CLI form `ACCOUNT:AMOUNT[:MEMO]`, the same shape `bk txn post` uses.
+///
+/// Everything after the second colon is the memo, verbatim, so a memo may
+/// contain colons. Tax categories travel separately as [`SplitTax`] so that a
+/// category such as `sched-c:1` round-trips exactly.
 impl FromStr for SplitLine {
     type Err = CliError;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        let mut parts = value.splitn(4, ':');
-        let (Some(account), Some(amount)) = (parts.next(), parts.next()) else {
-            return Err(CliError::Usage(format!(
-                "invalid split '{value}': expected ACCOUNT:AMOUNT[:TAX_CATEGORY[:MEMO]]"
-            )));
+        let invalid = |reason: String| {
+            CliError::Usage(format!(
+                "invalid split '{value}': {reason}. Expected ACCOUNT:AMOUNT[:MEMO]"
+            ))
         };
+        let (account, rest) = value
+            .split_once(':')
+            .ok_or_else(|| invalid("missing amount".into()))?;
+        let (amount, memo) = rest.split_once(':').map_or((rest, None), |(amount, memo)| {
+            (amount, Some(memo.to_owned()))
+        });
         let account = account
             .parse::<AccountCode>()
-            .map_err(|error| CliError::Usage(format!("invalid split '{value}': {error}")))?;
-        let tax_category = parts.next().map(str::to_owned);
-        let memo = parts.next().map(str::to_owned);
-        Ok((account, amount.parse()?, tax_category, memo).into())
+            .map_err(|error| invalid(error.to_string()))?;
+        Ok((account, amount.trim().parse()?, None, memo).into())
     }
+}
+
+/// A CLI tax category for every split line on one account, as `ACCOUNT=CATEGORY`.
+///
+/// This mirrors `bk txn post --tax`. Everything after the first `=` is the
+/// category, verbatim, so canonical tags such as `sched-c:1` keep their colon.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SplitTax {
+    account: AccountCode,
+    category: String,
+}
+
+impl FromStr for SplitTax {
+    type Err = CliError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let invalid = |reason: &str| {
+            CliError::Usage(format!(
+                "invalid --tax '{value}': {reason}. Expected ACCOUNT=CATEGORY"
+            ))
+        };
+        let (account, category) = value
+            .split_once('=')
+            .ok_or_else(|| invalid("missing '='"))?;
+        if category.trim().is_empty() {
+            return Err(invalid("the category is empty"));
+        }
+        let account = account
+            .parse::<AccountCode>()
+            .map_err(|error| invalid(&error.to_string()))?;
+        Ok(Self {
+            account,
+            category: category.to_owned(),
+        })
+    }
+}
+
+/// Apply CLI `--tax ACCOUNT=CATEGORY` values to the split lines they name.
+///
+/// A category tags every split line on its account, as `bk txn post --tax`
+/// does. Naming an account twice, or an account with no split line, is refused
+/// rather than guessed.
+pub(crate) fn tag_split_lines(
+    mut lines: Vec<SplitLine>,
+    taxes: &[SplitTax],
+) -> Result<Vec<SplitLine>, CliError> {
+    for (index, tax) in taxes.iter().enumerate() {
+        if taxes[..index]
+            .iter()
+            .any(|seen| seen.account == tax.account)
+        {
+            return Err(CliError::Usage(format!(
+                "--tax names account {} more than once",
+                tax.account
+            )));
+        }
+        let mut tagged = false;
+        for line in lines.iter_mut().filter(|line| line.account == tax.account) {
+            line.tax_category = Some(tax.category.clone());
+            tagged = true;
+        }
+        if !tagged {
+            return Err(CliError::Usage(format!(
+                "--tax names account {}, which has no --split line",
+                tax.account
+            )));
+        }
+    }
+    Ok(lines)
 }
 
 /// Between two and [`MAX_SPLIT_LINES`] destination lines.
@@ -856,7 +932,7 @@ impl MoveAccounts {
                             direction,
                             amount,
                             memo: line.memo.clone().or_else(|| source.memo.clone()),
-                            tax_category: line.tax_category.clone().or(default_tax),
+                            tax_category: split_line_tax(line, &source, default_tax),
                         })
                     })
                     .collect::<Result<Vec<_>, CliError>>()?;
@@ -870,6 +946,25 @@ impl MoveAccounts {
             }
         }
     }
+}
+
+/// The tax category a split line posts with when the request names none.
+///
+/// A line kept on the source account inherits the source line's category, as a
+/// single-destination move does, so the offset and the retained amount net in
+/// the same category. Lines on other accounts fall back to the account default.
+fn split_line_tax(
+    line: &SplitLine,
+    source: &SourceLine,
+    default_tax: Option<String>,
+) -> Option<String> {
+    line.tax_category.clone().or_else(|| {
+        if &line.account == source.account.code() {
+            source.tax_category.clone()
+        } else {
+            default_tax
+        }
+    })
 }
 
 /// Load an active destination account and its default tax category.
@@ -1152,8 +1247,8 @@ mod tests {
 
     #[test]
     fn split_receipts_round_trip_with_resolved_lines() -> TestResult {
-        let split: SplitLines =
-            vec![line("4100:100")?, line("6100:-5:fees:Processor fee")?].try_into()?;
+        let lines = vec![line("4100:100")?, line("6100:-5:Processor fee")?];
+        let split: SplitLines = tag_split_lines(lines, &["6100=fees".parse()?])?.try_into()?;
         let details = Details {
             transaction: TransactionSelector::Reference("payout-1".parse()?),
             from_account: None,
@@ -1217,11 +1312,12 @@ mod tests {
 
     #[test]
     fn split_lines_parse_the_cli_form() -> TestResult {
-        let parsed = line("6100:-2.90::Fees: card")?;
+        let parsed = line("6100:-2.90:Fees: card:visa")?;
         assert_eq!(parsed.account, "6100".parse()?);
         assert_eq!(parsed.amount.to_string(), "-2.90");
         assert_eq!(parsed.tax_category, None);
-        assert_eq!(parsed.memo.as_deref(), Some("Fees: card"));
+        assert_eq!(parsed.memo.as_deref(), Some("Fees: card:visa"));
+        assert_eq!(line("6100:-2.90:")?.memo, None);
         assert_eq!(
             line("4100:+1")?.amount.signed_minor_units(Currency::USD)?,
             100
@@ -1234,6 +1330,47 @@ mod tests {
         ));
         assert!(line("4100").is_err());
         assert!(line("4100:abc").is_err());
+        assert!(line(":12.50").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn split_tax_categories_keep_colons_and_tag_every_line_on_their_account() -> TestResult {
+        let tax: SplitTax = "4000=sched-c:1".parse()?;
+        assert_eq!(tax.category, "sched-c:1");
+        let equals: SplitTax = "6100=a=b: c".parse()?;
+        assert_eq!(equals.category, "a=b: c");
+        let lines = vec![
+            line("4000:60:Kept: retained")?,
+            line("6100:30")?,
+            line("6100:10:Second: fee")?,
+        ];
+        let tagged = tag_split_lines(lines, &[tax, "6100=sched-c:24b".parse()?])?;
+        let summary: Vec<_> = tagged
+            .iter()
+            .map(|line| (line.tax_category.as_deref(), line.memo.as_deref()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (Some("sched-c:1"), Some("Kept: retained")),
+                (Some("sched-c:24b"), None),
+                (Some("sched-c:24b"), Some("Second: fee")),
+            ]
+        );
+        for malformed in ["4000", "4000=", "4000=  ", "=sched-c:1"] {
+            assert!(
+                malformed.parse::<SplitTax>().is_err(),
+                "{malformed} was accepted"
+            );
+        }
+        let twice = tag_split_lines(
+            vec![line("4000:1")?, line("6100:1")?],
+            &["4000=a".parse()?, "4000=b".parse()?],
+        );
+        assert!(twice.is_err_and(|error| error.to_string().contains("more than once")));
+        let stray = tag_split_lines(vec![line("4000:1")?, line("6100:1")?], &["4100=a".parse()?]);
+        assert!(stray.is_err_and(|error| error.to_string().contains("no --split line")));
         Ok(())
     }
 
