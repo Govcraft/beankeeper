@@ -1319,6 +1319,9 @@ pub struct RuleApplyArgs {
     /// How to handle an existing batch reference.
     #[arg(long, value_enum)]
     pub on_conflict: Option<OnConflictArg>,
+    /// Selection token from the dry run. The batch is refused unchanged if a line, its rule, destination or actions changed.
+    #[arg(long)]
+    pub selection_token: Option<crate::db::audit::bulk::SelectionToken>,
 }
 
 /// Manage company-scoped bookkeeping instructions.
@@ -2567,6 +2570,9 @@ pub struct TxnBulkAttributeArgs {
     /// Mark each split billable to the project's customer.
     #[arg(long, value_enum, default_value_t)]
     pub billable: crate::db::projects::BillableState,
+    /// Replace attributions to other projects instead of skipping those entries.
+    #[arg(long)]
+    pub replace_existing: bool,
 }
 
 /// Arguments accepted by `bk txn settle-hold`.

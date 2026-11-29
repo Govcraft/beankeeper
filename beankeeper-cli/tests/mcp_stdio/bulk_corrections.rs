@@ -21,6 +21,9 @@ use super::{
 #[path = "bulk_review.rs"]
 mod review;
 
+#[path = "bulk_followup.rs"]
+mod followup;
+
 const BULK_TOOLS: [&str; 3] = [
     "txn_bulk_recategorize",
     "txn_bulk_associate",

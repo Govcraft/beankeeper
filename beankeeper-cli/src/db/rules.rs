@@ -464,6 +464,18 @@ impl Rule {
         })
     }
 
+    /// A rule with these terms that is not stored anywhere.
+    #[cfg(test)]
+    pub(crate) fn fixture(terms: RuleTerms) -> Result<Self, CliError> {
+        Ok(Self {
+            id: RuleId::generate(),
+            company_slug: "acme".parse()?,
+            terms,
+            supersedes: None,
+            party_name: None,
+        })
+    }
+
     /// The ID to use for later changes to this active rule.
     #[must_use]
     pub fn id(&self) -> &RuleId {
@@ -510,6 +522,12 @@ impl Rule {
     #[must_use]
     pub fn set_project(&self) -> Option<&ProjectId> {
         self.terms.actions.set_project.as_ref()
+    }
+
+    /// Whether the rule links a counterparty or attributes a project.
+    #[must_use]
+    pub fn has_actions(&self) -> bool {
+        self.set_counterparty().is_some() || self.set_project().is_some()
     }
 
     /// Higher priorities win. Equal priorities sort by ascending rule ID.
@@ -731,23 +749,305 @@ pub fn list_rules(scope: &Company<'_>) -> Result<Vec<Rule>, CliError> {
 /// # Errors
 /// Returns a database error if the query or stored rule data is invalid.
 pub fn list_active_rules(scope: &Company<'_>) -> Result<Vec<Rule>, CliError> {
-    let account = " AND EXISTS (SELECT 1 FROM accounts a WHERE a.company_slug = r.company_slug
-                       AND a.code = r.account_code AND a.archived = 0)";
-    if !stores_conditions(scope)? {
-        return read_rules(scope, account);
+    Ok(RuleBook::load(scope)?.into_active())
+}
+
+/// The kind of target that keeps a rule from categorizing new activity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InactiveTarget {
+    /// The rule's destination account is archived or missing.
+    Account,
+    /// The counterparty the rule links is archived.
+    SetCounterparty,
+    /// The project the rule attributes is archived.
+    SetProject,
+}
+
+/// Why a rule cannot categorize new activity: one archived target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct InactiveReason {
+    /// Which of the rule's targets is archived.
+    pub target: InactiveTarget,
+    /// The archived account code, counterparty ID or project ID.
+    pub id: String,
+}
+
+impl InactiveReason {
+    fn describe(&self) -> String {
+        match self.target {
+            InactiveTarget::Account => format!("account {} is archived", self.id),
+            InactiveTarget::SetCounterparty => format!("counterparty {} is archived", self.id),
+            InactiveTarget::SetProject => format!("project {} is archived", self.id),
+        }
     }
-    read_rules(
-        scope,
-        &format!(
-            "{account}
-             AND (r.set_counterparty IS NULL OR EXISTS (SELECT 1 FROM counterparties p
-                  WHERE p.company_slug = r.company_slug AND p.id = r.set_counterparty
-                    AND p.archived = 0))
-             AND (r.set_project IS NULL OR EXISTS (SELECT 1 FROM projects j
-                  WHERE j.company_slug = r.company_slug AND j.id = r.set_project
-                    AND j.archived = 0))"
-        ),
-    )
+
+    /// One phrase naming every archived target.
+    #[must_use]
+    pub fn describe_all(reasons: &[Self]) -> String {
+        reasons
+            .iter()
+            .map(Self::describe)
+            .collect::<Vec<_>>()
+            .join(" and ")
+    }
+}
+
+/// A current rule and, when it cannot categorize new activity, why not.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ListedRule {
+    #[serde(flatten)]
+    rule: Rule,
+    /// Archived targets that keep the rule from firing. Empty for an active rule.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    inactive: Vec<InactiveReason>,
+}
+
+impl ListedRule {
+    /// The rule.
+    #[must_use]
+    pub const fn rule(&self) -> &Rule {
+        &self.rule
+    }
+
+    /// Archived targets that keep the rule from firing.
+    #[must_use]
+    pub fn inactive(&self) -> &[InactiveReason] {
+        &self.inactive
+    }
+
+    /// Whether the rule can categorize new activity.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.inactive.is_empty()
+    }
+}
+
+/// Every current rule in evaluation order, with the archived targets of inactive ones.
+#[derive(Debug, Clone, Default)]
+pub struct RuleBook {
+    rules: Vec<ListedRule>,
+}
+
+/// The rule that fires for a line, and the inactive rules that would have
+/// fired before it had their targets not been archived.
+#[derive(Debug, Clone)]
+pub struct Firing<'a> {
+    /// The first active rule whose conditions hold.
+    pub rule: Option<&'a Rule>,
+    shadowed: Vec<&'a ListedRule>,
+}
+
+impl<'a> Firing<'a> {
+    /// Inactive rules that hold for the line and precede the firing rule.
+    pub fn shadowed(&self) -> impl Iterator<Item = &'a ListedRule> + '_ {
+        self.shadowed.iter().copied()
+    }
+}
+
+impl RuleBook {
+    /// Load the company's current rules with their archived targets.
+    ///
+    /// # Errors
+    /// Returns a database error if the query or stored rule data is invalid.
+    pub fn load(scope: &Company<'_>) -> Result<Self, CliError> {
+        let conditions = stores_conditions(scope)?;
+        let rules = list_rules(scope)?
+            .into_iter()
+            .map(|rule| {
+                let inactive = inactive_reasons(scope, &rule, conditions)?;
+                Ok(ListedRule { rule, inactive })
+            })
+            .collect::<Result<_, CliError>>()?;
+        Ok(Self { rules })
+    }
+
+    /// A book of active rules, in the order given.
+    #[must_use]
+    pub fn of_active(rules: Vec<Rule>) -> Self {
+        Self {
+            rules: rules
+                .into_iter()
+                .map(|rule| ListedRule {
+                    rule,
+                    inactive: Vec::new(),
+                })
+                .collect(),
+        }
+    }
+
+    /// Every current rule in evaluation order.
+    #[must_use]
+    pub fn listed(&self) -> &[ListedRule] {
+        &self.rules
+    }
+
+    /// The listed rules, consuming the book.
+    #[must_use]
+    pub fn into_listed(self) -> Vec<ListedRule> {
+        self.rules
+    }
+
+    /// The active rules in evaluation order.
+    pub fn active(&self) -> impl Iterator<Item = &Rule> {
+        self.rules
+            .iter()
+            .filter(|listed| listed.is_active())
+            .map(|listed| &listed.rule)
+    }
+
+    fn into_active(self) -> Vec<Rule> {
+        self.rules
+            .into_iter()
+            .filter(ListedRule::is_active)
+            .map(|listed| listed.rule)
+            .collect()
+    }
+
+    /// The first active rule that holds for the line, and the inactive rules
+    /// that hold and come before it.
+    #[must_use]
+    pub fn fire(&self, line: &LineFacts<'_>) -> Firing<'_> {
+        let position = self
+            .rules
+            .iter()
+            .position(|listed| listed.is_active() && listed.rule.admits(line));
+        Firing {
+            rule: position.map(|index| &self.rules[index].rule),
+            shadowed: self.rules[..position.unwrap_or(self.rules.len())]
+                .iter()
+                .filter(|listed| !listed.is_active() && listed.rule.admits(line))
+                .collect(),
+        }
+    }
+
+    /// Resolve the contra account of an imported line, preserving suspense for
+    /// unmatched lines.
+    ///
+    /// # Errors
+    /// Rejects self-postings when a matching rule selects the bank account.
+    pub fn contra_account<'a>(
+        &'a self,
+        line: &LineFacts<'_>,
+        bank: &str,
+        suspense: &'a str,
+    ) -> Result<(Categorization<'a>, Firing<'a>), CliError> {
+        let firing = self.fire(line);
+        let categorization = categorization(firing.rule, bank, suspense)?;
+        Ok((categorization, firing))
+    }
+}
+
+fn inactive_reasons(
+    scope: &Company<'_>,
+    rule: &Rule,
+    conditions: bool,
+) -> Result<Vec<InactiveReason>, CliError> {
+    let reader = scope.read();
+    let archived = |sql: &str, id: &str| -> Result<bool, CliError> {
+        Ok(reader.query_row(sql, params![scope.slug(), id], |row| row.get(0))?)
+    };
+    let mut reasons = Vec::new();
+    let account = rule.account_code().as_str();
+    if archived(
+        "SELECT NOT EXISTS (SELECT 1 FROM accounts WHERE company_slug = ?1 AND code = ?2
+           AND archived = 0)",
+        account,
+    )? {
+        reasons.push(InactiveReason {
+            target: InactiveTarget::Account,
+            id: account.to_owned(),
+        });
+    }
+    if !conditions {
+        return Ok(reasons);
+    }
+    if let Some(party) = rule.set_counterparty()
+        && archived(
+            "SELECT NOT EXISTS (SELECT 1 FROM counterparties WHERE company_slug = ?1 AND id = ?2
+               AND archived = 0)",
+            &party.to_string(),
+        )?
+    {
+        reasons.push(InactiveReason {
+            target: InactiveTarget::SetCounterparty,
+            id: party.to_string(),
+        });
+    }
+    if let Some(project) = rule.set_project()
+        && archived(
+            "SELECT NOT EXISTS (SELECT 1 FROM projects WHERE company_slug = ?1 AND id = ?2
+               AND archived = 0)",
+            &project.to_string(),
+        )?
+    {
+        reasons.push(InactiveReason {
+            target: InactiveTarget::SetProject,
+            id: project.to_string(),
+        });
+    }
+    Ok(reasons)
+}
+
+/// An inactive rule that would have categorized lines had its targets not been archived.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct InactiveRuleNotice {
+    /// The inactive rule.
+    pub rule_id: RuleId,
+    /// The rule's destination account.
+    #[serde(serialize_with = "serialize_account")]
+    pub account_code: AccountCode,
+    /// The archived targets that keep it from firing.
+    pub reasons: Vec<InactiveReason>,
+    /// Lines the rule held for that a lower rule or suspense took instead.
+    pub lines: usize,
+    /// One plain sentence for the owner.
+    pub message: String,
+}
+
+/// Collects the inactive rules that would have fired, in evaluation order.
+#[derive(Debug, Clone, Default)]
+pub struct InactiveRuleNotices(Vec<InactiveRuleNotice>);
+
+impl InactiveRuleNotices {
+    /// Count each inactive rule that a firing passed over.
+    pub fn note(&mut self, firing: &Firing<'_>) {
+        for listed in firing.shadowed() {
+            if let Some(notice) = self
+                .0
+                .iter_mut()
+                .find(|notice| notice.rule_id == listed.rule.id)
+            {
+                notice.lines += 1;
+            } else {
+                self.0.push(InactiveRuleNotice {
+                    rule_id: listed.rule.id.clone(),
+                    account_code: listed.rule.account_code().clone(),
+                    reasons: listed.inactive.clone(),
+                    lines: 1,
+                    message: String::new(),
+                });
+            }
+        }
+    }
+
+    /// The notices, each with its sentence.
+    #[must_use]
+    pub fn finish(self) -> Vec<InactiveRuleNotice> {
+        self.0
+            .into_iter()
+            .map(|mut notice| {
+                notice.message = format!(
+                    "Rule {} matched {} line{} but did not fire because {}. Restore the archived target or amend the rule.",
+                    notice.rule_id,
+                    notice.lines,
+                    if notice.lines == 1 { "" } else { "s" },
+                    InactiveReason::describe_all(&notice.reasons)
+                );
+                notice
+            })
+            .collect()
+    }
 }
 
 fn read_rules(scope: &Company<'_>, filter: &str) -> Result<Vec<Rule>, CliError> {
@@ -787,18 +1087,17 @@ pub(super) fn get_rule(scope: &Company<'_>, id: &RuleId) -> Result<Rule, CliErro
 /// Load one active rule that can categorize new activity.
 ///
 /// # Errors
-/// Returns not-found for a missing or deleted rule, or a validation error when
-/// its account, counterparty or project no longer accepts activity.
+/// Returns not-found for a missing or deleted rule, or a validation error that
+/// names each archived account, counterparty or project.
 pub(super) fn get_active_rule(scope: &Company<'_>, id: &RuleId) -> Result<Rule, CliError> {
     let rule = get_rule(scope, id)?;
-    if list_active_rules(scope)?
-        .iter()
-        .any(|active| active.id == *id)
-    {
+    let reasons = inactive_reasons(scope, &rule, stores_conditions(scope)?)?;
+    if reasons.is_empty() {
         return Ok(rule);
     }
     Err(CliError::Validation(format!(
-        "rule {id} cannot categorize new activity because its account, counterparty or project is archived"
+        "rule {id} cannot categorize new activity because {}. Restore the archived target or amend the rule",
+        InactiveReason::describe_all(&reasons)
     )))
 }
 
@@ -847,7 +1146,15 @@ pub fn contra_account<'a>(
     bank: &str,
     suspense: &'a str,
 ) -> Result<Categorization<'a>, CliError> {
-    let Some(rule) = matching_rule(rules, line) else {
+    categorization(matching_rule(rules, line), bank, suspense)
+}
+
+fn categorization<'a>(
+    rule: Option<&'a Rule>,
+    bank: &str,
+    suspense: &'a str,
+) -> Result<Categorization<'a>, CliError> {
+    let Some(rule) = rule else {
         return Ok(Categorization {
             account: suspense,
             rule: None,

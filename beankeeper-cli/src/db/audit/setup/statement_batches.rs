@@ -144,6 +144,30 @@ pub struct StatementTransaction {
     /// Original hold and signed minor-unit delta when the row settled a hold.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settlement: Option<crate::db::holds::SettlementLink>,
+    /// The categorization rule that chose the row's contra account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<crate::db::rules::RuleId>,
+    /// What the rule linked and attributed, and the actions it skipped.
+    #[serde(flatten)]
+    pub rule_effects: Box<crate::db::audit::rule_actions::RuleEffects>,
+}
+
+impl StatementTransaction {
+    /// A row with no rule outcome to report.
+    #[must_use]
+    pub fn plain(
+        reference: String,
+        transaction_id: TransactionId,
+        settlement: Option<crate::db::holds::SettlementLink>,
+    ) -> Self {
+        Self {
+            reference,
+            transaction_id,
+            settlement,
+            rule: None,
+            rule_effects: Box::default(),
+        }
+    }
 }
 
 /// Provenance and idempotent outcome of a committed statement batch.
@@ -758,11 +782,11 @@ fn apply_batch(
             };
             (id, &mut receipt.created)
         };
-        items.push(StatementTransaction {
-            reference: row.reference.clone(),
+        items.push(StatementTransaction::plain(
+            row.reference.clone(),
             transaction_id,
-            settlement: None,
-        });
+            None,
+        ));
     }
     Ok(receipt)
 }

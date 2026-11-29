@@ -21,7 +21,7 @@ fn post(agent: &mut Client, request: &Value) -> Result<Value, Box<dyn Error>> {
     Ok(agent.success("txn_post", request)?["id"].clone())
 }
 
-fn with(base: &Value, extra: &Value) -> Value {
+pub(super) fn with(base: &Value, extra: &Value) -> Value {
     let mut request = base.clone();
     if let (Some(target), Some(fields)) = (request.as_object_mut(), extra.as_object()) {
         for (key, value) in fields {
@@ -31,7 +31,7 @@ fn with(base: &Value, extra: &Value) -> Value {
     request
 }
 
-fn error(agent: &mut Client, tool: &str, args: &Value) -> Result<Value, Box<dyn Error>> {
+pub(super) fn error(agent: &mut Client, tool: &str, args: &Value) -> Result<Value, Box<dyn Error>> {
     let response = agent.call(tool, args)?;
     assert_eq!(response["result"]["isError"], true, "{response}");
     payload(&response)
@@ -347,7 +347,11 @@ fn bulk_proposals_freeze_the_reviewed_lines() -> TestResult {
 }
 
 /// A second registered token for the same agent URI, as on key rotation.
-fn reissue(fixture: &Fixture, uri: &str, grants: &[&str]) -> Result<Value, Box<dyn Error>> {
+pub(super) fn reissue(
+    fixture: &Fixture,
+    uri: &str,
+    grants: &[&str],
+) -> Result<Value, Box<dyn Error>> {
     use agent_uri_attestation::{AttestationClaims, Issuer, SigningKey};
     use beankeeper_cli::{db::Db, identity};
 

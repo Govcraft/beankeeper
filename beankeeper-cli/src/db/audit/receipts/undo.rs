@@ -227,7 +227,23 @@ pub enum UndoOutcome {
         already_reversed: Vec<BatchMemberReversed>,
         /// The undo receipt of the first move this undo reversed.
         undo_receipt: ReceiptId,
+        /// Counterparty links the batch's rules made that undoing the moves
+        /// leaves in place. Undo each link's receipt to remove it.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        remaining_counterparty_links: Vec<RemainingLink>,
     },
+}
+
+/// A counterparty link a `rule apply` batch made that its undo keeps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RemainingLink {
+    /// The linked transaction.
+    pub transaction: TransactionId,
+    /// The linked counterparty.
+    pub counterparty: crate::db::counterparties::CounterpartyId,
+    /// The receipt that recorded the link, when found.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<ReceiptId>,
 }
 
 /// A move of a bulk recategorization that was reversed before the batch undo.
@@ -362,6 +378,29 @@ enum AgentUndoTarget {
 struct BatchUndo {
     lead: ReceiptId,
     members: Vec<(ReceiptId, TransactionId)>,
+    /// Counterparty links a `rule apply` batch planned, by move receipt.
+    rule_links: Vec<(
+        TransactionId,
+        crate::db::counterparties::CounterpartyId,
+        ReceiptId,
+    )>,
+}
+
+/// How many moves of a batch are still in effect, out of all its moves.
+///
+/// # Errors
+/// Returns storage errors or an invalid stored reversal.
+pub(in crate::db::audit) fn members_in_effect(
+    reader: ReadConn<'_>,
+    company: &CompanySlug,
+    members: &[(ReceiptId, TransactionId)],
+) -> Result<usize, CliError> {
+    members.iter().try_fold(0, |count, &(receipt, posting)| {
+        Ok(count
+            + usize::from(
+                MemberState::load(reader, company, receipt, posting)? == MemberState::InEffect,
+            ))
+    })
 }
 
 /// Where one move of a batch stands when the batch is undone.
@@ -439,6 +478,7 @@ impl BatchState {
             reversals,
             already_reversed,
             undo_receipt,
+            remaining_counterparty_links: Vec::new(),
         })
     }
 }
@@ -487,7 +527,55 @@ impl BatchUndo {
         reader: ReadConn<'_>,
         company: &CompanySlug,
     ) -> Result<Option<UndoOutcome>, CliError> {
-        Ok(self.state(reader, company)?.outcome(self.lead))
+        let mut outcome = self.state(reader, company)?.outcome(self.lead);
+        if let Some(UndoOutcome::BatchReversed {
+            remaining_counterparty_links,
+            ..
+        }) = &mut outcome
+        {
+            *remaining_counterparty_links = self.remaining_links(reader, company)?;
+        }
+        Ok(outcome)
+    }
+
+    /// The counterparty links the batch's rules made that are still in place.
+    fn remaining_links(
+        &self,
+        reader: ReadConn<'_>,
+        company: &CompanySlug,
+    ) -> Result<Vec<RemainingLink>, CliError> {
+        let mut remaining = Vec::new();
+        for (transaction, counterparty, after) in &self.rule_links {
+            let linked: Option<crate::db::counterparties::CounterpartyId> = reader
+                .query_row(
+                    "SELECT counterparty_id FROM transaction_counterparties
+                     WHERE company_slug = ?1 AND transaction_id = ?2",
+                    params![company, transaction],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if linked.as_ref() != Some(counterparty) {
+                continue;
+            }
+            let receipt = reader
+                .query_row(
+                    &format!(
+                        "SELECT id FROM {audit} WHERE company_slug = ?1
+                           AND action = 'counterparty_associate' AND entity_id = ?2 AND id > ?3
+                         ORDER BY id LIMIT 1",
+                        audit = reader.bookkeeping_audit()
+                    ),
+                    params![company, transaction.to_string(), after],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            remaining.push(RemainingLink {
+                transaction: *transaction,
+                counterparty: counterparty.clone(),
+                receipt,
+            });
+        }
+        Ok(remaining)
     }
 }
 
@@ -947,6 +1035,7 @@ fn resolve_event(
                 return Ok(UndoTarget::Agent(AgentUndoTarget::Batch(BatchUndo {
                     lead: batch.lead,
                     members: batch.members,
+                    rule_links: batch.rule_links,
                 })));
             }
             let posting = event

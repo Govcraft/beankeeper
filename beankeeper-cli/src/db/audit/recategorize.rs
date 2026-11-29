@@ -673,6 +673,9 @@ pub(super) struct BatchTag {
     /// The bulk request, recorded on the first move for exact retries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) intent: Option<String>,
+    /// The rule that chose this move and its planned actions, for `rule apply`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) rule: Option<super::rule_actions::RecordedRule>,
 }
 
 impl RecordedMove {
@@ -1124,6 +1127,7 @@ pub(crate) struct Applied {
 }
 
 /// The requested destination and posting details shared by each line of a batch.
+#[derive(Clone)]
 pub(super) struct LineMove {
     pub(super) to_account: AccountCode,
     pub(super) date: Option<NaiveDate>,
@@ -1191,6 +1195,13 @@ pub(super) fn batch_members(
 pub(super) struct BatchPostings {
     pub(super) lead: ReceiptId,
     pub(super) members: Vec<(ReceiptId, TransactionId)>,
+    /// Counterparty links a `rule apply` batch planned, with the receipt of
+    /// the move each belongs to.
+    pub(super) rule_links: Vec<(
+        TransactionId,
+        crate::db::counterparties::CounterpartyId,
+        ReceiptId,
+    )>,
 }
 
 /// The receipts and postings of the batch that contains a recategorization receipt.
@@ -1223,6 +1234,13 @@ pub(super) fn batch_postings(
         members: members
             .iter()
             .map(|member| (member.applied.receipt_id, member.applied.id))
+            .collect(),
+        rule_links: members
+            .iter()
+            .filter_map(|member| {
+                let party = member.tag.rule.as_ref()?.set_counterparty.clone()?;
+                Some((member.applied.original_id, party, member.applied.receipt_id))
+            })
             .collect(),
     }))
 }

@@ -380,7 +380,16 @@ pub(crate) struct Review {
     pub(crate) item: Item,
     pub(crate) candidate_transactions: Vec<Candidate>,
     pub(crate) suggested_account: Option<String>,
+    /// The rule that suggests the account; posting to it applies the rule's actions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) suggested_rule: Option<super::rules::RuleId>,
+    /// Inactive rules that would have suggested an account first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) inactive_rules: Vec<super::rules::InactiveRuleNotice>,
     pub(crate) additional_candidates: bool,
+    /// The suggesting rule, kept for posting.
+    #[serde(skip)]
+    pub(crate) rule: Option<super::rules::Rule>,
 }
 
 pub(crate) fn direction(amount: SignedMinor) -> beankeeper::types::DebitOrCredit {
@@ -399,7 +408,7 @@ pub(crate) fn review(
 ) -> Result<Review, CliError> {
     let candidates = candidate_transactions(reader, company, feed, &item, None)?;
     let scope = super::companies::Company::bind(reader, company.clone())?;
-    let rules = super::rules::list_active_rules(&scope)?;
+    let rules = super::rules::RuleBook::load(&scope)?;
     Ok(plan_feed_review(feed, item, candidates, &rules))
 }
 
@@ -453,7 +462,7 @@ fn plan_feed_review(
     feed: &Connection,
     item: Item,
     mut candidates: Vec<Candidate>,
-    rules: &[super::rules::Rule],
+    rules: &super::rules::RuleBook,
 ) -> Review {
     let additional_candidates = candidates.len() > PAGE_SIZE;
     candidates.truncate(PAGE_SIZE);
@@ -461,14 +470,23 @@ fn plan_feed_review(
         beankeeper::types::Money::from_minor(i128::from(item.amount.get()).abs(), feed.currency);
     let line =
         super::rules::LineFacts::bank_line(&item.description, direction(item.amount), amount);
-    let suggested_account = super::rules::matching_rule(rules, &line)
+    let firing = rules.fire(&line);
+    let mut notices = super::rules::InactiveRuleNotices::default();
+    notices.note(&firing);
+    let rule = firing
+        .rule
         .filter(|rule| rule.account_code().as_str() != feed.account)
-        .map(|rule| rule.account_code().as_str().into());
+        .cloned();
     Review {
         item,
         candidate_transactions: candidates,
-        suggested_account,
+        suggested_account: rule
+            .as_ref()
+            .map(|rule| rule.account_code().as_str().into()),
+        suggested_rule: rule.as_ref().map(|rule| rule.id().clone()),
+        inactive_rules: notices.finish(),
         additional_candidates,
+        rule,
     }
 }
 

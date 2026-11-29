@@ -190,6 +190,7 @@ pub struct RuleApplication {
     pub(crate) reference: Option<TransactionReference>,
     pub(crate) conflict: Option<ConflictStrategy>,
     pub(crate) dry_run: bool,
+    pub(crate) selection_token: Option<crate::db::audit::bulk::SelectionToken>,
 }
 
 impl From<&RuleApplyArgs> for RuleApplication {
@@ -202,6 +203,7 @@ impl From<&RuleApplyArgs> for RuleApplication {
             reference: args.posting_reference.clone(),
             conflict: args.on_conflict.map(Into::into),
             dry_run: args.dry_run,
+            selection_token: args.selection_token,
         }
     }
 }
@@ -220,7 +222,8 @@ impl RuleApplication {
             ..LineSelector::default()
         };
         let change = BulkChange::ApplyRules { rule: self.rule };
-        let request = BulkRequest::new(selector, change, self.reference, self.conflict)?;
+        let request = BulkRequest::new(selector, change, self.reference, self.conflict)?
+            .expect_selection(self.selection_token);
         let applied = match corrections::bulk(db, actor, company, &request, self.dry_run)? {
             BulkSubmission::Applied(outcome) => Applied::Batch {
                 desktop_path: outcome
@@ -328,10 +331,9 @@ impl RuleRequest {
                 })?;
                 Ok(RuleResponse::Rules(vec![rule]))
             }
-            Self::List(company) => Ok(RuleResponse::Rules(rules::list_rules(&Company::bind(
-                db.read(),
-                company,
-            )?)?)),
+            Self::List(company) => Ok(RuleResponse::Listed(
+                rules::RuleBook::load(&Company::bind(db.read(), company)?)?.into_listed(),
+            )),
             Self::Match(company, probe) => Ok(RuleResponse::Match(probe.evaluate(db, company)?)),
             Self::Apply(company, application) => application.execute(db, actor, &company),
             Self::Undo(company, id) => {
@@ -371,10 +373,14 @@ pub struct RuleApplied(Applied);
 #[serde(untagged)]
 pub enum RuleResponse {
     Rules(Vec<Rule>),
+    /// Every current rule; an inactive one names its archived targets.
+    Listed(Vec<rules::ListedRule>),
     Match(RuleMatch),
     Applied(RuleApplied),
     Undone(RuleUndoOutcome),
-    Deleted { deleted: RuleId },
+    Deleted {
+        deleted: RuleId,
+    },
 }
 
 impl RuleResponse {
@@ -398,6 +404,18 @@ impl RuleResponse {
         let columns = ["id", "contains", "account_code", "priority"];
         match self {
             Self::Rules(rules) => render_rows(format, &columns, rules.iter().map(rule_row)),
+            Self::Listed(listed) => {
+                let [id, contains, account, priority] = columns;
+                render_rows(
+                    format,
+                    &[id, contains, account, priority, "inactive"],
+                    listed.iter().map(|listed| {
+                        let [id, contains, account, priority] = rule_row(listed.rule());
+                        let inactive = rules::InactiveReason::describe_all(listed.inactive());
+                        [id, contains, account, priority, inactive]
+                    }),
+                )
+            }
             Self::Match(RuleMatch::Match { rule }) if format == OutputFormat::Table => {
                 println!(
                     "Matched rule {}. Use account {}.",

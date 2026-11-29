@@ -480,6 +480,9 @@ pub(crate) struct TxnBulkAttribute {
     pub account: Account,
     /// Project to receive the full amount of each matched entry.
     pub project: crate::db::projects::ProjectId,
+    /// Replace attributions to other projects. By default those entries are skipped and counted.
+    #[serde(default)]
+    pub replace_existing: bool,
     /// First transaction date to match (inclusive).
     pub from: Option<Date>,
     /// Last transaction date to match (inclusive).
@@ -1567,6 +1570,8 @@ pub(crate) struct RuleApply {
     /// Idempotency reference for the batch. Use `on_conflict` "skip" for an exact retry.
     pub posting_reference: Option<Reference>,
     pub on_conflict: Option<OnConflictArg>,
+    /// The `selection_token` from a dry run. If a line, its rule version, destination or actions changed, nothing is written and `SELECTION_CHANGED` is returned.
+    pub selection_token: Option<Text<crate::db::audit::bulk::SelectionToken>>,
 }
 
 impl From<RuleApply> for crate::commands::rule::RuleRequest {
@@ -1581,6 +1586,7 @@ impl From<RuleApply> for crate::commands::rule::RuleRequest {
                 reference: input.posting_reference.map(Text::into_inner),
                 conflict: input.on_conflict.map(Into::into),
                 dry_run: input.dry_run,
+                selection_token: input.selection_token.map(Text::into_inner),
             },
         )
     }
