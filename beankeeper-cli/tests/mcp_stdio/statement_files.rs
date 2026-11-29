@@ -55,7 +55,12 @@ impl Books {
         let passfile = dir.path().join("passphrase");
         identity_ledger(&path, &passfile)?;
         let db = Db::open_existing(&path, Some(&secrecy::SecretString::from(PASSPHRASE)))?;
-        let imports = dir.path().join(beankeeper_cli::mcp::IMPORT_FOLDER);
+        // The service reports the folder beside the ledger's resolved path;
+        // macOS temp folders sit behind a /var -> /private/var link.
+        let imports = dir
+            .path()
+            .canonicalize()?
+            .join(beankeeper_cli::mcp::IMPORT_FOLDER);
         Ok(Self {
             _dir: dir,
             path,
