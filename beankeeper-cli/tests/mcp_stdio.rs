@@ -8,6 +8,8 @@ mod aging_links;
 mod audit_receipts;
 #[path = "mcp_stdio/bank_feeds.rs"]
 mod bank_feeds;
+#[path = "mcp_stdio/bulk_corrections.rs"]
+mod bulk_corrections;
 #[path = "mcp_stdio/cash_classification.rs"]
 mod cash_classification;
 #[path = "mcp_stdio/contractor_tax.rs"]
@@ -892,6 +894,9 @@ const LEDGER_TOOLS: &[&str] = &[
     "txn_reject",
     "txn_reverse",
     "txn_recategorize",
+    "txn_bulk_recategorize",
+    "txn_bulk_associate",
+    "txn_bulk_attribute",
     "txn_link",
     "txn_settle_hold",
     "txn_meta_set",

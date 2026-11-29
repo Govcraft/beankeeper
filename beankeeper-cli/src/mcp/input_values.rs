@@ -88,6 +88,14 @@ impl<T: TextValue> JsonSchema for Text<T> {
     }
 }
 
+impl TextValue for crate::db::audit::bulk::SelectionToken {
+    const NAME: &'static str = "selection token";
+
+    fn schema() -> Schema {
+        json_schema!({"type": "string", "pattern": "^[0-9]+-[a-f0-9]{64}$"})
+    }
+}
+
 impl TextValue for AccountCode {
     const NAME: &'static str = "account code";
 
