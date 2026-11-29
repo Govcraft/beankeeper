@@ -487,11 +487,14 @@ impl ListRequest {
                         .map(|links| (row.id, links))
                 })
                 .collect::<Result<_, _>>()?;
+            let ids: Vec<TransactionId> = rows.iter().map(|row| row.id).collect();
+            let recategorizes = crate::db::recategorized::corrected_originals(&scope, &ids)?;
             let pagination = Pagination::new(params.limit, params.offset, rows.len(), total);
             Ok(TxnData::List(ListPage {
                 rows,
                 entries,
                 links,
+                recategorizes,
                 pagination,
             }))
         })

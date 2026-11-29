@@ -1,21 +1,26 @@
 //! Read-side views of audited corrections.
 //!
 //! A recategorization leaves its original journal untouched and posts a
-//! balanced correction: an offsetting line on the old account and a
-//! replacement line on the new one. While the correction stands (its receipt
-//! has not been undone), the moved original line and the offsetting line are
-//! superseded. They net to zero on the old account, and the replacement line
-//! carries the amount under the account that holds it now.
+//! balanced correction: an offsetting line on the old account and one or more
+//! replacement lines. While the correction stands (its receipt has not been
+//! undone), the moved original line and the offsetting line are superseded.
+//! They net to zero on the old account, and the replacement lines carry the
+//! amount under the accounts that hold it now. A split may keep part of the
+//! amount on the old account; that retained line is a replacement line, not
+//! part of the superseded pair.
 //!
 //! Nothing here writes. Stored journals, audit history and receipts are
 //! unchanged; listings and reports only choose which lines to count.
 
-use std::{collections::BTreeMap, fmt::Write};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fmt::Write,
+};
 
 use beankeeper::types::Currency;
 use chrono::NaiveDate;
 use rusqlite::{ToSql, params, params_from_iter};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::{
     companies::Company,
@@ -46,10 +51,23 @@ impl From<bool> for RecategorizationVisibility {
 }
 
 impl RecategorizationVisibility {
-    // The caller binds the company slug as ?1 and supplies a fixed SQL column name.
-    pub(super) fn exclude_superseded(self, sql: &mut String, reader: ReadConn<'_>, entry_id: &str) {
+    /// Append a filter that drops superseded lines from an entry-level query.
+    ///
+    /// A move's pair (the moved original line and the correction line that
+    /// offsets it) is dropped only when both transactions fall inside the
+    /// query's date window, the same rule the net totals use. A move that
+    /// crosses the window leaves both lines listed as stored. The caller binds
+    /// the company slug as `?1`, supplies a fixed SQL column name, and passes
+    /// the placeholders already bound to the window's dates.
+    pub(super) fn exclude_superseded(
+        self,
+        sql: &mut String,
+        reader: ReadConn<'_>,
+        entry_id: &str,
+        window: DateWindow<'_>,
+    ) {
         if self == Self::Hide {
-            let lines = correction_lines(reader, Corrections::Recategorizations);
+            let lines = move_pair_lines(reader, window);
             let _ = write!(
                 sql,
                 " AND {entry_id} NOT IN (SELECT entry_id FROM ({lines}))"
@@ -58,27 +76,64 @@ impl RecategorizationVisibility {
     }
 }
 
-/// Which audited corrections pair up superseded lines.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Corrections {
-    /// Active recategorizations only.
-    Recategorizations,
-    /// Active recategorizations and reversed pairs.
-    All,
+/// Placeholders for the inclusive dates of a query window, such as `?4`.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct DateWindow<'a> {
+    /// Placeholder bound to the first date, if the window has one.
+    pub from: Option<&'a str>,
+    /// Placeholder bound to the last date, if the window has one.
+    pub to: Option<&'a str>,
+}
+
+impl DateWindow<'_> {
+    /// Conditions that hold when both transactions of a move are inside the window.
+    fn contains_move(self) -> String {
+        let mut conditions = String::new();
+        for (bound, operator) in [(self.from, ">="), (self.to, "<=")] {
+            if let Some(bound) = bound {
+                let _ = write!(
+                    conditions,
+                    " AND original.date {operator} {bound} AND correction.date {operator} {bound}"
+                );
+            }
+        }
+        conditions
+    }
+}
+
+/// An `EXISTS` test that holds when the transaction in `transaction_id` is the
+/// correction of an active move and its original matches `predicate`.
+///
+/// The predicate refers to the original transaction as `original`. The caller
+/// binds the company slug as `?1` and any placeholders the predicate uses.
+pub(super) fn correction_of_original_matching(
+    reader: ReadConn<'_>,
+    transaction_id: &str,
+    predicate: &str,
+) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM ({}) moved
+                 JOIN transactions original ON original.id = moved.original_id
+                 WHERE moved.correction_id = {transaction_id} AND ({predicate}))",
+        active_moves(reader)
+    )
 }
 
 /// Recategorizations whose correction has not been reversed by an undo.
 ///
-/// Columns: `entry_id`, `original_id`, `correction_id`, `from_account`,
-/// `to_account`, `receipt_id`. The caller binds the company slug as `?1`.
+/// Columns: `entry_id`, `original_id`, `correction_id`, `from_account`, the
+/// moved line's `direction` and `amount`, `receipt_id`, and `movement`, the
+/// receipt's movement JSON. The caller binds the company slug as `?1`.
 fn active_moves(reader: ReadConn<'_>) -> String {
     format!(
         "SELECT CAST(json_extract(event.after, '$.movement.entry_id') AS INTEGER) AS entry_id,
                 CAST(event.entity_id AS INTEGER) AS original_id,
                 event.related_posting AS correction_id,
                 json_extract(event.after, '$.movement.from_account') AS from_account,
-                json_extract(event.after, '$.movement.to_account') AS to_account,
-                event.id AS receipt_id
+                json_extract(event.after, '$.movement.direction') AS direction,
+                json_extract(event.after, '$.movement.amount') AS amount,
+                event.id AS receipt_id,
+                json_extract(event.after, '$.movement') AS movement
          FROM {audit} event
          WHERE event.company_slug = ?1 AND event.entity = 'transaction'
            AND event.action = 'recategorize' AND event.related_posting IS NOT NULL
@@ -89,33 +144,56 @@ fn active_moves(reader: ReadConn<'_>) -> String {
     )
 }
 
-/// Lines that belong to a correction pair, one row per entry.
+/// The moved original line and the correction line that offsets it, one row
+/// per entry, for active moves whose transactions both fall inside `window`.
+///
+/// The offset is the correction's first line on the source account on the
+/// opposite side for the moved amount. A split may keep part of the amount on
+/// the source account, on either side; those retained lines hold money and
+/// stay out of the pair. Columns: `entry_id` and `pair`. The caller binds the
+/// company slug as `?1`.
+fn move_pair_lines(reader: ReadConn<'_>, window: DateWindow<'_>) -> String {
+    let moves = active_moves(reader);
+    let moves = format!(
+        "({moves}) moved
+         JOIN transactions original ON original.id = moved.original_id
+         JOIN transactions correction ON correction.id = moved.correction_id"
+    );
+    let inside = window.contains_move();
+    format!(
+        "SELECT moved.entry_id AS entry_id, 'move:' || moved.receipt_id AS pair
+         FROM {moves} WHERE 1 {inside}
+         UNION ALL
+         SELECT line.id, 'move:' || moved.receipt_id
+         FROM {moves}
+         JOIN entries line ON line.id = (
+             SELECT MIN(offset_line.id) FROM entries offset_line
+             WHERE offset_line.transaction_id = moved.correction_id
+               AND offset_line.account_code = moved.from_account
+               AND offset_line.direction <> moved.direction
+               AND offset_line.amount = moved.amount
+         )
+         WHERE 1 {inside}"
+    )
+}
+
+/// Lines of active move pairs and reversed pairs, one row per entry.
 ///
 /// Columns: `entry_id` and `pair`, a key shared by the lines that cancel each
 /// other out. The caller binds the company slug as `?1`.
-fn correction_lines(reader: ReadConn<'_>, corrections: Corrections) -> String {
-    let moves = active_moves(reader);
-    let reversals = if corrections == Corrections::All {
-        "UNION ALL
-         SELECT line.id, 'reversal:' || r.original_id FROM posting_reversals r
-         JOIN entries line ON line.transaction_id = CAST(r.original_id AS INTEGER)
-         WHERE r.company_slug = ?1 AND r.reversal_id IS NOT NULL
-         UNION ALL
-         SELECT line.id, 'reversal:' || r.original_id FROM posting_reversals r
-         JOIN entries line ON line.transaction_id = r.reversal_id
-         WHERE r.company_slug = ?1"
-    } else {
-        ""
-    };
+fn correction_lines(reader: ReadConn<'_>) -> String {
+    let moves = move_pair_lines(reader, DateWindow::default());
     format!(
         "SELECT entry_id, MIN(pair) AS pair FROM (
-             SELECT moved.entry_id AS entry_id, 'move:' || moved.receipt_id AS pair
-             FROM ({moves}) moved
+             {moves}
              UNION ALL
-             SELECT line.id, 'move:' || moved.receipt_id FROM ({moves}) moved
-             JOIN entries line ON line.transaction_id = moved.correction_id
-              AND line.account_code = moved.from_account
-             {reversals}
+             SELECT line.id, 'reversal:' || r.original_id FROM posting_reversals r
+             JOIN entries line ON line.transaction_id = CAST(r.original_id AS INTEGER)
+             WHERE r.company_slug = ?1 AND r.reversal_id IS NOT NULL
+             UNION ALL
+             SELECT line.id, 'reversal:' || r.original_id FROM posting_reversals r
+             JOIN entries line ON line.transaction_id = r.reversal_id
+             WHERE r.company_slug = ?1
          ) GROUP BY entry_id"
     )
 }
@@ -125,8 +203,54 @@ fn correction_lines(reader: ReadConn<'_>, corrections: Corrections) -> String {
 pub(crate) fn correction_pair_join(reader: ReadConn<'_>, entry_id: &str) -> String {
     format!(
         "LEFT JOIN ({}) correction ON correction.entry_id = {entry_id}",
-        correction_lines(reader, Corrections::All)
+        correction_lines(reader)
     )
+}
+
+/// Correction pair keys for every paired line in a company, read once.
+///
+/// Reports that walk many accounts look lines up here instead of joining the
+/// audit history once per account.
+///
+/// # Errors
+/// Returns [`CliError::Sqlite`] on database errors.
+pub fn correction_pairs(
+    reader: ReadConn<'_>,
+    company: &str,
+) -> Result<HashMap<i64, String>, CliError> {
+    let mut statement = reader.prepare(&correction_lines(reader))?;
+    let rows = statement.query_map(params![company], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// The original transaction that each recategorization correction in `ids` corrects.
+///
+/// Undone corrections are included, so a listing that shows them can still
+/// name their original.
+///
+/// # Errors
+/// Returns [`CliError::Sqlite`] on database errors.
+pub fn corrected_originals(
+    company: &Company<'_>,
+    ids: &[TransactionId],
+) -> Result<HashMap<TransactionId, TransactionId>, CliError> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let reader = company.read();
+    let ids = serde_json::to_string(ids)
+        .map_err(|error| CliError::General(format!("transaction ids: {error}")))?;
+    let mut statement = reader.prepare(&format!(
+        "SELECT event.related_posting, CAST(event.entity_id AS INTEGER) FROM {audit} event
+         WHERE event.company_slug = ?1 AND event.entity = 'transaction'
+           AND event.action = 'recategorize'
+           AND event.related_posting IN (SELECT value FROM json_each(?2))",
+        audit = reader.bookkeeping_audit()
+    ))?;
+    let rows = statement.query_map(params![company.slug(), ids], |row| {
+        Ok((row.get(0)?, row.get(1)?))
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 /// Debit and credit activity for one account, gross and net of corrections.
@@ -228,15 +352,19 @@ pub fn compute_account_activity(
     net_of_corrections(groups)
 }
 
-/// A posted line that an active recategorization moved to another account.
+/// A posted line that an active recategorization moved to other accounts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MovedLine {
     /// The original entry, which stays on the stored journal.
     pub entry_id: EntryId,
     /// The account the line was posted to.
     pub from_account: String,
-    /// The account that holds the line now.
-    pub to_account: String,
+    /// The accounts that hold the line now, in request order without repeats.
+    /// A split lists every destination, including the source account when it
+    /// keeps part of the amount.
+    pub to_accounts: Vec<String>,
+    /// Whether the move split the line across several destination lines.
+    pub split: bool,
     /// The correcting transaction that moved it.
     pub correction_id: TransactionId,
     /// The audit receipt that can undo the move.
@@ -245,17 +373,48 @@ pub struct MovedLine {
     pub date: NaiveDate,
 }
 
+/// The destination part of a stored recategorization movement.
+#[derive(Deserialize)]
+struct Destinations {
+    to_account: Option<String>,
+    split: Option<Vec<SplitDestination>>,
+}
+
+#[derive(Deserialize)]
+struct SplitDestination {
+    account: String,
+}
+
+impl Destinations {
+    /// Destination accounts in request order without repeats, and whether it was a split.
+    fn accounts(self) -> (Vec<String>, bool) {
+        match (self.to_account, self.split) {
+            (_, Some(lines)) => {
+                let mut accounts: Vec<String> = Vec::with_capacity(lines.len());
+                for line in lines {
+                    if !accounts.contains(&line.account) {
+                        accounts.push(line.account);
+                    }
+                }
+                (accounts, true)
+            }
+            (to_account, None) => (to_account.into_iter().collect(), false),
+        }
+    }
+}
+
 /// Lists the active recategorizations of lines on one transaction.
 ///
 /// # Errors
-/// Returns [`CliError::Sqlite`] on database errors.
+/// Returns [`CliError::Sqlite`] on database errors, or [`CliError::Database`]
+/// if a stored movement cannot be read.
 pub fn moved_lines(
     company: &Company<'_>,
     original: TransactionId,
 ) -> Result<Vec<MovedLine>, CliError> {
     let reader = company.read();
     let mut statement = reader.prepare(&format!(
-        "SELECT moved.entry_id, moved.from_account, moved.to_account, moved.correction_id,
+        "SELECT moved.entry_id, moved.from_account, moved.movement, moved.correction_id,
                 moved.receipt_id, correction.date
          FROM ({}) moved JOIN transactions correction ON correction.id = moved.correction_id
          WHERE moved.original_id = ?2
@@ -263,16 +422,34 @@ pub fn moved_lines(
         active_moves(reader)
     ))?;
     let rows = statement.query_map(params![company.slug(), original], |row| {
-        Ok(MovedLine {
-            entry_id: row.get(0)?,
-            from_account: row.get(1)?,
-            to_account: row.get(2)?,
-            correction_id: row.get(3)?,
-            receipt_id: row.get(4)?,
-            date: super::calendar_date::read(row, 5)?,
-        })
+        Ok((
+            row.get::<_, EntryId>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, TransactionId>(3)?,
+            row.get::<_, ReceiptId>(4)?,
+            super::calendar_date::read(row, 5)?,
+        ))
     })?;
-    Ok(rows.collect::<Result<_, _>>()?)
+    rows.map(|row| {
+        let (entry_id, from_account, movement, correction_id, receipt_id, date) = row?;
+        let destinations: Destinations = serde_json::from_str(&movement).map_err(|error| {
+            CliError::Database(format!(
+                "invalid recategorization receipt #{receipt_id}: {error}"
+            ))
+        })?;
+        let (to_accounts, split) = destinations.accounts();
+        Ok(MovedLine {
+            entry_id,
+            from_account,
+            to_accounts,
+            split,
+            correction_id,
+            receipt_id,
+            date,
+        })
+    })
+    .collect()
 }
 
 #[cfg(test)]
@@ -335,5 +512,33 @@ mod tests {
             ActivityTotals::default()
         );
         Ok(())
+    }
+
+    #[test]
+    fn destinations_read_single_and_split_movements() -> Result<(), serde_json::Error> {
+        let single: Destinations = serde_json::from_str(r#"{"to_account":"4100"}"#)?;
+        assert_eq!(single.accounts(), (vec!["4100".to_owned()], false));
+        let split: Destinations = serde_json::from_str(
+            r#"{"split":[{"account":"5100"},{"account":"6100"},{"account":"5100"}]}"#,
+        )?;
+        assert_eq!(
+            split.accounts(),
+            (vec!["5100".to_owned(), "6100".to_owned()], true)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_window_needs_both_transactions_of_a_move_inside_it() {
+        assert_eq!(DateWindow::default().contains_move(), "");
+        let window = DateWindow {
+            from: Some("?4"),
+            to: Some("?5"),
+        };
+        assert_eq!(
+            window.contains_move(),
+            " AND original.date >= ?4 AND correction.date >= ?4 \
+             AND original.date <= ?5 AND correction.date <= ?5"
+        );
     }
 }

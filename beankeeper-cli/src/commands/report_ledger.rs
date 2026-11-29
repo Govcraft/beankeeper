@@ -24,7 +24,7 @@
 
 use super::report::{AccountSelector, ChartRequest, ReportOutput, ReportPresentation};
 use crate::operation::Operation;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use beankeeper::types::{Amount, Currency, DebitOrCredit, Money};
 use chrono::NaiveDate;
@@ -343,11 +343,15 @@ fn build_report_for_request(
     };
 
     let company = company.slug().as_str();
+    // Read the correction pairs once for the whole report instead of joining
+    // the audit history once per account.
+    let pairs = db::recategorized::correction_pairs(conn, company)?;
     let scope = StatementScope {
         currency,
         from: request.from,
         to: request.to,
         filters: &request.filters,
+        pairs: &pairs,
     };
     let mut out = Vec::new();
     for acct in accounts {
@@ -418,6 +422,8 @@ struct StatementScope<'a> {
     from: Option<NaiveDate>,
     to: Option<NaiveDate>,
     filters: &'a [MetadataFilter],
+    /// Correction pair key for each paired entry in the company.
+    pairs: &'a HashMap<i64, String>,
 }
 
 /// Build the statement for a single account.
@@ -432,6 +438,7 @@ fn account_statement(
         from,
         to,
         filters,
+        pairs,
     } = *scope;
     // `?1..?4`: company, account, currency, and a date.
     let currency_code = currency.code();
@@ -463,13 +470,11 @@ fn account_statement(
 
     let filter = metadata_filter::sql_predicate("t.metadata", filters, 6);
     let mut stmt = conn.prepare(&format!(
-        "SELECT t.date, t.id, e.id, t.description, t.reference, e.memo, e.direction, e.amount, \
-                correction.pair \
-         FROM entries e JOIN posted_transactions t ON t.id = e.transaction_id {} \
+        "SELECT t.date, t.id, e.id, t.description, t.reference, e.memo, e.direction, e.amount \
+         FROM entries e JOIN posted_transactions t ON t.id = e.transaction_id \
          WHERE e.company_slug = ?1 AND e.account_code = ?2 AND t.currency = ?3 \
            AND (?4 IS NULL OR t.date >= ?4) AND (?5 IS NULL OR t.date <= ?5) AND {} \
          ORDER BY t.date, t.id, e.id",
-        db::recategorized::correction_pair_join(conn, "e.id"),
         filter.sql
     ))?;
     // `?5` (`--to`) is always bound, even when `None`.
@@ -494,17 +499,17 @@ fn account_statement(
             credit,
             balance: 0,
         };
-        Ok((line, row.get::<_, Option<String>>(8)?))
+        Ok(line)
     })?;
 
     let mut running = opening_balance;
     let mut total_debits = Amount::ZERO;
     let mut total_credits = Amount::ZERO;
     let mut entries = Vec::new();
-    let mut pairs = Vec::new();
+    let mut lines = Vec::new();
     for line in raw {
-        let (mut line, pair) = line?;
-        pairs.push((pair, line.debit, line.credit));
+        let mut line = line?;
+        lines.push((pairs.get(&line.entry_id), line.debit, line.credit));
         total_debits = total_debits
             .checked_add(Amount::from(line.debit))
             .ok_or_else(balance_overflow)?;
@@ -516,7 +521,7 @@ fn account_statement(
         line.balance = report_amount(running)?;
         entries.push(line);
     }
-    let activity = db::recategorized::net_of_corrections(pairs)?;
+    let activity = db::recategorized::net_of_corrections(lines)?;
 
     Ok(LedgerAccount {
         code: acct.code.clone(),
