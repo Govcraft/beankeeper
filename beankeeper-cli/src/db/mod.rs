@@ -28,6 +28,7 @@ pub mod periods;
 pub mod policy;
 pub mod projects;
 pub mod proposals;
+pub mod recategorized;
 pub mod rules;
 pub mod schedules;
 pub mod schema;

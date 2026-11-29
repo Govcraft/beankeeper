@@ -12,6 +12,7 @@ pub(crate) mod input_values;
 pub(crate) mod inputs;
 mod report_input;
 mod setup_investment_input;
+mod statement_file;
 mod targets;
 mod union_tags;
 
@@ -25,6 +26,7 @@ pub use http::{
 };
 /// Transport options for the HTTP router factories, including host rules and cancellation.
 pub use rmcp::transport::streamable_http_server::StreamableHttpServerConfig;
+pub use statement_file::{IMPORT_FOLDER, StatementFileError};
 pub use targets::{
     DetachedLedger, HostOwnedTarget, LEDGER_TARGET_META_KEY, LEDGER_UPGRADE_META_KEY, LedgerTargets,
 };
@@ -50,6 +52,7 @@ use crate::error::CliError;
 pub use crate::ledger_target::{LedgerTarget, NamedLedgerTarget};
 use crate::output::json::EnvelopeError;
 use crate::request::LedgerRequest;
+use statement_file::{ImportFolder, StatementFileName, StatementFiles};
 use targets::OpenedLedger;
 
 /// A ledger tool router, independent of the transport used to serve it.
@@ -59,6 +62,7 @@ pub struct LedgerServer {
     backend: Backend,
     configured_actor: Option<ActorLabel>,
     show_client_hint_notice: bool,
+    statement_files: StatementFiles,
 }
 
 /// Access ceiling for the tools registered on a ledger server.
@@ -189,6 +193,7 @@ impl LedgerServer {
             backend,
             configured_actor,
             show_client_hint_notice: false,
+            statement_files: StatementFiles::InlineOnly,
         }
     }
 
@@ -276,6 +281,65 @@ impl LedgerServer {
             Backend::Stdio { ledger, .. } => Some(ledger),
             Backend::Http => Some(http::authenticated_ledger(context).ok()?.ledger()),
         }
+    }
+}
+
+impl LedgerServer {
+    /// Read a named statement file on a local service, then run the statement tool.
+    ///
+    /// Other servers, and inputs that carry content, convert unchanged, so a
+    /// file name there returns the typed inline-only error.
+    async fn execute_statement<Input>(
+        &self,
+        operation: Operation,
+        input: Input,
+        convert: fn(Input) -> Result<LedgerRequest, CliError>,
+        context: RequestContext<RoleServer>,
+    ) -> CallToolResult
+    where
+        Input: inputs::StatementFileInput + Send + 'static,
+    {
+        let file = match input.requested_file() {
+            Some(file) if self.statement_files == StatementFiles::LocalFolder => file.clone(),
+            _ => return self.execute(operation, convert(input), context).await,
+        };
+        match self.read_statement_file(operation, file, &context).await {
+            Ok(statement) => {
+                let request = convert(input.with_file_content(statement));
+                self.execute(operation, request, context).await
+            }
+            Err(error) => tool_error(&error),
+        }
+    }
+
+    async fn read_statement_file(
+        &self,
+        operation: Operation,
+        file: StatementFileName,
+        context: &RequestContext<RoleServer>,
+    ) -> Result<crate::db::audit::setup::statements::StatementContent, CliError> {
+        let client_info = context.client_info();
+        let configured_actor = self.configured_actor.clone();
+        let call = self.ledger_call(context)?;
+        tokio::task::spawn_blocking(move || {
+            let folder = {
+                let db = call.ledger().lock()?;
+                // Authorize before touching the file system so a caller cannot probe the folder.
+                db.read_snapshot(|reader| {
+                    crate::request::authorize_actor(reader, operation, |reader| {
+                        Ok(Actor::for_mcp(
+                            configured_actor,
+                            call.identity(reader)?,
+                            client_info.as_ref().map(|info| info.name.as_str()),
+                        ))
+                    })
+                })?;
+                ImportFolder::beside(db.file_path().as_deref())?
+            };
+            folder.read(&file)
+        })
+        .await
+        .map_err(|_| CliError::General("statement file read did not complete".into()))?
     }
 }
 
@@ -407,18 +471,19 @@ pub fn serve(cli: &Cli, read_only: bool) -> Result<(), CliError> {
     )?;
     let (db, upgrade) = cli.open_standalone_ledger(cli.db_path()?, passphrase.as_ref())?;
     drop(passphrase);
-    serve_stdio(cli, db, read_only, upgrade)
+    serve_stdio(cli, db, read_only, upgrade, StatementFiles::LocalFolder)
 }
 
 /// Serve MCP over stdio with a ledger opened by the host.
 ///
 /// The connection determines the ledger. CLI actor and token configuration
 /// still apply, and a configured ledger target is retained in response metadata.
+/// Statement tools accept inline content only on a host-opened ledger.
 ///
 /// # Errors
 /// Returns an error for failed authentication or transport startup.
 pub fn serve_with_db(cli: &Cli, db: Db, read_only: bool) -> Result<(), CliError> {
-    serve_stdio(cli, db, read_only, None)
+    serve_stdio(cli, db, read_only, None, StatementFiles::InlineOnly)
 }
 
 fn serve_stdio(
@@ -426,6 +491,7 @@ fn serve_stdio(
     db: Db,
     read_only: bool,
     upgrade: Option<LedgerUpgrade>,
+    statement_files: StatementFiles,
 ) -> Result<(), CliError> {
     let identity = if let Some(token) = &cli.agent_token {
         Some(crate::identity::verify(db.read(), token.expose_secret())?)
@@ -447,6 +513,7 @@ fn serve_stdio(
         ActorLabel::configured(cli.actor.as_deref()),
     );
     server.show_client_hint_notice = !cli.verbosity.quiet;
+    server.statement_files = statement_files;
     if let Some(identity) = identity {
         for tool in server.tool_router.list_all() {
             if !identity.can_discover(catalog::operation_for_tool(&tool.name)?, enforce)? {
@@ -695,6 +762,25 @@ mod tests {
                 .map_err(|error| CliError::General(error.to_string()))?;
             dispatch::report(input)?.execute(&db, &Actor::for_mcp(None, None, None))?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn embedded_servers_and_unresolved_file_names_require_inline_content() -> Result<(), CliError> {
+        let server = LedgerServer::new(Db::open_in_memory()?, LedgerAccess::ReadWrite);
+        assert_eq!(server.statement_files, StatementFiles::InlineOnly);
+        let input = json!({"company":"acme", "reference":"january", "bank":"1000",
+            "suspense":"4000", "currency":"USD", "format":"csv", "file":"january.csv"});
+        assert!(matches!(
+            dispatch::ledger_setup_statement_import(decode(input.clone())?).err(),
+            Some(CliError::StatementFile(StatementFileError::Unavailable))
+        ));
+        let mut preview = input;
+        preview["generation"] = json!(1);
+        assert!(matches!(
+            dispatch::ledger_setup_statement_preview(decode(preview)?).err(),
+            Some(CliError::StatementFile(StatementFileError::Unavailable))
+        ));
         Ok(())
     }
 

@@ -1,15 +1,28 @@
 # Reports on the demo books
 
-The sample transactions cover January through March 2025. Use those dates in
-the CLI or MCP report filters. The [demo walkthrough](../README.md#demo-mode)
-has example commands and the three company slugs.
+The sample transactions cover the current month and the two months before it,
+ending on the day the demo was created. Reports that default to this month,
+the year to date or today work without date filters, and the prior month is
+there to compare against. The [demo walkthrough](../README.md#demo-mode) has
+example commands and the three company slugs.
+
+Customer and supplier activity uses typed invoices and bills linked to
+fictional counterparties. Use `document aging` (MCP `document_aging`) for due
+dates and open balances, and `report aging --group-by-counterparty` to group the
+receivable account by customer. Invoices and bills post without a tax
+category, so `report tax-summary` and `report schedule-c` show the tagged
+journals instead: a gross-receipts retainer, a workshop fee, store sales and
+their cost, supplies, contractor payments and loan interest, all dated this
+month. Settlement account `1150` keeps one
+journal-level charge and payment linked through `applies_to` for the account
+aging and settlement reports.
 
 The `demo` actor identifies generated audit activity and appears as `posted_by`
 on every generated posting. Those postings also carry
 `{"beankeeper_source":"demo"}` in their transaction metadata. Company creation
 and one ledger-wide `demo_seed` audit event record the initializer's actor.
-The audit timestamps record the actual write time. The transaction dates remain
-in 2025.
+The audit timestamps record the actual write time. Transaction dates are
+relative to the creation day, and none is later than it.
 
 Find the initialization event with `bk --db demo.db audit log --action demo_seed`
 or MCP `audit_log` with `{"action":"demo_seed"}`. Inspect generated postings
@@ -39,17 +52,28 @@ oldest charges were paid first. CSV adds the four matching columns, and an
 Each metadata target resolves against every posted transaction in the company:
 
 - `"txn:57"` names transaction 57. Use this form to link by ID, since `--meta`
-  and MCP `meta` values are strings. A malformed `txn:` value is invalid.
+  and MCP `meta` values are strings. The `txn:` prefix is reserved: from this
+  release on, no new transaction reference may start with it (in any case), so
+  `txn:<id>` cannot collide with a reference created from now on. A book may
+  still hold an older reference that starts with `txn:`; when a posted
+  transaction's reference equals the link string exactly, that reference wins
+  and reports say `resolved_by: "reference"`. Any other `txn:` value that is
+  not a positive ID without sign or leading zeros is invalid.
 - A JSON integer such as `57` also names transaction 57.
 - Any other string is a reference. `"#122"` is the reference `#122`, never
   transaction 122.
-- A digits-only string such as `"122"` is used as a transaction ID only when no
-  transaction in the company has that reference. Reports mark this as
-  `integer_fallback`. Invoice numbers look the same, so link an invoice by its
-  reference or by `txn:<id>`.
+- A string that is a plain positive integer such as `"122"` (no sign, no
+  leading zeros) is used as a transaction ID only when no transaction in the
+  company has that reference. Reports mark this as `integer_fallback`. A
+  zero-padded value such as `"0122"` is only ever a reference. Invoice numbers
+  look like these, so link an invoice by its reference or by `txn:<id>`.
 
 Every unmatched link names the transaction it resolved to in `resolved`, with
 `resolved_by`. Posting and import results include `settlement_link`, which
 shows what the value resolves to when it is written and warns about a link that
 matches nothing or falls back to an ID. The write still succeeds, because a
-payment may be recorded before its charge.
+payment may be recorded before its charge. A dry-run import names a target
+inside the same batch by its row and reference (`batch_row`), never by the
+transaction ID it would roll back. A credential that may post but not read
+transactions gets only `resolved_by`, plus the transaction ID when the link
+itself named one, and `details_withheld: true`.

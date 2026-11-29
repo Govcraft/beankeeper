@@ -103,6 +103,26 @@ pub fn list_time(company: &Company<'_>, project: &ProjectId) -> Result<Vec<TimeE
     rows.map(|row| decode(&row?)).collect()
 }
 
+/// The latest project distribution of a journal line in this company, if any.
+///
+/// # Errors
+/// Returns a storage or project decoding error.
+pub fn current_distribution(
+    company: &Company<'_>,
+    entry: EntryId,
+) -> Result<Option<EntryDistribution>, CliError> {
+    let raw: Option<String> = company
+        .read()
+        .query_row(
+            "SELECT data FROM project_distributions WHERE company_slug=?1 AND entry_id=?2
+             ORDER BY effective_on DESC LIMIT 1",
+            params![company.slug(), entry],
+            |row| row.get(0),
+        )
+        .optional()?;
+    raw.as_deref().map(decode).transpose()
+}
+
 #[derive(Debug, Clone)]
 pub(in crate::db) struct ProfitEntry {
     pub id: EntryId,

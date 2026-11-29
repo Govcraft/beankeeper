@@ -283,10 +283,15 @@ fn json_shape_and_default_account_selection() -> TestResult {
         "entries",
         "total_debits",
         "total_credits",
+        "net_total_debits",
+        "net_total_credits",
         "closing_balance",
     ] {
         assert!(cash.get(key).is_some(), "account is missing key {key}");
     }
+    // Without corrections, net activity equals gross activity.
+    assert_eq!(cash["net_total_debits"], cash["total_debits"]);
+    assert_eq!(cash["net_total_credits"], cash["total_credits"]);
     let invoice = &cash["entries"][1];
     for key in [
         "date",
@@ -403,6 +408,7 @@ fn table_output_renders_statement() -> TestResult {
     )));
     assert!(out.contains("Opening balance"));
     assert!(out.contains("Closing balance"));
+    assert!(out.contains("Net of corrections"));
     assert!(out.contains("120.00"));
     Ok(())
 }

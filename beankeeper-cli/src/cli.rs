@@ -621,7 +621,8 @@ EXAMPLES:\n  \
         #[arg(long)]
         force: bool,
 
-        /// Populate the database with multi-company sample data and feature examples.
+        /// Populate the database with multi-company sample data and feature examples,
+        /// dated over the current month and the two months before it.
         #[arg(long)]
         demo: bool,
 
@@ -629,6 +630,12 @@ EXAMPLES:\n  \
         /// Requires --demo and a fresh path.
         #[arg(long, value_name = "JSON_OR_PATH")]
         profile: Option<OsString>,
+
+        /// Last date of the demo books (YYYY-MM-DD, default: today). Activity
+        /// covers that month and the two before it; nothing is dated later.
+        /// Requires --demo.
+        #[arg(long, value_name = "DATE")]
+        as_of: Option<CalendarDateArg>,
     },
 
     /// Manage the ledger's local trust root.
@@ -2001,7 +2008,7 @@ EXAMPLES:\n  \
 
     /// Move one line to a different account with an audited, undoable posting.
     #[command(
-        after_help = "EXAMPLES:\n  bk --company acme txn recategorize --id 42 --to-account 5100\n  bk --company acme txn recategorize --reference BANK-42 --entry-id 85 --to-account 5100"
+        after_help = "EXAMPLES:\n  bk --company acme txn recategorize --id 42 --to-account 5100\n  bk --company acme txn recategorize --reference BANK-42 --entry-id 85 --to-account 5100\n  bk --company acme txn recategorize --id 43 --split 4100:100.00 --split '6100:-2.90:Processor fees' --tax 4100=sched-c:1\n\nSplit amounts are on the source line's side. A negative amount posts on the\nopposite side, so a net deposit can be grossed up. The amounts must total the source line."
     )]
     Recategorize(TxnRecategorizeArgs),
 
@@ -2224,6 +2231,11 @@ pub struct TxnListArgs {
     #[arg(long)]
     pub include_reversed: bool,
 
+    /// Match account and other entry filters against lines a recategorization
+    /// moved away, and against the correction's offsetting lines.
+    #[arg(long)]
+    pub include_recategorized: bool,
+
     /// Return only the count of matching transactions.
     #[arg(long)]
     pub count: bool,
@@ -2307,9 +2319,26 @@ pub struct TxnRecategorizeArgs {
     /// Reference of the original transaction.
     #[arg(long)]
     pub reference: Option<crate::commands::reference::TransactionReference>,
-    /// Account to receive the selected line.
-    #[arg(long)]
-    pub to_account: AccountCode,
+    /// Account to receive the selected line. Supply exactly one of --to-account or --split.
+    #[arg(long, required_unless_present = "split", conflicts_with = "split")]
+    pub to_account: Option<AccountCode>,
+    /// Split destination line as `ACCOUNT:AMOUNT[:MEMO]` (repeat for each line), as in
+    /// `txn post`. Everything after the second colon is the memo. Decimal amounts are on
+    /// the source line's side; a negative amount posts on the opposite side. The amounts
+    /// must total the source line.
+    #[arg(long, value_name = "ACCOUNT:AMOUNT[:MEMO]", num_args = 1)]
+    pub split: Vec<crate::db::audit::recategorize::SplitLine>,
+    /// Tax category for the split lines on one account, as `ACCOUNT=CATEGORY` (repeatable),
+    /// as in `txn post`. Everything after the first `=` is the category, so `sched-c:1`
+    /// is kept whole. It tags every split line on that account. Untagged lines on the
+    /// source account keep the source line's category; other lines use the account default.
+    #[arg(
+        long,
+        value_name = "ACCOUNT=CATEGORY",
+        num_args = 1,
+        requires = "split"
+    )]
+    pub tax: Vec<crate::db::audit::recategorize::SplitTax>,
     /// Source account. If it occurs more than once, supply --entry-id too.
     #[arg(long)]
     pub from_account: Option<AccountCode>,
@@ -2320,7 +2349,7 @@ pub struct TxnRecategorizeArgs {
     #[arg(long)]
     pub date: Option<CalendarDateArg>,
     /// Tax category for the destination line. Defaults to the source line's category.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "split")]
     pub tax_category: Option<String>,
     /// Description for the recategorization posting.
     #[arg(short, long)]
@@ -2792,8 +2821,10 @@ MATCHING (--method):\n  \
     (default `applies_to`): the charge's reference (string, as given to\n  \
     `txn post -r`; \"#42\" is a reference too), its transaction id written\n  \
     \"txn:42\" (or the number 42), or an array of these (applied in order).\n  \
-    A digits-only string like \"42\" is used as an id only when no\n  \
-    transaction in the company has that reference (integer fallback). A\n  \
+    A plain integer string like \"42\" (no sign or leading zeros) is used as\n  \
+    an id only when no transaction in the company has that reference\n  \
+    (integer fallback). New references may not start with \"txn:\"; an older\n  \
+    reference equal to a \"txn:\" link still wins. A\n  \
     link to a missing transaction, to one that is not a charge on this\n  \
     account, to a later charge, or to another counterparty's charge is\n  \
     ignored with a warning naming the transaction it resolved to, the\n  \

@@ -73,7 +73,7 @@ pub struct Settlement {
 pub struct SettlementLink {
     /// `payment_link` or `metadata`.
     pub source: LinkSource,
-    /// The target as written (canonical form for `txn:` ids).
+    /// The target as written (trimmed).
     pub link: serde_json::Value,
     /// The transaction it resolved to (`null` when it names none).
     pub resolved: Option<ResolvedLink>,
@@ -575,7 +575,7 @@ fn match_settlement(
     let mut found = Vec::new();
     for target in match_links.targets() {
         let resolved = links.resolve(target);
-        let checked = resolved.map_or(Err(UnmatchedReason::NotFound), |r| {
+        let checked = resolved.map_or(Err(target.unresolved_reason()), |r| {
             index.check(r, &posting.movement)
         });
         let reason = match checked {

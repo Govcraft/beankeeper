@@ -388,6 +388,32 @@ pub(crate) fn authorize_verified_operation(
     Ok(identity)
 }
 
+/// Whether `actor` could perform `operation` under the current policy,
+/// without performing it. A denial is `Ok(false)`; storage errors propagate.
+///
+/// Capabilities are separate signed leaves, so a credential may hold posting
+/// rights without read rights; a write path uses this before echoing ledger
+/// data the caller could not otherwise read.
+///
+/// # Errors
+///
+/// Returns database errors from loading the policy or token registry.
+pub(crate) fn may_perform(
+    conn: ReadConn<'_>,
+    actor: &crate::db::Actor,
+    operation: Operation,
+) -> Result<bool, CliError> {
+    let checked = match actor.identity() {
+        Some(identity) => authorize_verified_operation(conn, identity.clone(), operation).map(drop),
+        None => authorize_known_operation(conn, None, operation).map(drop),
+    };
+    match checked {
+        Ok(()) => Ok(true),
+        Err(CliError::Forbidden(_) | CliError::Unauthorized(_)) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 fn require_operation_grant(
     identity: &VerifiedAgent,
     operation: Operation,

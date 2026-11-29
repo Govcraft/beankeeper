@@ -15,6 +15,7 @@ use super::input_values::{
     CalendarDate, CompanySlug, DecimalAmount, Month, NonEmpty, PageLimit, PageOffset,
     SecuritySymbol, Text,
 };
+use super::statement_file::{StatementFileError, StatementFileName};
 use crate::cli::ActorFilterArg;
 use crate::commands::{
     reference::TransactionReference,
@@ -22,6 +23,7 @@ use crate::commands::{
     txn_clear::StatementAmount,
     txn_import::{CsvMapping, InputTransaction, MAX_JOURNAL_BATCH},
 };
+use crate::db::audit::recategorize::{MAX_SPLIT_LINES, SplitAmount};
 use crate::db::audit::receipts::{AuditCursor, ReceiptContinuation, ReceiptId, ReceiptPageLimit};
 use crate::db::audit::setup::{
     Generation,
@@ -298,6 +300,9 @@ pub(crate) struct TxnList {
     /// Include both the original and reversal in results and counts.
     #[serde(default)]
     pub include_reversed: bool,
+    /// Match entry filters against lines a recategorization moved away and their offsets.
+    #[serde(default)]
+    pub include_recategorized: bool,
     #[serde(default)]
     pub count: bool,
 }
@@ -333,20 +338,40 @@ pub(crate) struct TxnRecategorize {
     pub id: Option<TransactionId>,
     /// Reference of the original transaction.
     pub reference: Option<Reference>,
-    /// Active account to receive the selected line.
-    pub to_account: Account,
+    /// Active account to receive the selected line. Supply exactly one of `to_account` or `split`.
+    pub to_account: Option<Account>,
+    /// Destination lines that replace the selected line, as an alternative to `to_account`.
+    /// Amounts are on the source line's side; a negative amount posts on the opposite side.
+    /// The amounts must total the source line.
+    #[serde(default, deserialize_with = "deserialize_structured")]
+    #[schemars(length(min = 2, max = MAX_SPLIT_LINES))]
+    pub split: Vec<RecategorizeSplitLine>,
     /// Source account. If it occurs more than once, provide `entry_id` as well.
     pub from_account: Option<Account>,
     /// ID of the original entry to move.
     pub entry_id: Option<EntryId>,
     /// YYYY-MM-DD, on or after the original date, which is the default.
     pub date: Option<Date>,
-    /// Tax category for the destination line. Defaults to the source line's category.
+    /// Tax category for the `to_account` line. Defaults to the source line's category.
     pub tax_category: Option<String>,
     pub description: Option<String>,
     /// Idempotency reference for the new posting. Use `on_conflict` "skip" for an exact retry.
     pub posting_reference: Option<Reference>,
     pub on_conflict: Option<OnConflictArg>,
+}
+
+/// One destination line of a split recategorization.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RecategorizeSplitLine {
+    pub account: Account,
+    /// Nonzero decimal in major units on the source line's side, for example "100.00".
+    /// A negative amount such as "-2.90" posts on the opposite side.
+    pub amount: Text<SplitAmount>,
+    /// Tax category for this line. Defaults to the account's default category.
+    pub tax_category: Option<String>,
+    /// Line memo. Defaults to the source line's memo.
+    pub memo: Option<String>,
 }
 
 /// Exactly one way to identify the original authorization.
@@ -577,22 +602,90 @@ struct LedgerStatementSource {
     currency: Currency,
     /// CSV or OFX. QFX is accepted as OFX.
     format: StatementFormat,
-    /// The statement contents.
-    content: StatementContent,
+    /// The statement contents. Supply this or `file`, not both.
+    content: Option<StatementContent>,
+    /// Instead of `content`, the name of a statement file the owner saved in the
+    /// `imports` folder beside a local ledger. Remote connections accept only `content`.
+    file: Option<StatementFileName>,
     /// Optional CSV headers, date format, and amount direction.
     #[serde(default, deserialize_with = "deserialize_structured")]
     csv: Option<CsvMapping>,
+}
+
+/// A statement tool input that can name a file instead of carrying its contents.
+pub(crate) trait StatementFileInput {
+    /// The file to read before conversion, when it is the only source supplied.
+    fn requested_file(&self) -> Option<&StatementFileName>;
+
+    /// Replace the file reference with the contents read from the import folder.
+    #[must_use]
+    fn with_file_content(self, content: StatementContent) -> Self;
+}
+
+impl StatementFileInput for LedgerStatementSource {
+    fn requested_file(&self) -> Option<&StatementFileName> {
+        self.file.as_ref().filter(|_| self.content.is_none())
+    }
+
+    fn with_file_content(self, content: StatementContent) -> Self {
+        Self {
+            content: Some(content),
+            file: None,
+            ..self
+        }
+    }
+}
+
+impl StatementFileInput for LedgerSetupStatementPreview {
+    fn requested_file(&self) -> Option<&StatementFileName> {
+        self.statement.requested_file()
+    }
+
+    fn with_file_content(self, content: StatementContent) -> Self {
+        Self {
+            statement: self.statement.with_file_content(content),
+            ..self
+        }
+    }
+}
+
+impl StatementFileInput for LedgerSetupStatementImport {
+    fn requested_file(&self) -> Option<&StatementFileName> {
+        self.statement.requested_file()
+    }
+
+    fn with_file_content(self, content: StatementContent) -> Self {
+        Self {
+            statement: self.statement.with_file_content(content),
+            ..self
+        }
+    }
 }
 
 impl TryFrom<LedgerStatementSource> for (SetupReference, StatementInput) {
     type Error = CliError;
 
     fn try_from(input: LedgerStatementSource) -> Result<Self, Self::Error> {
+        let content = match (input.content, input.file) {
+            (Some(content), None) => content,
+            // Only a local service resolves file names, before this conversion.
+            (None, Some(_)) => return Err(StatementFileError::Unavailable.into()),
+            (Some(_), Some(_)) => {
+                return Err(CliError::Validation(
+                    "supply statement content or file, not both".into(),
+                ));
+            }
+            (None, None) => {
+                return Err(CliError::Validation(
+                    "supply statement content or file".into(),
+                ));
+            }
+        };
         let request = StatementInput {
             company: input.company.into_inner(),
             accounts: (input.bank.into_inner(), input.suspense.into_inner()).try_into()?,
             currency: input.currency,
-            source: StatementSource::try_from((input.format, input.content, input.csv))?,
+            source: StatementSource::try_from((input.format, content, input.csv))?,
         };
         Ok((input.reference.into_inner(), request))
     }
@@ -1951,10 +2044,45 @@ pub(crate) struct ProjectApprovalInput {
 #[serde(deny_unknown_fields)]
 pub(crate) struct ProjectSplitInput {
     pub company: Company,
-    pub entry: EntryId,
+    /// Journal entry ID. With account, it chooses among repeated lines of the account.
+    pub entry: Option<EntryId>,
+    /// Transaction containing the line. Supply at most one of `transaction_id` or reference, with account.
+    pub transaction_id: Option<TransactionId>,
+    /// Reference of the transaction containing the line.
+    pub reference: Option<Reference>,
+    /// Account of the line. If it occurs more than once, also supply entry.
+    pub account: Option<Account>,
     pub date: Date,
-    #[serde(deserialize_with = "deserialize_structured")]
-    pub splits: Vec<crate::db::projects::SplitInput>,
+    /// Attribute the full line amount to this project. Use instead of splits.
+    pub project: Option<crate::db::projects::ProjectId>,
+    /// Billable state of the project share. Defaults to internal.
+    pub billable: Option<crate::db::projects::BillableState>,
+    /// Exact shares with a decimal amount in major units. The deprecated `amount_minor` is still accepted.
+    #[serde(default, deserialize_with = "deserialize_structured")]
+    pub splits: Option<Vec<crate::db::projects::SplitRequest>>,
+}
+
+impl From<ProjectSplitInput> for crate::commands::project::ProjectRequest {
+    fn from(input: ProjectSplitInput) -> Self {
+        use crate::commands::project::{ProjectCommand, SplitAllocation, SplitLine, Splits};
+        Self::new(
+            input.company.into_inner(),
+            ProjectCommand::Split {
+                line: SplitLine {
+                    entry: input.entry,
+                    transaction_id: input.transaction_id,
+                    reference: input.reference.map(Text::into_inner),
+                    account: input.account.map(Text::into_inner),
+                },
+                date: input.date.into_inner().date().into(),
+                allocation: SplitAllocation {
+                    project: input.project,
+                    billable: input.billable,
+                    splits: input.splits.map(Splits),
+                },
+            },
+        )
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]

@@ -13,6 +13,7 @@ use super::fx;
 use super::holds::{self, EntryStatus, HoldJournal, PostingPurpose, PostingState, ReadySettlement};
 use super::metadata;
 use super::metadata_filter;
+pub use super::recategorized::RecategorizationVisibility;
 use super::{
     EntryRow, TransactionRow,
     ids::{PartnerTransactionId, ReceiptId, TransactionId},
@@ -29,7 +30,7 @@ pub(crate) fn reference_exists(
     Ok(find_reference(conn, company, reference)?.is_some())
 }
 
-pub(super) fn find_reference(
+pub(crate) fn find_reference(
     conn: ReadConn<'_>,
     company: &CompanySlug,
     reference: &str,
@@ -383,6 +384,11 @@ fn post_with_receipt(
     if !matches!(posting, Posting::Approved(_))
         && let Some(reference) = p.reference
     {
+        // Reviewed proposals and statements were validated when they were
+        // staged; references stored before the prefix was reserved stay valid.
+        if !matches!(posting, Posting::ApprovedStatement(_)) {
+            crate::commands::reference::check_new(reference)?;
+        }
         super::proposals::check_reference(reader, p.company_slug, reference)?;
     }
     let reversal_fx = match posting {
@@ -809,6 +815,8 @@ pub struct ListTransactionParams<'a> {
     pub direction_filter: Option<DebitOrCredit>,
     /// Whether to include both sides of a reversal in matching transactions.
     pub include_reversed: ReversalVisibility,
+    /// Whether entry filters match lines superseded by an active recategorization.
+    pub include_recategorized: RecategorizationVisibility,
 }
 
 impl Default for ListTransactionParams<'_> {
@@ -827,6 +835,7 @@ impl Default for ListTransactionParams<'_> {
             tax_category_filter: None,
             direction_filter: None,
             include_reversed: ReversalVisibility::default(),
+            include_recategorized: RecategorizationVisibility::default(),
         }
     }
 }
@@ -862,6 +871,9 @@ fn build_list_query(
     sql.push_str(" WHERE t.company_slug = ?1");
 
     params.include_reversed.exclude_reversed(&mut sql, "t.id");
+    // Entry filters list a moved line under the account that holds it now.
+    let hiding = params.needs_entries_join()
+        && params.include_recategorized == RecategorizationVisibility::Hide;
 
     let mut param_idx = 2u32;
     let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
@@ -901,48 +913,120 @@ fn build_list_query(
     }
 
     // Transaction-level filters
+    let mut from_placeholder = None;
     if let Some(from) = params.from_date {
         let _ = write!(sql, " AND t.date >= ?{param_idx}");
+        from_placeholder = Some(format!("?{param_idx}"));
         param_values.push(Box::new(from));
         param_idx += 1;
     }
 
+    let mut to_placeholder = None;
     if let Some(to) = params.to_date {
         let _ = write!(sql, " AND t.date <= ?{param_idx}");
+        to_placeholder = Some(format!("?{param_idx}"));
         param_values.push(Box::new(to));
         param_idx += 1;
     }
 
-    if let Some(desc) = params.description_like {
-        let _ = write!(sql, " AND t.description LIKE '%' || ?{param_idx} || '%'");
-        param_values.push(Box::new(desc.to_string()));
-        param_idx += 1;
-    }
-
-    if let Some(reference) = params.reference_filter {
-        let _ = write!(sql, " AND t.reference = ?{param_idx}");
-        param_values.push(Box::new(reference.to_string()));
-        param_idx += 1;
-    }
-
-    if let Some(meta) = params.metadata_like {
-        let _ = write!(sql, " AND t.metadata LIKE '%' || ?{param_idx} || '%'");
-        param_values.push(Box::new(meta.to_string()));
-        param_idx += 1;
-    }
-
-    // Exact match on top-level metadata keys: the shared `--filter-metadata`
-    // rule (see `metadata_filter`).
-    if !params.meta_eq.is_empty() {
-        let pred = metadata_filter::sql_predicate("t.metadata", params.meta_eq, param_idx);
-        let _ = write!(sql, " AND {}", pred.sql);
-        param_idx = pred.next_param;
-        for v in pred.params {
-            param_values.push(Box::new(v));
+    let text = TextFilters::build(params, "t", param_idx);
+    if let Some(own) = text.predicate() {
+        if hiding {
+            // A correction stands in for the line it moved, so it also matches
+            // through the original's description, reference and metadata. The
+            // original's predicate reuses the same numbered placeholders.
+            let original = TextFilters::build(params, "original", param_idx);
+            let through = super::recategorized::correction_of_original_matching(
+                company.read(),
+                "t.id",
+                &original.predicate().unwrap_or_else(|| "1".to_owned()),
+            );
+            let _ = write!(sql, " AND (({own}) OR {through})");
+        } else {
+            let _ = write!(sql, " AND {own}");
         }
+    }
+    param_idx = text.next_param;
+    param_values.extend(text.values);
+
+    if hiding {
+        params.include_recategorized.exclude_superseded(
+            &mut sql,
+            company.read(),
+            "e.id",
+            super::recategorized::DateWindow {
+                from: from_placeholder.as_deref(),
+                to: to_placeholder.as_deref(),
+            },
+        );
     }
 
     (sql, param_values, param_idx)
+}
+
+/// Transaction-level text filters for one transaction alias, as SQL with
+/// numbered placeholders and their values.
+struct TextFilters {
+    predicates: Vec<String>,
+    values: Vec<Box<dyn rusqlite::types::ToSql>>,
+    next_param: u32,
+}
+
+impl TextFilters {
+    /// Build the description, reference, metadata substring and exact metadata
+    /// predicates for `alias`, numbering placeholders from `first`.
+    ///
+    /// Building twice with the same `first` yields the same placeholders, so a
+    /// second alias can share the first one's bound values.
+    fn build(params: &ListTransactionParams<'_>, alias: &str, first: u32) -> Self {
+        let mut filters = Self {
+            predicates: Vec::new(),
+            values: Vec::new(),
+            next_param: first,
+        };
+        let text = [
+            (
+                params.description_like,
+                "description LIKE '%' || ",
+                " || '%'",
+            ),
+            (params.reference_filter, "reference = ", ""),
+            (params.metadata_like, "metadata LIKE '%' || ", " || '%'"),
+        ];
+        for (value, prefix, suffix) in text {
+            if let Some(value) = value {
+                let index = filters.next_param;
+                filters
+                    .predicates
+                    .push(format!("{alias}.{prefix}?{index}{suffix}"));
+                filters.values.push(Box::new(value.to_owned()));
+                filters.next_param += 1;
+            }
+        }
+        // Exact match on top-level metadata keys: the shared `--filter-metadata`
+        // rule (see `metadata_filter`).
+        if !params.meta_eq.is_empty() {
+            let predicate = metadata_filter::sql_predicate(
+                &format!("{alias}.metadata"),
+                params.meta_eq,
+                filters.next_param,
+            );
+            filters.predicates.push(predicate.sql);
+            filters.next_param = predicate.next_param;
+            filters.values.extend(
+                predicate
+                    .params
+                    .into_iter()
+                    .map(|value| Box::new(value) as Box<dyn rusqlite::types::ToSql>),
+            );
+        }
+        filters
+    }
+
+    /// All predicates joined with `AND`, or `None` without text filters.
+    fn predicate(&self) -> Option<String> {
+        (!self.predicates.is_empty()).then(|| self.predicates.join(" AND "))
+    }
 }
 
 /// List transactions matching the given filters.
