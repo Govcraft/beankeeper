@@ -665,7 +665,8 @@ Use the [contractor worksheet](docs/contractor-tax.md) to review actual payments
 | `ledger_setup_book_show` | Read a book's current profile, fiscal year, base currency, and named accounts |
 | `report` | Run CLI reports |
 | `rule_list`, `rule_create`, `rule_amend`, `rule_undo`, `rule_delete` | Read and manage company categorization rules with audit history |
-| `rule_match` | Preview the winning rule for a candidate description |
+| `rule_match` | Preview the winning rule for a candidate bank line |
+| `rule_apply` | Apply one rule or every active rule to posted lines on an account in one undoable batch, with a dry run first |
 | `bookkeeping_policy_show`, `bookkeeping_policy_set` | Read or save standing sales-tax and processor-fee instructions |
 | `inform_preference_show`, `inform_preference_set` | Read or save how often the owner hears about completed changes |
 | `budget_list`, `budget_set`, `budget_delete` | Inspect and manage budgets |
@@ -1341,14 +1342,41 @@ audit trail records both versions under `rule-supersede`. An explicit delete
 removes the rule from future matching and records its last version.
 `rule match` previews the winning rule or returns `no_match` without posting.
 
+A rule can also match on `--direction inflow|outflow`, on the line amount with
+`--amount-eq`, `--amount-gt` or `--amount-lt` (major units, in the book's
+currency unless `--currency` is given), and on `--counterparty ID`. Give at
+least one condition; the description becomes optional. A rule fires only when
+all of its conditions hold, so one description can route charges and refunds
+to different accounts. A counterparty condition uses the transaction's linked
+counterparty when there is one; otherwise the counterparty's name must appear
+in the description. When a rule fires, `--set-counterparty ID` links the
+transaction to a counterparty if none is linked yet, and `--set-project ID`
+attributes the categorized income or expense line to a project. Import results
+name the rule that categorized each line in `rule`. Rules created before these
+conditions keep matching on description alone.
+
+Apply rules to lines already posted, such as an old suspense backlog:
+
+```sh
+bk --company personal rule apply --account 9000 --from 2026-01-01 --to 2026-03-31 --dry-run
+bk --company personal rule apply --account 9000 --from 2026-01-01 --to 2026-03-31 --posting-reference RULES-Q1
+```
+
+`rule apply` checks every line on the account in the date range against one
+`--rule` or all active rules in priority order. Each line a rule fires for
+moves to the rule's account through the audited recategorize path, then gets
+the rule's counterparty and project. The batch is atomic, holds up to 500
+selected lines and returns one receipt. Undoing it reverses every moved line
+and nets out their project attributions. Counterparty links stay in place.
+
 Use `bk --company COMPANY rule undo RULE_ID` or MCP `rule_undo` with a signed
 `ledger/admin` credential to undo a creation in one step. The rule stops
 matching immediately. The original rule and the linked undo receipt stay in
 the ledger, and a retry returns the same receipt. For an amendment, restore
 the earlier terms with another `rule amend` or `rule_amend` call.
 
-Agents can also call `rule_list`, `rule_create`, `rule_amend`, `rule_match` and
-`rule_delete` over MCP. The same operations are available in the CLI.
+Agents can also call `rule_list`, `rule_create`, `rule_amend`, `rule_match`,
+`rule_apply` and `rule_delete` over MCP. The same operations are available in the CLI.
 
 ### Standing bookkeeping and inform preferences
 

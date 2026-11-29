@@ -10,9 +10,10 @@ use crate::error::CliError;
 const INITIAL_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(1);
 const RESTORE_VERSION_NUMBER: i64 = 38;
 const STATEMENT_CORRECTIONS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(53);
-const LATEST_VERSION: i64 = 56;
+const LATEST_VERSION: i64 = 57;
 const MAINTENANCE_PROPOSALS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(55);
 const BULK_CORRECTIONS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(56);
+pub(super) const RULE_CONDITIONS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(57);
 pub(super) const STRIPE_AGENT_EVIDENCE_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(54);
 const BOOKKEEPING_PROPOSALS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(52);
 pub(super) const PROJECT_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(48);
@@ -472,7 +473,49 @@ fn apply_subledger_migrations(conn: &Connection, version: SchemaVersion) -> Resu
             apply_bulk_corrections_schema,
         )?;
     }
+    if version < RULE_CONDITIONS_SCHEMA_VERSION {
+        migrate_with_writer(
+            conn,
+            RULE_CONDITIONS_SCHEMA_VERSION,
+            apply_rule_conditions_schema,
+        )?;
+    }
     Ok(())
+}
+
+/// Rebuild categorization rules so the description becomes one optional
+/// condition among direction, amount and counterparty, and rules can set a
+/// counterparty and a project. Existing rules keep their description, account,
+/// priority and lineage, so they match exactly as before.
+fn apply_rule_conditions_schema(conn: &Connection) -> Result<(), CliError> {
+    super::audit::atomically(conn, || {
+        // Triggers that name the table are restored verbatim after the rebuild.
+        let mut statement = conn.prepare(
+            "SELECT name, sql FROM sqlite_master
+             WHERE type = 'trigger' AND sql LIKE '%categorization_rules%' ORDER BY name",
+        )?;
+        let dependents = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(statement);
+        for (name, _) in &dependents {
+            conn.execute_batch(&format!("DROP TRIGGER \"{}\";", name.replace('"', "\"\"")))?;
+        }
+        conn.pragma_update(None, "defer_foreign_keys", true)?;
+        conn.execute_batch(include_str!("schema/rule_conditions.sql"))?;
+        for (_, sql) in &dependents {
+            conn.execute_batch(sql)?;
+        }
+        super::verification::verify_foreign_keys(ReadConn::physical(conn))?;
+        conn.pragma_update(None, "defer_foreign_keys", false)?;
+        conn.execute(
+            "INSERT INTO schema_version (version) VALUES (?1)",
+            [RULE_CONDITIONS_SCHEMA_VERSION],
+        )?;
+        Ok(())
+    })
 }
 
 /// Reject older readers that cannot undo batch receipts or decode bulk proposals.
@@ -3522,7 +3565,7 @@ mod tests {
         assert_eq!(tail()?, v26_tail);
         let scope = Company::bind(ReadConn::physical(&conn), company)?;
         let active = rules::list_rules(&scope)?;
-        let rule = rules::matching_rule(&active, "Retail SALE")
+        let rule = rules::matching_rule(&active, &rules::LineFacts::description("Retail SALE"))
             .ok_or_else(|| CliError::NotFound("migrated match".into()))?;
         assert_eq!(rule.id(), &id);
         assert_eq!(rule.supersedes(), None);
@@ -3616,6 +3659,79 @@ mod tests {
     }
 
     #[test]
+    fn v57_keeps_description_rules_matching_and_requires_a_condition() -> Result<(), CliError> {
+        use super::super::{audit, companies::Company, rules};
+
+        let conn = v17_connection()?;
+        for migrate in [
+            apply_v18, apply_v19, apply_v20, apply_v21, apply_v22, apply_v23, apply_v24, apply_v25,
+            apply_v26, apply_v27, apply_v28,
+        ] {
+            migrate(&conn)?;
+        }
+        let id = rules::RuleId::generate();
+        conn.execute(
+            "INSERT INTO categorization_rules (id, company_slug, contains, account_code, priority)
+             VALUES (?1, 'legacy', 'sale', '4000', 3)",
+            [id.to_string()],
+        )?;
+        ensure_schema(&conn)?;
+        assert_eq!(stored_schema(ReadConn::physical(&conn))?, CURRENT_VERSION);
+
+        let scope = Company::bind(ReadConn::physical(&conn), "legacy".parse()?)?;
+        let active = rules::list_active_rules(&scope)?;
+        assert_eq!(active.len(), 1);
+        let rule = &active[0];
+        assert_eq!(rule.id(), &id);
+        assert_eq!(
+            rule.contains().map(ToString::to_string),
+            Some("sale".into())
+        );
+        assert_eq!(i32::from(rule.priority()), 3);
+        assert!(rule.direction().is_none() && rule.amount().is_none());
+        assert!(rule.counterparty().is_none() && rule.set_project().is_none());
+        // A migrated rule ignores direction and amount, as it did before.
+        let outflow = rules::LineFacts::bank_line(
+            "Retail SALE",
+            beankeeper::types::DebitOrCredit::Credit,
+            beankeeper::types::Money::from_minor(100, beankeeper::types::Currency::USD),
+        );
+        assert_eq!(
+            rules::matching_rule(&active, &outflow).map(rules::Rule::id),
+            Some(&id)
+        );
+        assert!(rules::matching_rule(&active, &rules::LineFacts::description("rent")).is_none());
+        assert!(
+            conn.execute(
+                "INSERT INTO categorization_rules (id, company_slug, account_code, priority)
+                 VALUES (?1, 'legacy', '4000', 0)",
+                [rules::RuleId::generate().to_string()],
+            )
+            .is_err()
+        );
+        assert!(
+            conn.execute(
+                "INSERT INTO categorization_rules
+                   (id, company_slug, account_code, priority, amount_currency)
+                 VALUES (?1, 'legacy', '4000', 0, 'USD')",
+                [rules::RuleId::generate().to_string()],
+            )
+            .is_err()
+        );
+        // Rebuilding the table keeps the guards on deactivated rules.
+        let guards: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'trigger' AND name IN (
+               'protect_deactivated_rule_insert', 'protect_deactivated_rule_update',
+               'protect_deactivated_rule_delete')",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(guards, 3);
+        audit::verify_hash_chain(ReadConn::physical(&conn))?;
+        Ok(())
+    }
+
+    #[test]
     fn v29_through_current_preserve_setup_profiles_and_audit_chain() -> Result<(), CliError> {
         let conn = v17_connection()?;
         for migrate in [
@@ -3683,6 +3799,7 @@ mod tests {
                 STRIPE_AGENT_EVIDENCE_SCHEMA_VERSION,
                 MAINTENANCE_PROPOSALS_SCHEMA_VERSION,
                 BULK_CORRECTIONS_SCHEMA_VERSION,
+                RULE_CONDITIONS_SCHEMA_VERSION,
             ]
             .map(i64::from)
         );

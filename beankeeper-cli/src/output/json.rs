@@ -977,6 +977,8 @@ pub fn render_import_result(
         reason: Option<String>,
         #[serde(flatten, skip_serializing_if = "Option::is_none")]
         settlement: Option<super::ImportSettlement>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        rule: Option<crate::db::rules::RuleId>,
     }
 
     let mut transactions = Vec::new();
@@ -1001,6 +1003,7 @@ pub fn render_import_result(
                     )
                 })
             }),
+            rule: t.rule.clone(),
         });
     }
     for t in &result.skipped {
@@ -1013,6 +1016,7 @@ pub fn render_import_result(
             status: "skipped".to_string(),
             reason: Some("duplicate".to_string()),
             settlement: None,
+            rule: None,
         });
     }
     for t in &result.errors {
@@ -1025,6 +1029,7 @@ pub fn render_import_result(
             status: "error".to_string(),
             reason: Some(t.error.clone()),
             settlement: None,
+            rule: None,
         });
     }
 

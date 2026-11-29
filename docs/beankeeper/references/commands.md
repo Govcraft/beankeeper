@@ -359,8 +359,9 @@ rejected. See the [HTTP client example](../../../README.md#streamable-http) and
 | `ledger_setup_book_show` | `company`; returns the current profile and chart of accounts |
 | `report` | `company`, required top-level `kind` (one of the report kinds below), and that report's CLI options in snake_case; reconciliation accepts `mode` (`bank` default or `settlement`), `statement`, and settlement `link_key` (default `applies_to`) |
 | `rule_list` | `company`. Return active rules in evaluation order |
-| `rule_match` | `company` and `description`. Preview the winning rule |
-| `rule_create`, `rule_amend` | `company`, `contains`, `account`, optional `priority`. Amend also takes the active `id` |
+| `rule_match` | `company` and `description`, optional `direction`, `amount`, `currency`, `counterparty`. Preview the winning rule |
+| `rule_create`, `rule_amend` | `company`, `account` and at least one of `contains`, `direction`, `amount_eq`, `amount_gt`, `amount_lt`, `counterparty`; optional `currency`, `set_counterparty`, `set_project`, `priority`. Amend also takes the active `id` |
+| `rule_apply` | `company`, source `account`; optional `from`, `to`, `rule`, `dry_run`, `posting_reference`, `on_conflict` |
 | `rule_undo` | `company` and created rule `id`. Deactivate the rule and return its undo receipt. Requires signed `ledger/admin` |
 | `rule_delete` | `company` and active `id`. Record the last rule version in the audit trail |
 | `bookkeeping_policy_show`, `bookkeeping_policy_set` | `company`. Set also takes a `policy` object with `kind` and `value` |
@@ -633,7 +634,7 @@ Read-only mode removes `contractor_tax_review`, `contractor_tax_w9`, `contractor
 `ledger_setup_account_add`, `ledger_setup_opening_post`, `ledger_setup_statement_import`,
 `ledger_setup_opening_preview`, `ledger_setup_opening_reserve`,
 `ledger_setup_statement_preview`, `ledger_setup_statement_commit`,
-`rule_create`, `rule_amend`, `rule_undo`, `rule_delete`, `bookkeeping_policy_set`,
+`rule_create`, `rule_amend`, `rule_apply`, `rule_undo`, `rule_delete`, `bookkeeping_policy_set`,
 `inform_preference_set`, `reconcile_statement`, `audit_undo`, `restore`, `restore_undo`, `fixed_asset_register`, `fixed_asset_depreciate`, `fixed_asset_dispose`,
 `expense_claim_receipt_intake`, `expense_claim_create`, `expense_claim_amend`, `expense_claim_submit`, `expense_claim_approve`, `expense_claim_reject`, `expense_claim_record_payment`, `expense_claim_void`,
 `inventory_register`, `inventory_move`, `inventory_match_document`,
@@ -1928,22 +1929,57 @@ bk --company acme rule list --json
 bk --company acme rule list --format csv
 bk --company acme rule match --description 'Starbucks 102' --json
 bk --company acme rule amend "$RULE_ID" --contains Starbucks --account 5100 --priority 10
+bk --company acme rule create --contains 'ACME STORE' --direction inflow --account 4900
+bk --company acme rule create --direction outflow --amount-gt 500 --account 1500 --priority 5
+bk --company acme rule apply --account 9000 --from 2026-01-01 --dry-run
 bk --company acme rule delete "$RULE_ID" --force
 ```
 
-- `create --contains TEXT --account CODE [--priority INTEGER]`: stores a rule
-  with a `rule_...` TypeID. The pattern is trimmed, must be nonempty, and is
-  normalized using Unicode lowercase. The destination account must exist in
-  this company. Priority defaults to `0`; negative values are supported.
+- `create --account CODE [conditions] [actions] [--priority INTEGER]`: stores a
+  rule with a `rule_...` TypeID. Give at least one condition:
+  - `--contains TEXT`: the pattern is trimmed, must be nonempty, and is
+    normalized using Unicode lowercase.
+  - `--direction inflow|outflow`: inflow when money arrived in the bank
+    account, outflow when it left.
+  - `--amount-eq`, `--amount-gt`, `--amount-lt AMOUNT`: the positive line
+    amount in major units, exact or exclusive bounds. `--currency CODE`
+    defaults to the book's only currency. A line in another currency does
+    not match.
+  - `--counterparty ID`: the transaction's linked counterparty, or when it
+    has none, the counterparty's name appearing in the description.
+
+  A rule fires when all of its conditions hold. Actions run when it fires:
+  `--set-counterparty ID` links an unlinked transaction to that counterparty,
+  and `--set-project ID` attributes the categorized line, which must be on an
+  income or expense account in the project's currency. The destination
+  account must exist in this company. Priority defaults to `0`; negative
+  values are supported. JSON rules add `direction`, `currency`, `amount_eq`,
+  `amount_gt`, `amount_lt` (minor units with `_display` companions),
+  `counterparty`, `set_counterparty` and `set_project` only when set.
 - `list`: returns rules in evaluation order, highest priority first, then
   ascending rule ID. JSON `data` is an array of `{id, company_slug, contains,
   account_code, priority}` objects. `create` and `amend` return a one-element
   array. Amended rules also carry `supersedes` with the prior rule ID.
-- `amend ID --contains TEXT --account CODE [--priority INTEGER]` supersedes an
-  active rule with the full replacement terms, including the default priority
-  when omitted. Use the returned ID for subsequent changes.
-- `match --description TEXT` checks the same rule order without posting. JSON
-  returns `{"outcome":"match","rule":{...}}` or `{"outcome":"no_match"}`.
+- `amend ID --account CODE [conditions] [actions] [--priority INTEGER]`
+  supersedes an active rule with the full replacement terms, including the
+  default priority when omitted. Use the returned ID for subsequent changes.
+- `match --description TEXT [--direction D] [--amount AMOUNT [--currency CODE]]
+  [--counterparty ID]` checks the same rule order without posting. A condition
+  on a fact you leave out does not hold. JSON returns
+  `{"outcome":"match","rule":{...}}` or `{"outcome":"no_match"}`.
+- `apply --account CODE [--from DATE] [--to DATE] [--rule ID] [--dry-run]
+  [--posting-reference REF [--on-conflict skip]]` checks every line on the
+  account in the date range against one rule or every active rule. Each line a
+  rule fires for moves to the rule's account through the audited recategorize
+  path, then gets the rule's actions. Lines no rule fires for, and lines whose
+  rule selects their current account, are left out. A rule selecting an
+  account already elsewhere on the transaction is a `VALIDATION` error. The
+  batch is atomic, selects at most 500 lines and returns one `receipt_id`. The
+  result has the shape of `txn bulk recategorize`, with `action` `apply_rules`
+  and each line's `rule`, `counterparty_receipt_id` and `project_receipt_id`.
+  Undoing the receipt reverses every moved line and their project
+  attributions; counterparty links stay. Propose-only access queues one
+  proposal.
 - `delete ID [--force]`: removes only this company's rule. Prompts on interactive
   stdin unless forced. JSON `data` is `{deleted: ID}`. Unknown or inactive IDs
   return `NOT_FOUND` (exit 5).
@@ -1957,7 +1993,8 @@ required `--suspense` account. A rule selecting the bank itself causes an import
 validation error (CSV rolls back the batch; OFX records a per-row error).
 Account tax defaults are inherited by the actual selected entries.
 
-Rules apply to dry runs. JSON journal batches remain explicit and ignore rules.
+Rules apply to dry runs. CSV and OFX results name the firing rule in each
+line's `rule` field. JSON journal batches remain explicit and ignore rules.
 Generated CSV references are computed before categorization, so adding or
 removing rules does not duplicate existing transactions. Previously posted
 transactions remain unchanged. Updates are atomic with audit snapshots
@@ -1969,9 +2006,10 @@ account reference are retained. See the [JSON response](json-api.md#rule-undo).
 | MCP tool | Arguments |
 |---|---|
 | `rule_list` | `company` |
-| `rule_create` | `company`, `contains`, `account`, optional integer `priority` |
-| `rule_amend` | `company`, `id`, `contains`, `account`, optional integer `priority` |
-| `rule_match` | `company`, `description` |
+| `rule_create` | `company`, `account`, at least one of `contains`, `direction`, `amount_eq`, `amount_gt`, `amount_lt`, `counterparty`; optional `currency`, `set_counterparty`, `set_project`, integer `priority` |
+| `rule_amend` | `company`, `id`, then the `rule_create` terms |
+| `rule_match` | `company`, `description`, optional `direction`, `amount`, `currency`, `counterparty` |
+| `rule_apply` | `company`, `account`, optional `from`, `to`, `rule`, `dry_run`, `posting_reference`, `on_conflict` |
 | `rule_undo` | `company`, created rule `id` |
 | `rule_delete` | `company`, `id` |
 

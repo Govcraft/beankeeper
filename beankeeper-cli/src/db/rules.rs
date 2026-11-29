@@ -1,19 +1,28 @@
-//! Persisted, company-scoped bank description categorization rules.
+//! Persisted, company-scoped bank categorization rules.
+//!
+//! A rule describes a bank line with one or more conditions and fires when
+//! all of them hold. When it fires, it routes the line to an account and can
+//! also link a counterparty and attribute a project.
 
 use std::{fmt, str::FromStr};
 
-use beankeeper::types::AccountCode;
+use beankeeper::types::{AccountCode, AccountType, Currency, DebitOrCredit, Money};
 use mti::prelude::{MagicTypeId, MagicTypeIdExt, V7};
 use rusqlite::{OptionalExtension, Row, params};
-use serde::{Deserialize, Serialize};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize, ser::SerializeMap};
 
 pub use super::audit::{amend_rule, create_rule};
 use super::{
     accounts,
     companies::{Company, CompanySlug},
     connection::ReadConn,
+    counterparties::{self, CounterpartyId},
+    projects::{self, ProjectId},
+    schema::RULE_CONDITIONS_SCHEMA_VERSION,
+    transactions::TransactionValueFilter,
 };
-use crate::error::CliError;
+use crate::{error::CliError, output::amounts::MoneyField};
 
 /// A categorization rule's globally unique `TypeID`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +37,14 @@ impl RuleId {
 impl Serialize for RuleId {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for RuleId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
     }
 }
 
@@ -110,24 +127,240 @@ impl fmt::Display for RulePriority {
     }
 }
 
+/// Which way money moved through the bank or card account.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, clap::ValueEnum,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum Flow {
+    /// Money arrived: the bank line is a debit and the categorized line a credit.
+    Inflow,
+    /// Money left: the bank line is a credit and the categorized line a debit.
+    Outflow,
+}
+
+impl Flow {
+    /// The flow of a bank or card line on the given side.
+    #[must_use]
+    pub const fn of_bank(direction: DebitOrCredit) -> Self {
+        match direction {
+            DebitOrCredit::Debit => Self::Inflow,
+            DebitOrCredit::Credit => Self::Outflow,
+        }
+    }
+
+    /// The flow of the line that a rule categorizes, opposite the bank line.
+    #[must_use]
+    pub const fn of_contra(direction: DebitOrCredit) -> Self {
+        match direction {
+            DebitOrCredit::Debit => Self::Outflow,
+            DebitOrCredit::Credit => Self::Inflow,
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Inflow => "inflow",
+            Self::Outflow => "outflow",
+        }
+    }
+}
+
+impl FromStr for Flow {
+    type Err = CliError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "inflow" => Ok(Self::Inflow),
+            "outflow" => Ok(Self::Outflow),
+            other => Err(CliError::Validation(format!(
+                "rule direction must be inflow or outflow, not '{other}'"
+            ))),
+        }
+    }
+}
+
+/// The amount condition of a rule: one currency with exact or exclusive bounds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleAmount(TransactionValueFilter);
+
+impl RuleAmount {
+    /// Wrap bounds that compare a positive line amount.
+    ///
+    /// # Errors
+    /// Returns a validation error for a currency without a bound, or a negative bound.
+    pub fn new(filter: TransactionValueFilter) -> Result<Self, CliError> {
+        let (_, gt, lt, eq) = filter.parts();
+        if gt.is_none() && lt.is_none() && eq.is_none() {
+            return Err(CliError::Validation(
+                "a rule currency applies only with an amount condition".into(),
+            ));
+        }
+        if [gt, lt, eq].into_iter().flatten().any(|bound| bound < 0) {
+            return Err(CliError::Validation(
+                "rule amounts compare the positive line amount; use direction for inflow or outflow"
+                    .into(),
+            ));
+        }
+        Ok(Self(filter))
+    }
+
+    /// The currency the line must use.
+    #[must_use]
+    pub fn currency(&self) -> Currency {
+        self.0.parts().0
+    }
+
+    fn admits(&self, amount: Money) -> bool {
+        self.0.admits(amount)
+    }
+}
+
+impl Serialize for RuleAmount {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let (currency, gt, lt, eq) = self.0.parts();
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("currency", currency.code())?;
+        for (key, bound) in [("amount_eq", eq), ("amount_gt", gt), ("amount_lt", lt)] {
+            if let Some(minor) = bound {
+                MoneyField::from_minor(key, minor, currency).write_to(&mut map)?;
+            }
+        }
+        map.end()
+    }
+}
+
+/// What a bank line must look like for a rule to fire. All conditions must hold.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RuleConditions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    contains: Option<DescriptionPattern>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    direction: Option<Flow>,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    amount: Option<RuleAmount>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    counterparty: Option<CounterpartyId>,
+}
+
+impl RuleConditions {
+    /// Combine conditions. A rule needs at least one.
+    ///
+    /// # Errors
+    /// Returns a validation error when every condition is absent.
+    pub fn new(
+        contains: Option<DescriptionPattern>,
+        direction: Option<Flow>,
+        amount: Option<RuleAmount>,
+        counterparty: Option<CounterpartyId>,
+    ) -> Result<Self, CliError> {
+        if contains.is_none() && direction.is_none() && amount.is_none() && counterparty.is_none() {
+            return Err(CliError::Validation(
+                "a rule needs at least one condition: contains, direction, an amount or counterparty"
+                    .into(),
+            ));
+        }
+        Ok(Self {
+            contains,
+            direction,
+            amount,
+            counterparty,
+        })
+    }
+
+    /// Whether every condition holds for the line. A condition on a fact the
+    /// caller did not supply does not hold.
+    fn admits(&self, line: &LineFacts<'_>, party_name: Option<&str>) -> bool {
+        let description = || line.description.to_lowercase();
+        self.contains
+            .as_ref()
+            .is_none_or(|pattern| description().contains(&pattern.0))
+            && self
+                .direction
+                .is_none_or(|direction| line.direction == Some(direction))
+            && self
+                .amount
+                .as_ref()
+                .is_none_or(|amount| line.amount.is_some_and(|money| amount.admits(money)))
+            && self
+                .counterparty
+                .as_ref()
+                .is_none_or(|party| match line.counterparty {
+                    Some(linked) => linked == party,
+                    None => {
+                        party_name.is_some_and(|name| description().contains(&name.to_lowercase()))
+                    }
+                })
+    }
+}
+
+/// What a rule does when it fires.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RuleActions {
+    #[serde(rename = "account_code", serialize_with = "serialize_account")]
+    account: AccountCode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    set_counterparty: Option<CounterpartyId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    set_project: Option<ProjectId>,
+}
+
+impl RuleActions {
+    /// Route the line to an account, optionally linking a counterparty and a project.
+    #[must_use]
+    pub const fn new(
+        account: AccountCode,
+        set_counterparty: Option<CounterpartyId>,
+        set_project: Option<ProjectId>,
+    ) -> Self {
+        Self {
+            account,
+            set_counterparty,
+            set_project,
+        }
+    }
+}
+
 /// The validated terms shared by rule creation and amendment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RuleTerms {
-    contains: DescriptionPattern,
-    #[serde(serialize_with = "serialize_account")]
-    account_code: AccountCode,
+    #[serde(flatten)]
+    conditions: RuleConditions,
+    #[serde(flatten)]
+    actions: RuleActions,
     priority: RulePriority,
+}
+
+impl RuleTerms {
+    /// Combine conditions, actions and an optional priority, which defaults to zero.
+    #[must_use]
+    pub fn new(
+        conditions: RuleConditions,
+        actions: RuleActions,
+        priority: Option<RulePriority>,
+    ) -> Self {
+        Self {
+            conditions,
+            actions,
+            priority: priority.unwrap_or_default(),
+        }
+    }
 }
 
 impl From<(DescriptionPattern, AccountCode, Option<RulePriority>)> for RuleTerms {
     fn from(
         (contains, account_code, priority): (DescriptionPattern, AccountCode, Option<RulePriority>),
     ) -> Self {
-        Self {
-            contains,
-            account_code,
-            priority: priority.unwrap_or_default(),
-        }
+        Self::new(
+            RuleConditions {
+                contains: Some(contains),
+                direction: None,
+                amount: None,
+                counterparty: None,
+            },
+            RuleActions::new(account_code, None, None),
+            priority,
+        )
     }
 }
 
@@ -140,6 +373,9 @@ pub struct Rule {
     terms: RuleTerms,
     #[serde(skip_serializing_if = "Option::is_none")]
     supersedes: Option<RuleId>,
+    /// The name of the counterparty condition, matched in unlinked descriptions.
+    #[serde(skip)]
+    party_name: Option<String>,
 }
 
 fn serialize_account<S: serde::Serializer>(
@@ -155,12 +391,43 @@ impl Rule {
         terms: RuleTerms,
         supersedes: Option<RuleId>,
     ) -> Result<Self, CliError> {
-        accounts::require_active(company, terms.account_code.as_str())?;
+        let account = accounts::get_active_account(company, terms.actions.account.as_str())?;
+        let party_name = terms
+            .conditions
+            .counterparty
+            .as_ref()
+            .map(|id| counterparties::find_counterparty(company, id))
+            .transpose()?
+            .map(|party| party.name().as_str().to_owned());
+        if let Some(id) = &terms.actions.set_counterparty {
+            counterparties::find_counterparty(company, id)?.require_active()?;
+        }
+        if let Some(id) = &terms.actions.set_project {
+            let project = projects::find_project(company, id)?;
+            project.require_active()?;
+            if !matches!(
+                account.account_type,
+                AccountType::Expense | AccountType::Revenue
+            ) {
+                return Err(CliError::Validation(
+                    "a rule can set a project only when its account is a revenue or expense account"
+                        .into(),
+                ));
+            }
+            if let Some(amount) = &terms.conditions.amount
+                && amount.currency() != project.terms.currency
+            {
+                return Err(CliError::Validation(
+                    "the rule amount currency must match the project currency".into(),
+                ));
+            }
+        }
         Ok(Self {
             id: RuleId::generate(),
             company_slug: company.slug().clone(),
             terms,
             supersedes,
+            party_name,
         })
     }
 
@@ -170,16 +437,46 @@ impl Rule {
         &self.id
     }
 
-    /// The effective literal description pattern.
+    /// The literal description condition, if the rule has one.
     #[must_use]
-    pub fn contains(&self) -> &DescriptionPattern {
-        &self.terms.contains
+    pub fn contains(&self) -> Option<&DescriptionPattern> {
+        self.terms.conditions.contains.as_ref()
+    }
+
+    /// The direction condition, if the rule has one.
+    #[must_use]
+    pub fn direction(&self) -> Option<Flow> {
+        self.terms.conditions.direction
+    }
+
+    /// The amount condition, if the rule has one.
+    #[must_use]
+    pub fn amount(&self) -> Option<&RuleAmount> {
+        self.terms.conditions.amount.as_ref()
+    }
+
+    /// The counterparty condition, if the rule has one.
+    #[must_use]
+    pub fn counterparty(&self) -> Option<&CounterpartyId> {
+        self.terms.conditions.counterparty.as_ref()
     }
 
     /// The destination account.
     #[must_use]
     pub fn account_code(&self) -> &AccountCode {
-        &self.terms.account_code
+        &self.terms.actions.account
+    }
+
+    /// The counterparty linked to the categorized transaction, if any.
+    #[must_use]
+    pub fn set_counterparty(&self) -> Option<&CounterpartyId> {
+        self.terms.actions.set_counterparty.as_ref()
+    }
+
+    /// The project that receives the categorized line, if any.
+    #[must_use]
+    pub fn set_project(&self) -> Option<&ProjectId> {
+        self.terms.actions.set_project.as_ref()
     }
 
     /// Higher priorities win. Equal priorities sort by ascending rule ID.
@@ -193,16 +490,69 @@ impl Rule {
     pub fn supersedes(&self) -> Option<&RuleId> {
         self.supersedes.as_ref()
     }
+
+    /// Whether every condition of this rule holds for the line.
+    #[must_use]
+    pub fn admits(&self, line: &LineFacts<'_>) -> bool {
+        self.terms
+            .conditions
+            .admits(line, self.party_name.as_deref())
+    }
+}
+
+/// The facts about one bank line that rule conditions test.
+#[derive(Debug, Clone, Copy)]
+pub struct LineFacts<'a> {
+    /// The line's description.
+    pub description: &'a str,
+    /// Which way the money moved, when known.
+    pub direction: Option<Flow>,
+    /// The positive line amount, when known.
+    pub amount: Option<Money>,
+    /// The counterparty already linked to the transaction, if any. Without a
+    /// link, a counterparty condition looks for the party's name in the description.
+    pub counterparty: Option<&'a CounterpartyId>,
+}
+
+impl<'a> LineFacts<'a> {
+    /// A line known only by its description.
+    #[must_use]
+    pub const fn description(description: &'a str) -> Self {
+        Self {
+            description,
+            direction: None,
+            amount: None,
+            counterparty: None,
+        }
+    }
+
+    /// An imported bank line with its bank side and positive amount.
+    #[must_use]
+    pub const fn bank_line(description: &'a str, bank: DebitOrCredit, amount: Money) -> Self {
+        Self {
+            description,
+            direction: Some(Flow::of_bank(bank)),
+            amount: Some(amount),
+            counterparty: None,
+        }
+    }
 }
 
 // Only the storage boundary decodes persisted account codes, patterns and IDs.
 struct StoredRule {
     id: String,
     company: CompanySlug,
-    contains: String,
+    contains: Option<String>,
     account: String,
     priority: i32,
     supersedes: Option<String>,
+    direction: Option<String>,
+    currency: Option<Currency>,
+    bounds: [Option<i64>; 3],
+    counterparty: Option<CounterpartyId>,
+    set_counterparty: Option<CounterpartyId>,
+    set_project: Option<ProjectId>,
+    party_name: Option<String>,
 }
 
 impl StoredRule {
@@ -214,6 +564,13 @@ impl StoredRule {
             account: row.get(3)?,
             priority: row.get(4)?,
             supersedes: row.get(5)?,
+            direction: row.get(6)?,
+            currency: row.get(7)?,
+            bounds: [row.get(8)?, row.get(9)?, row.get(10)?],
+            counterparty: row.get(11)?,
+            set_counterparty: row.get(12)?,
+            set_project: row.get(13)?,
+            party_name: row.get(14)?,
         })
     }
 }
@@ -228,12 +585,61 @@ impl TryFrom<StoredRule> for Rule {
                 row.id
             ))
         })?;
+        let [gt, lt, eq] = row.bounds;
+        let amount = row
+            .currency
+            .and_then(|currency| TransactionValueFilter::from_parts(currency, gt, lt, eq))
+            .map(RuleAmount::new)
+            .transpose()?;
+        let conditions = RuleConditions::new(
+            row.contains.as_deref().map(str::parse).transpose()?,
+            row.direction.as_deref().map(str::parse).transpose()?,
+            amount,
+            row.counterparty,
+        )?;
         Ok(Self {
             id: row.id.parse()?,
             company_slug: row.company,
-            terms: (row.contains.parse()?, account, Some(row.priority.into())).into(),
+            terms: RuleTerms::new(
+                conditions,
+                RuleActions::new(account, row.set_counterparty, row.set_project),
+                Some(row.priority.into()),
+            ),
             supersedes: row.supersedes.map(|id| id.parse()).transpose()?,
+            party_name: row.party_name,
         })
+    }
+}
+
+/// The columns a rule version is stored in, in [`StoredRule::read`] order.
+pub(super) struct RuleColumns<'a> {
+    pub(super) id: String,
+    pub(super) contains: Option<String>,
+    pub(super) account: &'a str,
+    pub(super) priority: i32,
+    pub(super) direction: Option<&'static str>,
+    pub(super) currency: Option<&'static str>,
+    pub(super) bounds: [Option<i64>; 3],
+    pub(super) counterparty: Option<&'a CounterpartyId>,
+    pub(super) set_counterparty: Option<&'a CounterpartyId>,
+    pub(super) set_project: Option<&'a ProjectId>,
+}
+
+impl<'a> From<&'a Rule> for RuleColumns<'a> {
+    fn from(rule: &'a Rule) -> Self {
+        let amount = rule.amount().map(|amount| amount.0.parts());
+        Self {
+            id: rule.id.to_string(),
+            contains: rule.contains().map(ToString::to_string),
+            account: rule.account_code().as_str(),
+            priority: rule.priority().into(),
+            direction: rule.direction().map(Flow::as_str),
+            currency: amount.map(|(currency, ..)| currency.code()),
+            bounds: amount.map_or([None; 3], |(_, gt, lt, eq)| [gt, lt, eq]),
+            counterparty: rule.counterparty(),
+            set_counterparty: rule.set_counterparty(),
+            set_project: rule.set_project(),
+        }
     }
 }
 
@@ -255,7 +661,27 @@ fn current_rule(reader: ReadConn<'_>) -> String {
     )
 }
 
-const RULE_COLUMNS: &str = "id, company_slug, contains, account_code, priority, supersedes";
+const LEGACY_RULE_COLUMNS: &str = "id, company_slug, contains, account_code, priority, supersedes,
+    NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL";
+
+const RULE_COLUMNS: &str = "id, company_slug, contains, account_code, priority, supersedes,
+    direction, amount_currency, amount_gt, amount_lt, amount_eq, counterparty_id,
+    set_counterparty, set_project,
+    (SELECT party.name FROM counterparties party
+      WHERE party.company_slug = r.company_slug AND party.id = r.counterparty_id)";
+
+/// Whether the ledger stores rule conditions beyond the description.
+pub(super) fn stores_conditions(scope: &Company<'_>) -> Result<bool, CliError> {
+    Ok(scope.read().schema_version()? >= RULE_CONDITIONS_SCHEMA_VERSION)
+}
+
+fn columns(scope: &Company<'_>) -> Result<&'static str, CliError> {
+    Ok(if stores_conditions(scope)? {
+        RULE_COLUMNS
+    } else {
+        LEGACY_RULE_COLUMNS
+    })
+}
 
 /// Load a company's rules that have not been deactivated, in evaluation order.
 ///
@@ -265,22 +691,35 @@ pub fn list_rules(scope: &Company<'_>) -> Result<Vec<Rule>, CliError> {
     read_rules(scope, "")
 }
 
-/// Load only rules whose destination is available for categorization.
+/// Load only rules whose destination, counterparty and project accept new activity.
 ///
 /// # Errors
 /// Returns a database error if the query or stored rule data is invalid.
 pub fn list_active_rules(scope: &Company<'_>) -> Result<Vec<Rule>, CliError> {
+    let account = " AND EXISTS (SELECT 1 FROM accounts a WHERE a.company_slug = r.company_slug
+                       AND a.code = r.account_code AND a.archived = 0)";
+    if !stores_conditions(scope)? {
+        return read_rules(scope, account);
+    }
     read_rules(
         scope,
-        " AND EXISTS (SELECT 1 FROM accounts a WHERE a.company_slug = r.company_slug
-                       AND a.code = r.account_code AND a.archived = 0)",
+        &format!(
+            "{account}
+             AND (r.set_counterparty IS NULL OR EXISTS (SELECT 1 FROM counterparties p
+                  WHERE p.company_slug = r.company_slug AND p.id = r.set_counterparty
+                    AND p.archived = 0))
+             AND (r.set_project IS NULL OR EXISTS (SELECT 1 FROM projects j
+                  WHERE j.company_slug = r.company_slug AND j.id = r.set_project
+                    AND j.archived = 0))"
+        ),
     )
 }
 
 fn read_rules(scope: &Company<'_>, filter: &str) -> Result<Vec<Rule>, CliError> {
     let current_rule = current_rule(scope.read());
+    let columns = columns(scope)?;
     let mut stmt = scope.read().prepare(&format!(
-        "SELECT {RULE_COLUMNS} FROM categorization_rules r
+        "SELECT {columns} FROM categorization_rules r
          WHERE company_slug = ?1 AND {current_rule}{filter} ORDER BY priority DESC, id ASC"
     ))?;
     let rows = stmt.query_map([scope.slug()], StoredRule::read)?;
@@ -289,11 +728,12 @@ fn read_rules(scope: &Company<'_>, filter: &str) -> Result<Vec<Rule>, CliError> 
 
 pub(super) fn get_rule(scope: &Company<'_>, id: &RuleId) -> Result<Rule, CliError> {
     let current_rule = current_rule(scope.read());
+    let columns = columns(scope)?;
     scope
         .read()
         .query_row(
             &format!(
-                "SELECT {RULE_COLUMNS} FROM categorization_rules r
+                "SELECT {columns} FROM categorization_rules r
                   WHERE company_slug = ?1 AND id = ?2 AND {current_rule}"
             ),
             params![scope.slug(), id.to_string()],
@@ -307,6 +747,24 @@ pub(super) fn get_rule(scope: &Company<'_>, id: &RuleId) -> Result<Rule, CliErro
             ))
         })?
         .try_into()
+}
+
+/// Load one active rule that can categorize new activity.
+///
+/// # Errors
+/// Returns not-found for a missing or deleted rule, or a validation error when
+/// its account, counterparty or project no longer accepts activity.
+pub(super) fn get_active_rule(scope: &Company<'_>, id: &RuleId) -> Result<Rule, CliError> {
+    let rule = get_rule(scope, id)?;
+    if list_active_rules(scope)?
+        .iter()
+        .any(|active| active.id == *id)
+    {
+        return Ok(rule);
+    }
+    Err(CliError::Validation(format!(
+        "rule {id} cannot categorize new activity because its account, counterparty or project is archived"
+    )))
 }
 
 /// The read-only outcome of checking a candidate transaction description.
@@ -330,26 +788,35 @@ impl From<Option<&Rule>> for RuleMatch {
     }
 }
 
-/// Select a rule from an ordered rule set using literal lowercase matching.
+/// Select the first rule, in evaluation order, whose conditions all hold.
 #[must_use]
-pub fn matching_rule<'a>(rules: &'a [Rule], description: &str) -> Option<&'a Rule> {
-    let description = description.to_lowercase();
-    rules
-        .iter()
-        .find(|rule| description.contains(&rule.contains().0))
+pub fn matching_rule<'a>(rules: &'a [Rule], line: &LineFacts<'_>) -> Option<&'a Rule> {
+    rules.iter().find(|rule| rule.admits(line))
 }
 
-/// Resolve the contra account, preserving suspense for unmatched descriptions.
+/// The contra account chosen for an imported line, and the rule that chose it.
+#[derive(Debug, Clone, Copy)]
+pub struct Categorization<'a> {
+    /// The account that receives the categorized line.
+    pub account: &'a str,
+    /// The rule that fired, or `None` when the line stays in suspense.
+    pub rule: Option<&'a Rule>,
+}
+
+/// Resolve the contra account, preserving suspense for unmatched lines.
 /// # Errors
 /// Rejects self-postings when a matching rule selects the bank account.
 pub fn contra_account<'a>(
     rules: &'a [Rule],
-    description: &str,
+    line: &LineFacts<'_>,
     bank: &str,
     suspense: &'a str,
-) -> Result<&'a str, CliError> {
-    let Some(rule) = matching_rule(rules, description) else {
-        return Ok(suspense);
+) -> Result<Categorization<'a>, CliError> {
+    let Some(rule) = matching_rule(rules, line) else {
+        return Ok(Categorization {
+            account: suspense,
+            rule: None,
+        });
     };
     if rule.account_code().as_str() == bank {
         return Err(CliError::Validation(format!(
@@ -357,5 +824,219 @@ pub fn contra_account<'a>(
             rule.id
         )));
     }
-    Ok(rule.account_code().as_str())
+    Ok(Categorization {
+        account: rule.account_code().as_str(),
+        rule: Some(rule),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type TestResult = Result<(), CliError>;
+
+    fn code(raw: &str) -> Result<AccountCode, CliError> {
+        raw.parse()
+            .map_err(|_| CliError::Validation(format!("account {raw}")))
+    }
+
+    fn usd(minor: i128) -> Money {
+        Money::from_minor(minor, Currency::USD)
+    }
+
+    fn amount(
+        gt: Option<i128>,
+        lt: Option<i128>,
+        eq: Option<i128>,
+    ) -> Result<RuleAmount, CliError> {
+        let filter = TransactionValueFilter::from_bounds(gt.map(usd), lt.map(usd), eq.map(usd))?
+            .ok_or_else(|| CliError::Validation("no bounds".into()))?;
+        RuleAmount::new(filter)
+    }
+
+    fn rule(
+        priority: i32,
+        conditions: RuleConditions,
+        account: &str,
+        party_name: Option<&str>,
+    ) -> Result<Rule, CliError> {
+        Ok(Rule {
+            id: RuleId::generate(),
+            company_slug: "acme".parse()?,
+            terms: RuleTerms::new(
+                conditions,
+                RuleActions::new(code(account)?, None, None),
+                Some(priority.into()),
+            ),
+            supersedes: None,
+            party_name: party_name.map(str::to_owned),
+        })
+    }
+
+    fn sorted(mut rules: Vec<Rule>) -> Vec<Rule> {
+        rules.sort_by(|left, right| {
+            right
+                .priority()
+                .0
+                .cmp(&left.priority().0)
+                .then_with(|| left.id.to_string().cmp(&right.id.to_string()))
+        });
+        rules
+    }
+
+    fn party() -> Result<CounterpartyId, CliError> {
+        Ok("party".create_type_id::<V7>().to_string().parse()?)
+    }
+
+    #[test]
+    fn a_rule_needs_at_least_one_condition() {
+        assert!(matches!(
+            RuleConditions::new(None, None, None, None),
+            Err(CliError::Validation(_))
+        ));
+    }
+
+    #[test]
+    fn amounts_need_a_bound_and_compare_positive_amounts() -> TestResult {
+        let currency_only = RuleAmount::new(TransactionValueFilter::by_currency(Currency::USD));
+        assert!(matches!(currency_only, Err(CliError::Validation(_))));
+        assert!(amount(None, None, Some(-5)).is_err());
+        let between = amount(Some(1_000), Some(5_000), None)?;
+        assert!(between.admits(usd(2_500)));
+        assert!(!between.admits(usd(1_000)));
+        assert!(!between.admits(usd(5_000)));
+        assert!(!between.admits(Money::from_minor(2_500, Currency::EUR)));
+        assert!(amount(None, None, Some(1_299))?.admits(usd(1_299)));
+        Ok(())
+    }
+
+    #[test]
+    fn direction_splits_charges_and_refunds_with_one_description() -> TestResult {
+        let charge =
+            RuleConditions::new(Some("acme store".parse()?), Some(Flow::Outflow), None, None)?;
+        let refund =
+            RuleConditions::new(Some("acme store".parse()?), Some(Flow::Inflow), None, None)?;
+        let rules = sorted(vec![
+            rule(0, charge, "5000", None)?,
+            rule(0, refund, "4900", None)?,
+        ]);
+        let paid = LineFacts::bank_line("ACME STORE #12", DebitOrCredit::Credit, usd(1_000));
+        let refunded = LineFacts::bank_line("ACME STORE #12", DebitOrCredit::Debit, usd(1_000));
+        let pick = |line| matching_rule(&rules, line).map(|rule| rule.account_code().to_string());
+        assert_eq!(pick(&paid).as_deref(), Some("5000"));
+        assert_eq!(pick(&refunded).as_deref(), Some("4900"));
+        // A condition on an unknown fact never holds.
+        assert_eq!(pick(&LineFacts::description("ACME STORE")), None);
+        Ok(())
+    }
+
+    #[test]
+    fn priority_orders_rules_with_mixed_conditions() -> TestResult {
+        let broad = RuleConditions::new(Some("aws".parse()?), None, None, None)?;
+        let large = RuleConditions::new(
+            Some("aws".parse()?),
+            Some(Flow::Outflow),
+            Some(amount(Some(50_000), None, None)?),
+            None,
+        )?;
+        let any_outflow = RuleConditions::new(None, Some(Flow::Outflow), None, None)?;
+        let rules = sorted(vec![
+            rule(1, broad, "6100", None)?,
+            rule(5, large, "1500", None)?,
+            rule(-10, any_outflow, "6900", None)?,
+        ]);
+        let pick = |description, cents| {
+            matching_rule(
+                &rules,
+                &LineFacts::bank_line(description, DebitOrCredit::Credit, usd(cents)),
+            )
+            .map(|rule| rule.account_code().to_string())
+        };
+        assert_eq!(pick("AWS invoice", 90_000).as_deref(), Some("1500"));
+        assert_eq!(pick("AWS invoice", 4_000).as_deref(), Some("6100"));
+        assert_eq!(pick("Coffee", 400).as_deref(), Some("6900"));
+        Ok(())
+    }
+
+    #[test]
+    fn counterparty_uses_the_link_then_the_name_in_the_description() -> TestResult {
+        let id = party()?;
+        let other = party()?;
+        let conditions = RuleConditions::new(None, None, None, Some(id.clone()))?;
+        let rule = rule(0, conditions, "5000", Some("Globex"))?;
+        assert!(rule.admits(&LineFacts::description("POS GLOBEX CORP 0042")));
+        assert!(!rule.admits(&LineFacts::description("POS INITECH")));
+        let linked = LineFacts {
+            counterparty: Some(&id),
+            ..LineFacts::description("unrelated text")
+        };
+        assert!(rule.admits(&linked));
+        let elsewhere = LineFacts {
+            counterparty: Some(&other),
+            ..LineFacts::description("GLOBEX")
+        };
+        assert!(!rule.admits(&elsewhere));
+        Ok(())
+    }
+
+    #[test]
+    fn contra_account_rejects_a_rule_that_selects_the_bank() -> TestResult {
+        let conditions = RuleConditions::new(Some("transfer".parse()?), None, None, None)?;
+        let rules = vec![rule(0, conditions, "1000", None)?];
+        let line = LineFacts::bank_line("Transfer in", DebitOrCredit::Debit, usd(100));
+        assert!(matches!(
+            contra_account(&rules, &line, "1000", "9999"),
+            Err(CliError::Validation(_))
+        ));
+        let unmatched = LineFacts::bank_line("Coffee", DebitOrCredit::Credit, usd(100));
+        let categorized = contra_account(&rules, &unmatched, "1000", "9999")?;
+        assert_eq!(categorized.account, "9999");
+        assert!(categorized.rule.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn description_only_rules_serialize_as_before() -> TestResult {
+        let rule = rule(
+            3,
+            RuleConditions::new(Some("Sale".parse()?), None, None, None)?,
+            "4000",
+            None,
+        )?;
+        let json = serde_json::to_value(&rule).map_err(|e| CliError::General(e.to_string()))?;
+        let mut keys: Vec<_> = json
+            .as_object()
+            .map(|object| object.keys().cloned().collect())
+            .unwrap_or_default();
+        keys.sort();
+        assert_eq!(
+            keys,
+            ["account_code", "company_slug", "contains", "id", "priority"]
+        );
+        assert_eq!(json["contains"], "sale");
+        Ok(())
+    }
+
+    #[test]
+    fn amount_conditions_serialize_with_display_companions() -> TestResult {
+        let rule = rule(
+            0,
+            RuleConditions::new(
+                None,
+                Some(Flow::Inflow),
+                Some(amount(Some(1_000), None, None)?),
+                None,
+            )?,
+            "4000",
+            None,
+        )?;
+        let json = serde_json::to_value(&rule).map_err(|e| CliError::General(e.to_string()))?;
+        assert_eq!(json["direction"], "inflow");
+        assert_eq!(json["currency"], "USD");
+        assert_eq!(json["amount_gt"], 1_000);
+        assert_eq!(json["amount_gt_display"], "10.00");
+        assert!(json.get("contains").is_none());
+        Ok(())
+    }
 }

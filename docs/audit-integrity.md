@@ -310,3 +310,22 @@ line's reversal links back to that line's receipt through `undo_of`, so a
 retry returns the recorded outcome and a partial undo cannot be recorded.
 Schema v56 adds no tables. It stops older binaries, which would undo only one
 line, from opening a ledger that may hold batch receipts or bulk proposals.
+
+## Schema v57 rule conditions
+
+Schema v57 rebuilds `categorization_rules` with optional `direction`, amount
+(`amount_currency` with `amount_eq`, `amount_gt` or `amount_lt`) and
+`counterparty_id` conditions, and optional `set_counterparty` and
+`set_project` actions. `contains` becomes nullable. Checks require at least
+one condition and a currency exactly when an amount bound is present. Existing
+rows are copied unchanged, so they stay description-only rules with the same
+IDs, priorities and `supersedes` links, and the guards on deactivated rules are
+recreated. Rule versions stay append-only: an amendment inserts a new row and
+records `rule_supersede`, and rule audit snapshots carry the new fields.
+
+`rule apply` reuses the v56 batch format with the request kind `apply_rules`.
+Each moved line gets an ordinary `recategorize` receipt. A rule's counterparty
+link and project attribution record their own `counterparty` and `project`
+receipts in the same write. Undoing the batch reverses every moved line and
+mirrors their project attributions onto the reversals. Counterparty links have
+no undo and stay in place; a rule never replaces an existing link.

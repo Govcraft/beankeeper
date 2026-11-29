@@ -62,6 +62,7 @@ pub use corrections::{
 };
 pub mod bulk;
 pub mod recategorize;
+pub(crate) mod rule_actions;
 pub use account_rename::DuplicateAccountName;
 pub(super) mod catalog;
 pub(crate) mod contractor_tax;
@@ -2891,18 +2892,7 @@ fn write_rule(
         let previous = supersedes.map(|id| get_rule(&scope, id)).transpose()?;
         let rule = Rule::new(&scope, terms, supersedes.cloned())?;
         let id = rule.id().to_string();
-        conn.execute(
-            "INSERT INTO categorization_rules (id, company_slug, contains, account_code, priority, supersedes)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                &id,
-                company,
-                rule.contains().to_string(),
-                rule.account_code().as_str(),
-                i32::from(rule.priority()),
-                supersedes.map(ToString::to_string),
-            ],
-        )?;
+        insert_rule(&scope, conn, &rule)?;
         if let Some(previous) = previous {
             let previous_id = previous.id().to_string();
             retire_rule(conn, company, &previous_id)?;
@@ -2918,10 +2908,67 @@ fn write_rule(
                 },
             )?;
         } else {
-            record_insert(conn, actor, company, Creation::Rule, &id, &serde_json::json!(&rule))?;
+            record_insert(
+                conn,
+                actor,
+                company,
+                Creation::Rule,
+                &id,
+                &serde_json::json!(&rule),
+            )?;
         }
         Ok(rule)
     })
+}
+
+fn insert_rule(
+    scope: &Company<'_>,
+    conn: &Connection,
+    rule: &super::rules::Rule,
+) -> Result<(), CliError> {
+    let columns = super::rules::RuleColumns::from(rule);
+    if !super::rules::stores_conditions(scope)? {
+        let contains = columns.contains.ok_or_else(|| {
+            CliError::Validation("this ledger stores only description rules".into())
+        })?;
+        conn.execute(
+            "INSERT INTO categorization_rules (id, company_slug, contains, account_code, priority, supersedes)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                columns.id,
+                scope.slug(),
+                contains,
+                columns.account,
+                columns.priority,
+                rule.supersedes().map(ToString::to_string),
+            ],
+        )?;
+        return Ok(());
+    }
+    let [gt, lt, eq] = columns.bounds;
+    conn.execute(
+        "INSERT INTO categorization_rules (id, company_slug, contains, account_code, priority,
+             supersedes, direction, amount_currency, amount_gt, amount_lt, amount_eq,
+             counterparty_id, set_counterparty, set_project)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        params![
+            columns.id,
+            scope.slug(),
+            columns.contains,
+            columns.account,
+            columns.priority,
+            rule.supersedes().map(ToString::to_string),
+            columns.direction,
+            columns.currency,
+            gt,
+            lt,
+            eq,
+            columns.counterparty,
+            columns.set_counterparty,
+            columns.set_project,
+        ],
+    )?;
+    Ok(())
 }
 
 fn retire_rule(

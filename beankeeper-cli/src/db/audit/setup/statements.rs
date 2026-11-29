@@ -360,8 +360,12 @@ pub(super) fn prepare(
                 source.reference
             )));
         }
-        let contra_code =
-            rules::contra_account(&rules, &source.description, bank_code, suspense_code)?;
+        let line = rules::LineFacts::bank_line(
+            &source.description,
+            source.bank_direction,
+            source.amount.money(),
+        );
+        let contra_code = rules::contra_account(&rules, &line, bank_code, suspense_code)?.account;
         let contra = match contra_accounts.entry(contra_code) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {

@@ -462,6 +462,7 @@ impl CorrectionProposal {
                 BulkKind::Recategorize => "Recategorize matched lines",
                 BulkKind::Associate => "Link a customer or vendor to matched transactions",
                 BulkKind::Attribute => "Allocate matched entries to a project",
+                BulkKind::ApplyRules => "Apply categorization rules to posted lines",
             },
             Correction::Bookkeeping { change } => match change {
                 Bookkeeping::StripeCollection(StripeCollection::ReportEvidence { .. }) => {

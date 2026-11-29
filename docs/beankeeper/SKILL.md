@@ -654,10 +654,11 @@ older binaries. `verify` detects mismatched or missing cutoff state.
 | `bk counterparty archive` | Prevent new associations and retain party history |
 | `bk counterparty associate` | Associate a posting with a party and record the change |
 | `bk counterparty suggest` | Preview possible matches for legacy customer or vendor metadata |
-| `bk rule create` | Persist a company-scoped description-to-account mapping |
+| `bk rule create` | Persist a company-scoped rule matching description, direction, amount or counterparty |
 | `bk rule list` | List categorization rules in evaluation order |
 | `bk rule amend` | Supersede an active rule and retain both versions in the audit trail |
-| `bk rule match` | Preview which active rule matches a candidate description |
+| `bk rule match` | Preview which active rule matches a candidate bank line |
+| `bk rule apply` | Apply rules to posted lines on an account under one undoable receipt |
 | `bk rule undo` | Deactivate a newly created rule and return its linked undo receipt |
 | `bk bookkeeping-policy show/set` | Read or save sales-tax and processor-fee instructions |
 | `bk inform-preference show/set` | Read or save how often the owner hears about completed changes |
@@ -947,6 +948,22 @@ deactivated rule still references its original account.
 Use `rule_create`, `rule_list`, `rule_amend`, `rule_undo`, `rule_match` and
 `rule_delete` when calling MCP. Results match the CLI JSON data. Use
 `rule_match` for a read-only `match` or `no_match` result before posting.
+
+Besides `contains`, a rule can match `direction` (`inflow` or `outflow`),
+`amount_eq`, `amount_gt` or `amount_lt` in major units, and `counterparty`.
+Give at least one condition. A rule fires only when all of its conditions
+hold, so use `direction` to send a merchant's refunds somewhere other than its
+charges. Optional `set_counterparty` and `set_project` link the counterparty and
+attribute the categorized line to a project when the rule fires. Import results
+name the firing rule in each line's `rule` field.
+
+To categorize lines already posted, call `rule_apply` or `bk rule apply` with
+the source `account` (usually suspense), an optional `from` and `to`, and an
+optional `rule`. Call it first with `dry_run: true` and report the matched
+count, totals and sample lines, including which rule fired for each. The
+applied batch returns one `receipt_id`; offer undo with `audit_undo`. Undo
+reverses the moved lines and their project attributions but keeps counterparty
+links. Propose-only access returns one pending proposal for the batch.
 
 ### Save standing instructions and the inform preference
 

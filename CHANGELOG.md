@@ -9,6 +9,14 @@ releases use `beankeeper-cli-vX.Y.Z`; library releases have independent versions
 ### Added
 
 - Correct many transactions in one audited call with `bk txn bulk recategorize|associate|attribute` and the matching MCP tools. Lines are selected with the `txn list` filters, previewed with a dry run, limited to 500 per batch, and recategorized under one receipt that a single undo reverses. Proposal-only access queues one proposal for the batch. This advances the ledger schema to v56. ([#377](https://github.com/Govcraft/beankeeper/issues/377))
+- Match categorization rules on direction (inflow or outflow), amount (exact, greater than, less than) and counterparty, alone or with a description substring. A rule fires when all of its conditions hold. This advances the ledger schema to v57, and existing rules keep matching exactly as before. ([#378](https://github.com/Govcraft/beankeeper/issues/378))
+- Let a categorization rule also link a counterparty and attribute the line to a project, at import and when applied to posted lines. ([#378](https://github.com/Govcraft/beankeeper/issues/378))
+- Apply one rule, or every active rule, to lines already posted on an account with `bk rule apply` and the MCP `rule_apply` tool. It supports a dry run and moves lines through the audited recategorize path under one receipt that a single undo reverses. ([#378](https://github.com/Govcraft/beankeeper/issues/378))
+- Report the rule that categorized each line in CSV and OFX import results. ([#378](https://github.com/Govcraft/beankeeper/issues/378))
+- Match categorization rules on direction (inflow or outflow), amount (exact, greater than, less than) and counterparty, alone or with a description substring. A rule fires when all of its conditions hold. This advances the ledger schema to v57, and existing rules keep matching exactly as before. ([#378](https://github.com/Govcraft/beankeeper/issues/378))
+- Let a categorization rule also link a counterparty and attribute the line to a project, at import and when applied to posted lines. ([#378](https://github.com/Govcraft/beankeeper/issues/378))
+- Apply one rule, or every active rule, to lines already posted on an account with `bk rule apply` and the MCP `rule_apply` tool. It supports a dry run and moves lines through the audited recategorize path under one receipt that a single undo reverses. ([#378](https://github.com/Govcraft/beankeeper/issues/378))
+- Report the rule that categorized each line in CSV and OFX import results. ([#378](https://github.com/Govcraft/beankeeper/issues/378))
 
 ### Fixed
 

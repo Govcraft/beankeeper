@@ -74,6 +74,7 @@ impl BulkTxnRequest {
             BulkChange::Recategorize { .. } => Operation::TxnBulkRecategorize,
             BulkChange::Associate { .. } => Operation::TxnBulkAssociate,
             BulkChange::Attribute { .. } => Operation::TxnBulkAttribute,
+            BulkChange::ApplyRules { .. } => Operation::RuleApply,
         }
     }
 

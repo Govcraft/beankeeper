@@ -457,7 +457,11 @@ fn plan_feed_review(
 ) -> Review {
     let additional_candidates = candidates.len() > PAGE_SIZE;
     candidates.truncate(PAGE_SIZE);
-    let suggested_account = super::rules::matching_rule(rules, &item.description)
+    let amount =
+        beankeeper::types::Money::from_minor(i128::from(item.amount.get()).abs(), feed.currency);
+    let line =
+        super::rules::LineFacts::bank_line(&item.description, direction(item.amount), amount);
+    let suggested_account = super::rules::matching_rule(rules, &line)
         .filter(|rule| rule.account_code().as_str() != feed.account)
         .map(|rule| rule.account_code().as_str().into());
     Review {

@@ -525,6 +525,9 @@ struct ImportOutcome {
     status: ImportStatus,
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     settlement: Option<ImportSettlement>,
+    /// The categorization rule that chose this line's contra account.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rule: Option<db::rules::RuleId>,
 }
 
 #[derive(Serialize)]
@@ -624,6 +627,7 @@ fn post_import(
                     matched.currency,
                     matched.date,
                 )),
+                rule: None,
             });
         }
     }
@@ -632,9 +636,11 @@ fn post_import(
     let skip_source = ctx.format == ImportFormat::Csv
         && ctx.strategy == transactions::ConflictStrategy::Skip
         && transactions::reference_exists(ctx.db.read(), ctx.company, reference.as_str())?;
-    if !skip_source && ctx.format == ImportFormat::Csv {
-        categorize_csv(&mut prepared, ctx.rules, ctx.bank, ctx.suspense)?;
-    }
+    let rule = if !skip_source && ctx.format == ImportFormat::Csv {
+        categorize_csv(&mut prepared, ctx.rules, ctx.bank, ctx.suspense)?
+    } else {
+        None
+    };
     let entries = prepared
         .entries
         .iter()
@@ -667,7 +673,7 @@ fn post_import(
         (None, ImportStatus::Skipped)
     } else {
         match Granted::<Post>::with_db(ctx.db, ctx.actor, |grant| {
-            transactions::post_from_source(grant, &params, source)
+            db::audit::rule_actions::post_categorized(grant, &params, source, rule)
         })? {
             transactions::PostResult::Created(id) => {
                 ((!ctx.dry_run).then_some(id), ImportStatus::Imported)
@@ -682,6 +688,7 @@ fn post_import(
         reference: reference.into(),
         status,
         settlement: None,
+        rule: rule.map(|rule| rule.id().clone()),
     })
 }
 
@@ -708,21 +715,29 @@ fn load_csv_rules(
     )?)
 }
 
-fn categorize_csv(
+/// Route the suspense line to the first matching rule's account and return that rule.
+fn categorize_csv<'a>(
     prepared: &mut PreparedTransaction,
-    rules: &[db::rules::Rule],
+    rules: &'a [db::rules::Rule],
     bank: Option<&str>,
-    suspense: Option<&str>,
-) -> Result<(), CliError> {
+    suspense: Option<&'a str>,
+) -> Result<Option<&'a db::rules::Rule>, CliError> {
     let bank = bank.ok_or_else(|| invalid("missing bank account"))?;
     let fallback = suspense.ok_or_else(|| invalid("missing suspense account"))?;
-    let contra = db::rules::contra_account(rules, &prepared.description, bank, fallback)?;
+    let bank_entry = prepared
+        .entries
+        .iter()
+        .find(|entry| entry.account_code == bank)
+        .ok_or_else(|| invalid("CSV row has no bank entry"))?;
+    let amount = Money::from_minor(i128::from(bank_entry.amount), prepared.currency);
+    let line = db::rules::LineFacts::bank_line(&prepared.description, bank_entry.direction, amount);
+    let contra = db::rules::contra_account(rules, &line, bank, fallback)?;
     for entry in &mut prepared.entries {
         if entry.account_code == fallback {
-            entry.account_code = contra.to_string();
+            entry.account_code = contra.account.to_string();
         }
     }
-    Ok(())
+    Ok(contra.rule)
 }
 
 /// Run the CSV/JSON importer, committing the entire batch or rolling it back.

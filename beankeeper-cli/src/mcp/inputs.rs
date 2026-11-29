@@ -1352,13 +1352,58 @@ pub(crate) struct CompanyScope {
     pub company: Company,
 }
 
+/// Conditions and actions shared by rule creation and amendment.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub(crate) struct RuleTermsInput {
+    /// Condition: case-insensitive literal substring of the description.
+    pub contains: Option<Text<DescriptionPattern>>,
+    /// Condition: inflow when money arrived in the bank account, outflow when it left.
+    pub direction: Option<crate::db::rules::Flow>,
+    /// Condition: exact line amount in major units.
+    pub amount_eq: Option<Amount>,
+    /// Condition: line amount greater than this, in major units.
+    pub amount_gt: Option<Amount>,
+    /// Condition: line amount less than this, in major units.
+    pub amount_lt: Option<Amount>,
+    /// Currency of the amount condition. Defaults to the book's currency.
+    #[serde(default, deserialize_with = "deserialize_optional_currency")]
+    #[schemars(with = "Option<Text<Currency>>")]
+    pub currency: Option<Currency>,
+    /// Condition: the line is from or to this counterparty. A linked counterparty
+    /// decides; otherwise the party's name must appear in the description.
+    pub counterparty: Option<crate::db::counterparties::CounterpartyId>,
+    /// Account that receives each categorized line.
+    pub account: Account,
+    /// Action: link each categorized transaction to this counterparty.
+    pub set_counterparty: Option<crate::db::counterparties::CounterpartyId>,
+    /// Action: attribute each categorized line to this project.
+    pub set_project: Option<crate::db::projects::ProjectId>,
+    pub priority: Option<RulePriority>,
+}
+
+impl From<RuleTermsInput> for crate::commands::rule::RuleSpec {
+    fn from(input: RuleTermsInput) -> Self {
+        Self {
+            contains: input.contains.map(Text::into_inner),
+            direction: input.direction,
+            amounts: [input.amount_gt, input.amount_lt, input.amount_eq]
+                .map(|amount| amount.map(Text::into_inner)),
+            currency: input.currency,
+            counterparty: input.counterparty,
+            account: input.account.into_inner(),
+            set_counterparty: input.set_counterparty,
+            set_project: input.set_project,
+            priority: input.priority,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RuleCreate {
     pub company: Company,
-    pub contains: Text<DescriptionPattern>,
-    pub account: Account,
-    pub priority: Option<RulePriority>,
+    #[serde(flatten)]
+    pub terms: RuleTermsInput,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -1366,9 +1411,8 @@ pub(crate) struct RuleCreate {
 pub(crate) struct RuleAmend {
     pub company: Company,
     pub id: Text<RuleId>,
-    pub contains: Text<DescriptionPattern>,
-    pub account: Account,
-    pub priority: Option<RulePriority>,
+    #[serde(flatten)]
+    pub terms: RuleTermsInput,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -1376,6 +1420,68 @@ pub(crate) struct RuleAmend {
 pub(crate) struct RuleMatch {
     pub company: Company,
     pub description: String,
+    /// Inflow when money arrived in the bank account, outflow when it left.
+    pub direction: Option<crate::db::rules::Flow>,
+    /// Positive line amount in major units.
+    pub amount: Option<Amount>,
+    /// Currency of the amount. Defaults to the book's currency.
+    #[serde(default, deserialize_with = "deserialize_optional_currency")]
+    #[schemars(with = "Option<Text<Currency>>")]
+    pub currency: Option<Currency>,
+    /// Counterparty already linked to the line, if any.
+    pub counterparty: Option<crate::db::counterparties::CounterpartyId>,
+}
+
+impl From<RuleMatch> for crate::commands::rule::RuleRequest {
+    fn from(input: RuleMatch) -> Self {
+        Self::Match(
+            input.company.into_inner(),
+            crate::commands::rule::RuleProbe {
+                description: input.description,
+                direction: input.direction,
+                amount: input.amount.map(Text::into_inner),
+                currency: input.currency,
+                counterparty: input.counterparty,
+            },
+        )
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RuleApply {
+    pub company: Company,
+    /// Account holding the lines to categorize, usually suspense.
+    pub account: Account,
+    /// First transaction date to match (inclusive).
+    pub from: Option<Date>,
+    /// Last transaction date to match (inclusive).
+    pub to: Option<Date>,
+    /// Apply only this rule. Defaults to every active rule in priority order.
+    pub rule: Option<Text<RuleId>>,
+    /// Validate the batch and return the matched count, totals and a sample without writing.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Idempotency reference for the batch. Use `on_conflict` "skip" for an exact retry.
+    pub posting_reference: Option<Reference>,
+    pub on_conflict: Option<OnConflictArg>,
+}
+
+impl From<RuleApply> for crate::commands::rule::RuleRequest {
+    fn from(input: RuleApply) -> Self {
+        Self::Apply(
+            input.company.into_inner(),
+            crate::commands::rule::RuleApplication {
+                account: input.account.into_inner(),
+                from: input.from.map(|date| date.into_inner().date()),
+                to: input.to.map(|date| date.into_inner().date()),
+                rule: input.rule.map(Text::into_inner),
+                reference: input.posting_reference.map(Text::into_inner),
+                conflict: input.on_conflict.map(Into::into),
+                dry_run: input.dry_run,
+            },
+        )
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]

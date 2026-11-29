@@ -121,6 +121,8 @@ pub struct ImportedTransaction {
     pub amount: Money,
     pub is_inflow: bool,
     pub(crate) settlement: Option<(crate::db::holds::SettlementLink, NaiveDate)>,
+    /// The categorization rule that chose the contra account.
+    pub rule: Option<crate::db::rules::RuleId>,
 }
 
 /// A transaction skipped due to duplicate reference.
@@ -339,6 +341,7 @@ fn post_one(ctx: &StatementContext<'_>, prepared: &PreparedTransaction) -> Trans
                 amount: prepared.amount(),
                 is_inflow: prepared.is_inflow,
                 settlement: Some((matched.settlement, matched.date)),
+                rule: None,
             });
         }
         Ok(None) => {}
@@ -350,8 +353,8 @@ fn post_one(ctx: &StatementContext<'_>, prepared: &PreparedTransaction) -> Trans
         return outcome;
     }
 
-    let entries = match build_entries(ctx, prepared) {
-        Ok(entries) => entries,
+    let (entries, rule) = match build_entries(ctx, prepared) {
+        Ok(built) => built,
         Err(error) => {
             return TransactionOutcome::Failed(FailedTransaction {
                 date: prepared.date.to_string(),
@@ -370,10 +373,11 @@ fn post_one(ctx: &StatementContext<'_>, prepared: &PreparedTransaction) -> Trans
             amount: prepared.amount(),
             is_inflow: prepared.is_inflow,
             settlement: None,
+            rule: rule.map(|rule| rule.id().clone()),
         });
     }
 
-    insert_transaction(ctx, prepared, &entries)
+    insert_transaction(ctx, prepared, &entries, rule)
 }
 
 /// Resolve a pre-existing duplicate reference into an early [`TransactionOutcome`].
@@ -417,16 +421,28 @@ fn check_conflict(
 }
 
 /// Resolve the contra account and build the balanced double-entry pair.
-fn build_entries(
-    ctx: &StatementContext<'_>,
+///
+/// Also returns the rule that chose the contra account, if any.
+fn build_entries<'a>(
+    ctx: &StatementContext<'a>,
     prepared: &PreparedTransaction,
-) -> Result<Vec<transactions::PostEntryParams>, CliError> {
-    let contra = crate::db::rules::contra_account(
-        ctx.rules,
-        &prepared.description,
-        ctx.account_code,
-        ctx.suspense_code,
-    )?;
+) -> Result<
+    (
+        Vec<transactions::PostEntryParams>,
+        Option<&'a crate::db::rules::Rule>,
+    ),
+    CliError,
+> {
+    let bank_side = if prepared.is_inflow {
+        beankeeper::types::DebitOrCredit::Debit
+    } else {
+        beankeeper::types::DebitOrCredit::Credit
+    };
+    let line =
+        crate::db::rules::LineFacts::bank_line(&prepared.description, bank_side, prepared.amount());
+    let categorized =
+        crate::db::rules::contra_account(ctx.rules, &line, ctx.account_code, ctx.suspense_code)?;
+    let contra = categorized.account;
     // Preserve the bank side and route the contra side through the selected account.
     let (debit_code, credit_code) = if prepared.is_inflow {
         (ctx.account_code, contra)
@@ -436,7 +452,7 @@ fn build_entries(
 
     let amount = prepared.amount_minor;
     let scope = crate::db::companies::Company::bind(ctx.reader, ctx.company.clone())?;
-    Ok(vec![
+    let entries = vec![
         transactions::PostEntryParams {
             account_code: debit_code.to_string(),
             direction: beankeeper::types::DebitOrCredit::Debit,
@@ -451,7 +467,8 @@ fn build_entries(
             memo: None,
             tax_category: accounts::get_account(&scope, credit_code)?.default_tax_category,
         },
-    ])
+    ];
+    Ok((entries, categorized.rule))
 }
 
 /// Persist the validated bank/contra pair through the audited posting path.
@@ -459,6 +476,7 @@ fn insert_transaction(
     ctx: &StatementContext<'_>,
     prepared: &PreparedTransaction,
     entries: &[transactions::PostEntryParams],
+    rule: Option<&crate::db::rules::Rule>,
 ) -> TransactionOutcome {
     let params = transactions::PostTransactionParams {
         company_slug: ctx.company,
@@ -474,7 +492,12 @@ fn insert_transaction(
     };
 
     match Granted::<Post>::with_db(ctx.db, ctx.actor, |grant| {
-        transactions::post_transaction(grant, &params)
+        crate::db::audit::rule_actions::post_categorized(
+            grant,
+            &params,
+            transactions::PostingSource::Storage,
+            rule,
+        )
     }) {
         Ok(transactions::PostResult::Created(id)) => {
             TransactionOutcome::Imported(ImportedTransaction {
@@ -484,6 +507,7 @@ fn insert_transaction(
                 amount: prepared.amount(),
                 is_inflow: prepared.is_inflow,
                 settlement: None,
+                rule: rule.map(|rule| rule.id().clone()),
             })
         }
         Ok(transactions::PostResult::Skipped(_)) => {

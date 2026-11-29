@@ -24,6 +24,7 @@ use super::{
     counterparties, projects,
     recategorize::{self, BatchTag, LineMove, Recategorization, RecategorizeBlock},
     receipts::ReceiptId,
+    rule_actions::{self, CategorizedLine, RuleEffects},
     savepoint::AuditedTx,
 };
 use crate::{
@@ -36,6 +37,7 @@ use crate::{
         ids::{EntryId, TransactionId},
         metadata_filter::MetadataFilter,
         projects::{BillableState, EntryDistribution, ProjectId, SplitInput},
+        rules::{self, Flow, LineFacts, Rule, RuleId},
         transactions::{self, ConflictStrategy, ListTransactionParams, TransactionValueFilter},
     },
     error::CliError,
@@ -168,6 +170,13 @@ pub enum BulkChange {
         #[serde(default)]
         billable: BillableState,
     },
+    /// Move each matched line to the account of the first categorization rule
+    /// that fires for it, and apply that rule's counterparty and project.
+    ApplyRules {
+        /// Apply only this rule. Defaults to every active rule in priority order.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rule: Option<RuleId>,
+    },
 }
 
 /// The kind of a bulk correction, as reported in results.
@@ -180,6 +189,8 @@ pub enum BulkKind {
     Associate,
     /// Entries attributed to a project.
     Attribute,
+    /// Lines categorized by rules.
+    ApplyRules,
 }
 
 impl BulkChange {
@@ -188,7 +199,13 @@ impl BulkChange {
             Self::Recategorize { .. } => BulkKind::Recategorize,
             Self::Associate { .. } => BulkKind::Associate,
             Self::Attribute { .. } => BulkKind::Attribute,
+            Self::ApplyRules { .. } => BulkKind::ApplyRules,
         }
+    }
+
+    /// Whether this change posts journal entries under one batch receipt.
+    const fn posts(&self) -> bool {
+        matches!(self, Self::Recategorize { .. } | Self::ApplyRules { .. })
     }
 }
 
@@ -225,7 +242,7 @@ impl BulkRequest {
                     .into(),
             ));
         }
-        if kind != BulkKind::Recategorize && (reference.is_some() || conflict.is_some()) {
+        if !change.posts() && (reference.is_some() || conflict.is_some()) {
             return Err(CliError::Validation(
                 "reference and on_conflict apply only to bulk recategorization".into(),
             ));
@@ -246,7 +263,7 @@ impl BulkRequest {
 
     /// Whether this request posts journal entries and uses the posting policy.
     pub(crate) const fn posts(&self) -> bool {
-        matches!(self.change, BulkChange::Recategorize { .. })
+        self.change.posts()
     }
 
     /// Whether two requests ask for the same change, ignoring the retry strategy.
@@ -339,7 +356,7 @@ impl BulkRequest {
         if let Some(recorded) = self.existing(company)? {
             return Ok(recorded);
         }
-        let lines = self.select(company)?;
+        let mut lines = self.select(company)?;
         let results = match &self.change {
             BulkChange::Recategorize {
                 to_account,
@@ -391,8 +408,63 @@ impl BulkRequest {
                     attribute(tx, actor, company, line, &target)
                 })
                 .collect::<Result<_, CliError>>()?,
+            BulkChange::ApplyRules { rule } => {
+                let active = match rule {
+                    Some(id) => vec![rules::get_active_rule(company, id)?],
+                    None => rules::list_active_rules(company)?,
+                };
+                let (fired, results) = self.apply_rules(tx, actor, company, &lines, &active)?;
+                lines = fired;
+                results
+            }
         };
         Ok(BulkOutcome::new(self.kind(), &lines, results, false))
+    }
+
+    /// Categorize each line with the first rule that fires for it.
+    ///
+    /// Lines no rule fires for, and lines already on the rule's account, are
+    /// left out. Every moved line shares one batch receipt.
+    fn apply_rules(
+        &self,
+        tx: &AuditedTx<'_>,
+        actor: &Actor,
+        company: &Company<'_>,
+        lines: &[MatchedLine],
+        active: &[Rule],
+    ) -> Result<(Vec<MatchedLine>, Vec<LineResult>), CliError> {
+        let mut fired = Vec::new();
+        let mut chosen = Vec::new();
+        for line in lines {
+            if let Some(rule) = firing_rule(company, line, active)? {
+                let mut line = line.clone();
+                line.rule = Some(rule.id().clone());
+                fired.push(line);
+                chosen.push(rule);
+            }
+        }
+        let change = |position: usize, line: &MatchedLine| LineMove {
+            to_account: chosen[position].account_code().clone(),
+            date: None,
+            tax_category: None,
+            description: None,
+            reference: self.member_reference(position, line),
+        };
+        let mut results = self.recategorize(tx, actor, company, &fired, change)?;
+        for ((line, rule), result) in fired.iter().zip(&chosen).zip(&mut results) {
+            let (Some(posting), Some(entry)) = (result.posting_id, line.entry.as_ref()) else {
+                return Err(CliError::Database(
+                    "a categorized line was moved without its posting".into(),
+                ));
+            };
+            let categorized = CategorizedLine {
+                transaction: line.transaction_id,
+                posting,
+                direction: entry.direction,
+            };
+            result.effects = rule_actions::apply(tx, actor, company, &categorized, rule)?;
+        }
+        Ok((fired, results))
     }
 
     /// Validate the batch as a dry run and summarize what it would change.
@@ -460,6 +532,7 @@ impl BulkRequest {
                     posting_id: Some(applied.posting()),
                     receipt_id: Some(applied.receipt()),
                     skipped: false,
+                    effects: RuleEffects::default(),
                 })
             })
             .collect()
@@ -493,6 +566,7 @@ impl BulkRequest {
                 posting_id: Some(applied.posting()),
                 receipt_id: Some(applied.receipt()),
                 skipped: true,
+                effects: RuleEffects::default(),
             });
         }
         Ok(Some(BulkOutcome::new(self.kind(), &lines, results, true)))
@@ -515,6 +589,57 @@ impl<'a> From<&'a BulkRequest> for BatchIntent<'a> {
             reference: request.reference.as_ref(),
         }
     }
+}
+
+/// The first rule that fires for a posted line and would change its account.
+///
+/// The line's direction is read from the categorized side, so a credit to
+/// suspense is an inflow. A transaction linked to a counterparty uses that link.
+///
+/// # Errors
+/// Rejects a rule whose account is already on another line of the
+/// transaction, which would post the transaction against itself.
+fn firing_rule<'a>(
+    company: &Company<'_>,
+    line: &MatchedLine,
+    active: &'a [Rule],
+) -> Result<Option<&'a Rule>, CliError> {
+    let Some(entry) = &line.entry else {
+        return Ok(None);
+    };
+    let linked = rule_actions::linked_counterparty(company, line.transaction_id)?;
+    let facts = LineFacts {
+        description: &line.description,
+        direction: Some(Flow::of_contra(entry.direction)),
+        amount: Some(line.money()),
+        counterparty: linked.as_ref(),
+    };
+    let Some(rule) = rules::matching_rule(active, &facts) else {
+        return Ok(None);
+    };
+    if rule.account_code() == &entry.account {
+        return Ok(None);
+    }
+    let elsewhere: bool = company.read().query_row(
+        "SELECT EXISTS(SELECT 1 FROM entries WHERE company_slug = ?1 AND transaction_id = ?2
+           AND id <> ?3 AND account_code = ?4)",
+        params![
+            company.slug(),
+            line.transaction_id,
+            entry.entry_id,
+            rule.account_code().as_str()
+        ],
+        |row| row.get(0),
+    )?;
+    if elsewhere {
+        return Err(CliError::Validation(format!(
+            "rule {} selects account '{}', which is already on transaction {}; select a different contra account",
+            rule.id(),
+            rule.account_code(),
+            line.transaction_id
+        )));
+    }
+    Ok(Some(rule))
 }
 
 /// The project, date and billing state of an attribution.
@@ -612,6 +737,9 @@ pub struct MatchedLine {
     pub amount: PositiveMinorUnits,
     /// Transaction currency.
     pub currency: Currency,
+    /// The categorization rule that fired for this line, when rules were applied.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rule: Option<RuleId>,
 }
 
 impl MatchedLine {
@@ -633,6 +761,7 @@ impl MatchedLine {
             currency: row.get(3)?,
             amount: row.get(4)?,
             entry,
+            rule: None,
         })
     }
 
@@ -654,6 +783,7 @@ impl MatchedLine {
             }),
             amount,
             currency,
+            rule: None,
         })
     }
 
@@ -679,6 +809,9 @@ struct LineResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     receipt_id: Option<ReceiptId>,
     skipped: bool,
+    /// Receipts of a fired rule's counterparty and project actions.
+    #[serde(flatten)]
+    effects: RuleEffects,
 }
 
 impl LineResult {
@@ -687,6 +820,10 @@ impl LineResult {
             posting_id: None,
             receipt_id,
             skipped: receipt_id.is_none(),
+            effects: RuleEffects {
+                counterparty_receipt_id: None,
+                project_receipt_id: None,
+            },
         }
     }
 }
@@ -739,7 +876,7 @@ impl BulkOutcome {
         }
         let changed = results.iter().filter(|result| !result.skipped).count();
         // Only recategorized lines share one receipt that undoes the batch.
-        let receipt_id = (kind == BulkKind::Recategorize)
+        let receipt_id = matches!(kind, BulkKind::Recategorize | BulkKind::ApplyRules)
             .then(|| results.first().and_then(|result| result.receipt_id))
             .flatten();
         let lines: Vec<_> = lines
@@ -788,7 +925,7 @@ impl BulkOutcome {
     fn describe(&self) -> String {
         let noun = match self.action {
             BulkKind::Associate => "transaction",
-            BulkKind::Recategorize | BulkKind::Attribute => "line",
+            BulkKind::Recategorize | BulkKind::Attribute | BulkKind::ApplyRules => "line",
         };
         let plural = if self.matched == 1 { "" } else { "s" };
         let totals = self
@@ -806,6 +943,7 @@ impl BulkOutcome {
             BulkKind::Recategorize => "recategorize",
             BulkKind::Associate => "link",
             BulkKind::Attribute => "attribute",
+            BulkKind::ApplyRules => "categorize",
         };
         if self.dry_run {
             format!(
@@ -891,6 +1029,7 @@ mod tests {
             }),
             amount: amount.try_into()?,
             currency: Currency::default(),
+            rule: None,
         })
     }
 
@@ -970,6 +1109,7 @@ mod tests {
                     posting_id: Some(line.transaction_id),
                     receipt_id: Some(receipt(7)?),
                     skipped: false,
+                    effects: RuleEffects::default(),
                 })
             })
             .collect::<Result<Vec<_>, CliError>>()?;

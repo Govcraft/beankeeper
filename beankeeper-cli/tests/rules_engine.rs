@@ -233,12 +233,15 @@ fn matching_is_literal_lowercase_and_uses_priority_then_id() -> TestResult {
     assert_eq!(i32::from(rules[0].priority()), 10);
     assert!(rules[0].id().to_string() < rules[1].id().to_string());
     assert_eq!(
-        rules::matching_rule(&rules, "COFFEE shop").map(rules::Rule::id),
+        rules::matching_rule(&rules, &rules::LineFacts::description("COFFEE shop"))
+            .map(rules::Rule::id),
         Some(rules[0].id())
     );
-    assert!(rules::matching_rule(&rules, "café 100X").is_none());
-    assert!(rules::matching_rule(&rules, "CAFÉ 10%_ receipt").is_some());
-    assert!(rules::matching_rule(&rules, "unmatched").is_none());
+    assert!(rules::matching_rule(&rules, &rules::LineFacts::description("café 100X")).is_none());
+    assert!(
+        rules::matching_rule(&rules, &rules::LineFacts::description("CAFÉ 10%_ receipt")).is_some()
+    );
+    assert!(rules::matching_rule(&rules, &rules::LineFacts::description("unmatched")).is_none());
     assert!("".parse::<rules::DescriptionPattern>().is_err());
     assert!(
         "account_01h455vb4pex5vsknk084sn02q"
@@ -695,5 +698,225 @@ fn standing_setting_revisions_roll_back_when_the_audit_insert_fails() -> TestRes
         InformPreference::default()
     );
     audit::verify_hash_chain(db.read())?;
+    Ok(())
+}
+
+impl Ledger {
+    fn run(&self, args: &[&str]) -> Result<Value, Box<dyn Error>> {
+        data(&self.command("acme")?.args(args).output()?)
+    }
+
+    fn rule_id(&self, args: &[&str]) -> Result<String, Box<dyn Error>> {
+        let created = self.run(&[&["rule", "create"][..], args].concat())?;
+        Ok(created[0]["id"]
+            .as_str()
+            .ok_or("missing rule ID")?
+            .to_owned())
+    }
+
+    fn contra(&self, description: &str) -> Result<String, Box<dyn Error>> {
+        let db = Db::open_existing(&self.path, None)?;
+        Ok(db.read().query_row(
+            "SELECT e.account_code FROM entries e JOIN transactions t
+               ON t.company_slug = e.company_slug AND t.id = e.transaction_id
+             WHERE t.company_slug = 'acme' AND t.description = ?1 AND e.account_code != '1000'
+             ORDER BY t.id, e.id LIMIT 1",
+            [description],
+            |row| row.get(0),
+        )?)
+    }
+}
+
+#[test]
+fn direction_and_amount_conditions_route_lines_and_imports_report_the_rule() -> TestResult {
+    let ledger = Ledger::new()?;
+    ledger.run(&["account", "create", "6000", "Large", "--type", "expense"])?;
+    let charge = ledger.rule_id(&[
+        "--contains",
+        "acme store",
+        "--direction",
+        "outflow",
+        "--account",
+        "5000",
+    ])?;
+    let refund = ledger.rule_id(&[
+        "--contains",
+        "acme store",
+        "--direction",
+        "inflow",
+        "--account",
+        "4000",
+    ])?;
+    let large = ledger.rule_id(&[
+        "--direction",
+        "outflow",
+        "--amount-gt",
+        "100",
+        "--account",
+        "6000",
+        "--priority",
+        "5",
+    ])?;
+    let csv = "date,description,amount\n2026-03-15,ACME STORE,-12.00\n2026-03-16,Acme Store refund,8.00\n2026-03-17,Acme Store bulk,-150.00\n2026-03-18,Unmatched,-5\n";
+    let imported = data(&ledger.import("acme", "bank.csv", csv, BANK)?)?;
+    assert_eq!(imported["imported"], 4);
+    let rules: Vec<_> = imported["transactions"]
+        .as_array()
+        .ok_or("missing transactions")?
+        .iter()
+        .map(|line| line.get("rule").cloned())
+        .collect();
+    assert_eq!(
+        rules,
+        vec![
+            Some(json!(charge)),
+            Some(json!(refund)),
+            Some(json!(large)),
+            None
+        ]
+    );
+    assert_eq!(ledger.contra("ACME STORE")?, "5000");
+    assert_eq!(ledger.contra("Acme Store refund")?, "4000");
+    assert_eq!(ledger.contra("Acme Store bulk")?, "6000");
+    assert_eq!(ledger.contra("Unmatched")?, "9000");
+
+    let probe = ledger.run(&[
+        "rule",
+        "match",
+        "--description",
+        "ACME STORE",
+        "--direction",
+        "inflow",
+        "--amount",
+        "3",
+    ])?;
+    assert_eq!(probe["rule"]["id"], json!(refund));
+    let bare = ledger.run(&["rule", "match", "--description", "ACME STORE"])?;
+    assert_eq!(bare, json!({"outcome":"no_match"}));
+    let db = Db::open_existing(&ledger.path, None)?;
+    audit::verify_hash_chain(db.read())?;
+    Ok(())
+}
+
+#[test]
+fn rule_actions_apply_at_import_and_to_posted_lines_with_retries() -> TestResult {
+    let ledger = Ledger::new()?;
+    let party = ledger.run(&[
+        "counterparty",
+        "create",
+        "--name",
+        "Clearwater",
+        "--role",
+        "customer",
+        "--payment-terms",
+        "30",
+    ])?["party"]["id"]
+        .as_str()
+        .ok_or("missing party")?
+        .to_owned();
+    let terms = json!({"code":"oak","name":"Oak","customer":party,"currency":"USD"});
+    let project =
+        ledger.run(&["project", "create", "--terms", &terms.to_string()])?["project"]["id"]
+            .as_str()
+            .ok_or("missing project")?
+            .to_owned();
+    let csv = "date,description,amount\n2026-03-15,Clearwater invoice 1,250\n2026-03-16,CLEARWATER invoice 2,100\n2026-03-17,Coffee,-4\n";
+    assert_eq!(
+        data(&ledger.import("acme", "bank.csv", csv, BANK)?)?["imported"],
+        3
+    );
+    let rule = ledger.rule_id(&[
+        "--counterparty",
+        &party,
+        "--direction",
+        "inflow",
+        "--account",
+        "4000",
+        "--set-counterparty",
+        &party,
+        "--set-project",
+        &project,
+    ])?;
+    let transactions = ledger.count("transactions")?;
+
+    let preview = ledger.run(&["rule", "apply", "--account", "9000", "--dry-run"])?;
+    assert_eq!(preview["matched"], 2);
+    assert_eq!(preview["lines"][0]["rule"], json!(rule));
+    assert_eq!(ledger.count("transactions")?, transactions);
+
+    let applied = ledger.run(&[
+        "rule",
+        "apply",
+        "--account",
+        "9000",
+        "--from",
+        "2026-03-01",
+        "--to",
+        "2026-03-31",
+        "--posting-reference",
+        "RULES-Q1",
+    ])?;
+    assert_eq!(applied["changed"], 2);
+    assert!(applied["lines"][1]["counterparty_receipt_id"].is_number());
+    assert!(applied["lines"][1]["project_receipt_id"].is_number());
+    assert_eq!(ledger.count("transaction_counterparties")?, 2);
+    let report = || {
+        ledger.run(&[
+            "project",
+            "report",
+            "--month",
+            "2026-03",
+            "--currency",
+            "USD",
+        ])
+    };
+    assert_eq!(report()?["projects"][0]["revenue_minor"], 35_000);
+    let replay = ledger.run(&[
+        "rule",
+        "apply",
+        "--account",
+        "9000",
+        "--from",
+        "2026-03-01",
+        "--to",
+        "2026-03-31",
+        "--posting-reference",
+        "RULES-Q1",
+        "--on-conflict",
+        "skip",
+    ])?;
+    assert_eq!(replay["receipt_id"], applied["receipt_id"]);
+
+    // New imports carry the rule's counterparty and project too.
+    let later = data(&ledger.import(
+        "acme",
+        "later.csv",
+        "date,description,amount\n2026-03-20,Clearwater retainer,50\n",
+        BANK,
+    )?)?;
+    assert_eq!(later["transactions"][0]["rule"], json!(rule));
+    assert_eq!(ledger.contra("Clearwater retainer")?, "4000");
+    assert_eq!(ledger.count("transaction_counterparties")?, 3);
+    assert_eq!(report()?["projects"][0]["revenue_minor"], 40_000);
+    let db = Db::open_existing(&ledger.path, None)?;
+    audit::verify_hash_chain(db.read())?;
+    Ok(())
+}
+
+#[test]
+fn rule_apply_rejects_a_rule_whose_account_is_already_on_the_transaction() -> TestResult {
+    let ledger = Ledger::new()?;
+    let csv = "date,description,amount\n2026-03-15,Coffee,-4\n";
+    data(&ledger.import("acme", "bank.csv", csv, BANK)?)?;
+    ledger.rule_id(&["--contains", "coffee", "--account", "1000"])?;
+    let transactions = ledger.count("transactions")?;
+    let output = ledger
+        .command("acme")?
+        .args(["rule", "apply", "--account", "9000"])
+        .output()?;
+    assert!(!output.status.success());
+    let wire: Value = serde_json::from_slice(&output.stderr)?;
+    assert_eq!(wire["error"]["code"], "VALIDATION", "{wire}");
+    assert_eq!(ledger.count("transactions")?, transactions);
     Ok(())
 }

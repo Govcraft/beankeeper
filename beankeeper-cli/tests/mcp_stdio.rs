@@ -26,6 +26,8 @@ mod forecast_links;
 mod group_reports;
 #[path = "mcp_stdio/projects.rs"]
 mod projects;
+#[path = "mcp_stdio/rule_apply.rs"]
+mod rule_apply;
 
 #[path = "support/legacy_schema.rs"]
 mod legacy_schema;
@@ -963,6 +965,7 @@ const LEDGER_TOOLS: &[&str] = &[
     "rule_match",
     "rule_create",
     "rule_amend",
+    "rule_apply",
     "rule_undo",
     "rule_delete",
     "bookkeeping_policy_show",
@@ -1785,6 +1788,7 @@ fn read_only_router_omits_writes_and_rejects_direct_write_calls() -> TestResult 
         "ledger_setup_statement_commit",
         "rule_create",
         "rule_amend",
+        "rule_apply",
         "rule_undo",
         "rule_delete",
         "bookkeeping_policy_set",
