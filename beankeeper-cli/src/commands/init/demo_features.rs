@@ -1,216 +1,219 @@
-//! Fixed Q1 2025 examples for the demo walkthrough, using audited domain APIs.
+//! Feature examples for the demo walkthrough, dated from the anchor and
+//! requested through the demo sink.
+//!
+//! Examples that year-to-date tax reports total (gross receipts, contractor
+//! payments, tax-mapped supplies and the first loan payment) fall in the
+//! anchor's month, so their totals are the same whichever day of the year the
+//! demo is generated on, including 1 January.
 
 use beankeeper::core::Frequency;
 use beankeeper::core::investments::PositiveQuantity;
 use beankeeper::loan::{AnnualRate, LoanTerm, LoanTerms};
-use beankeeper::types::{Amount, Currency, Money, NonNegativeMoney, PositiveMoney};
-use chrono::NaiveDate;
+use beankeeper::types::{AccountType, Amount, Currency, Money, NonNegativeMoney, PositiveMoney};
+use chrono::{Datelike, Months};
 
-use super::{cr, cr_tax, dr, dr_tax, post, post_with_metadata, seed_company_accounts};
-use crate::db::{self, Actor, Db, audit, investments, rules, schedules};
+use super::sink::{Clearing, DemoSink, Feature};
+use super::{
+    cr, cr_tax, demo_amount, dr, dr_tax, post, post_with_metadata, seed_company_accounts, slug,
+};
+use crate::db::{companies::CompanySlug, investments, schedules};
+use crate::demo::DemoAnchor;
 use crate::error::CliError;
-use crate::identity::{Budget, Granted, Post, Reconcile};
 
-pub(super) fn seed(db: &Db, actor: &Actor) -> Result<(), CliError> {
+/// Journal reference of the settlement example's charge, linked by `applies_to`.
+const SETTLEMENT_CHARGE: &str = "AC-SETTLE-CHARGE-1";
+/// Statement that cleared the settlement example.
+const SETTLEMENT_STATEMENT: &str = "DEMO-SETTLEMENT-1";
+/// The budgeted account. This month's supplies are posted, so the budget shows actuals.
+pub(super) const BUDGET_ACCOUNT: &str = "5200";
+
+pub(super) fn seed<S: DemoSink>(sink: &S, anchor: DemoAnchor) -> Result<(), CliError> {
+    let consulting = slug("acme-consulting")?;
+    let personal = slug("personal")?;
     seed_company_accounts(
-        db,
-        actor,
-        "acme-consulting",
+        sink,
+        &consulting,
         &[
-            (
-                "1150",
-                "Settlement Receivables",
-                beankeeper::types::AccountType::Asset,
-                None,
-            ),
-            (
-                "2100",
-                "Business Loan",
-                beankeeper::types::AccountType::Liability,
-                None,
-            ),
+            ("1150", "Settlement Receivables", AccountType::Asset, None),
+            ("2100", "Business Loan", AccountType::Liability, None),
             (
                 "5400",
                 "Loan Interest",
-                beankeeper::types::AccountType::Expense,
+                AccountType::Expense,
                 Some("sched-c:16c"),
             ),
             (
                 "5500",
                 "Contract Labor",
-                beankeeper::types::AccountType::Expense,
+                AccountType::Expense,
                 Some("sched-c:11"),
             ),
         ],
     )?;
     seed_company_accounts(
-        db,
-        actor,
-        "personal",
-        &[(
-            "1200",
-            "Brokerage Investments",
-            beankeeper::types::AccountType::Asset,
-            None,
-        )],
+        sink,
+        &personal,
+        &[("1200", "Brokerage Investments", AccountType::Asset, None)],
     )?;
-    seed_automation(db, actor)?;
-    seed_tax_payments(db, actor)?;
-    seed_investments(db, actor)?;
-    seed_loan(db, actor)?;
-    seed_settlement(db, actor)
+    seed_automation(sink, &consulting, anchor)?;
+    seed_tax_payments(sink, &consulting, anchor)?;
+    seed_investments(sink, &personal, anchor)?;
+    seed_loan(sink, &consulting, anchor)?;
+    seed_settlement(sink, &consulting, anchor)
 }
 
-fn date(value: &str) -> Result<NaiveDate, CliError> {
-    value
-        .parse()
-        .map_err(|error| CliError::Validation(format!("invalid demo date {value}: {error}")))
-}
-
-fn seed_automation(db: &Db, actor: &Actor) -> Result<(), CliError> {
-    Granted::<Budget>::with_db(db, actor, |grant| {
-        audit::set_annual_budget(
-            grant,
-            &db::SetAnnualBudgetParams {
-                company_slug: &"acme-consulting".parse()?,
-                account_code: "5000",
-                currency: Currency::USD,
-                year: 2025,
-                annual_amount: 3_000_000,
-                notes: Some("Office rent: $2,500 per month"),
-            },
-        )
-    })?;
-    Granted::<Post>::with_db(db, actor, |grant| {
-        rules::create_rule(
-            grant,
-            &"acme-consulting".parse()?,
+fn seed_automation<S: DemoSink>(
+    sink: &S,
+    company: &CompanySlug,
+    anchor: DemoAnchor,
+) -> Result<(), CliError> {
+    sink.feature(
+        company,
+        Feature::Budget {
+            account: BUDGET_ACCOUNT,
+            currency: Currency::USD,
+            year: anchor.date().year(),
+            annual_minor: 360_000,
+            notes: Some("Office supplies: $300 per month"),
+        },
+    )?;
+    sink.feature(
+        company,
+        Feature::Rule(
             (
                 "office supplies".parse()?,
-                "5200".parse().map_err(beankeeper::error::BeanError::from)?,
+                BUDGET_ACCOUNT
+                    .parse()
+                    .map_err(beankeeper::error::BeanError::from)?,
                 Some(10.into()),
             )
                 .into(),
-        )
-    })?;
-    // Pending templates are separate from postings. Preview March explicitly.
-    Granted::<Post>::with_db(db, actor, |grant| {
-        schedules::create_schedule(
-            grant,
-            &"acme-consulting".parse()?,
-            &schedules::CreateScheduleParams {
-                description: "Monthly office rent".into(),
-                currency: Currency::USD,
-                start_date: date("2025-03-05")?,
-                frequency: Frequency::Monthly,
-                end_date: Some(date("2025-12-05")?),
-                entries: vec![dr_tax("5000", 250_000, "sched-c:20b"), cr("1000", 250_000)],
-                metadata: None,
-            },
-        )
-    })?;
-    Ok(())
+        ),
+    )?;
+    // Pending templates are separate from postings. This month's rent is the
+    // first occurrence, so a dry run through today previews exactly one.
+    let start = anchor.month_day(0, 5);
+    sink.feature(
+        company,
+        Feature::Schedule(schedules::CreateScheduleParams {
+            description: "Monthly office rent".into(),
+            currency: Currency::USD,
+            start_date: start,
+            frequency: Frequency::Monthly,
+            end_date: start.checked_add_months(Months::new(9)),
+            entries: vec![dr_tax("5000", 250_000, "sched-c:20b"), cr("1000", 250_000)],
+            metadata: None,
+        }),
+    )
 }
 
-fn seed_tax_payments(db: &Db, actor: &Actor) -> Result<(), CliError> {
-    for (reference, date, amount) in [
-        ("AC-CONTRACT-001", "2025-01-24", 90_000),
-        ("AC-CONTRACT-002", "2025-02-24", 60_000),
+fn seed_tax_payments<S: DemoSink>(
+    sink: &S,
+    company: &CompanySlug,
+    anchor: DemoAnchor,
+) -> Result<(), CliError> {
+    use crate::db::counterparties::CounterpartyRole;
+
+    let studio = sink.party(
+        company,
+        "Example Design Studio (fictional)",
+        CounterpartyRole::Vendor,
+        0,
+    )?;
+    for (reference, day, amount) in [
+        ("AC-CONTRACT-001", 2, 90_000),
+        ("AC-CONTRACT-002", 4, 60_000),
     ] {
-        post_with_metadata(
-            (db, actor),
-            "acme-consulting",
+        let id = post_with_metadata(
+            sink,
+            company,
             (
                 "Contractor payment - Example Design Studio (fictional)",
-                date,
+                anchor.month_day(0, day),
             ),
             &[dr_tax("5500", amount, "sched-c:11"), cr("1000", amount)],
             (reference, None),
             Some(r#"{"payee":"Example Design Studio (fictional)"}"#),
         )?;
+        sink.associate(company, &studio, id)?;
     }
     post(
-        (db, actor),
-        "acme-consulting",
-        "Quarterly office supplies",
-        "2025-03-03",
+        sink,
+        company,
+        ("Quarterly office supplies", anchor.month_day(0, 3)),
         &[dr_tax("5200", 12_000, "sched-c:22"), cr("1000", 12_000)],
         ("AC-SUPPLIES-003", None),
     )?;
     Ok(())
 }
 
-fn seed_investments(db: &Db, actor: &Actor) -> Result<(), CliError> {
-    Granted::<Post>::with_db(db, actor, |grant| {
-        investments::create_security(
-            grant,
-            &"personal".parse()?,
-            &investments::SecurityParams {
-                symbol: "DEMO".parse()?,
-                name: "Fictional Demo Fund".parse()?,
-                currency: Currency::USD,
-            },
-        )
-    })?;
-    for (reference, acquired, quantity, cost) in [
-        ("PR-BUY-001", "2025-01-10", "10", 100_000),
-        ("PR-BUY-002", "2025-02-10", "5", 60_000),
+fn seed_investments<S: DemoSink>(
+    sink: &S,
+    company: &CompanySlug,
+    anchor: DemoAnchor,
+) -> Result<(), CliError> {
+    let quantity = |value: &str| {
+        value
+            .parse::<PositiveQuantity>()
+            .map_err(|error| CliError::Bean(error.into()))
+    };
+    sink.feature(
+        company,
+        Feature::Security(investments::SecurityParams {
+            symbol: "DEMO".parse()?,
+            name: "Fictional Demo Fund".parse()?,
+            currency: Currency::USD,
+        }),
+    )?;
+    for (reference, months_back, shares, cost) in [
+        ("PR-BUY-001", 2, "10", 100_000),
+        ("PR-BUY-002", 1, "5", 60_000),
     ] {
-        Granted::<Post>::with_db(db, actor, |grant| {
-            investments::buy(
-                grant,
-                &"personal".parse()?,
-                &investments::BuyParams {
-                    symbol: "DEMO".into(),
-                    quantity: quantity
-                        .parse::<PositiveQuantity>()
-                        .map_err(|error| CliError::Bean(error.into()))?,
-                    cost: PositiveMoney::new(Money::usd(cost))
-                        .map_err(|error| CliError::Bean(error.into()))?,
-                    date: date(acquired)?,
-                    asset: "1200".into(),
-                    cash: "1100".into(),
-                    reference: Some(reference.into()),
-                },
-            )
-        })?;
-    }
-    Granted::<Post>::with_db(db, actor, |grant| {
-        investments::sell(
-            grant,
-            &"personal".parse()?,
-            &investments::SellParams {
+        sink.feature(
+            company,
+            Feature::Buy(investments::BuyParams {
                 symbol: "DEMO".into(),
-                quantity: "4"
-                    .parse::<PositiveQuantity>()
+                quantity: quantity(shares)?,
+                cost: PositiveMoney::new(Money::usd(cost))
                     .map_err(|error| CliError::Bean(error.into()))?,
-                proceeds: NonNegativeMoney::new(Money::usd(52_000))
-                    .map_err(|error| CliError::Bean(error.into()))?,
-                date: date("2025-03-10")?,
+                date: anchor.month_day(months_back, 10),
                 asset: "1200".into(),
                 cash: "1100".into(),
-                gain: "4100".into(),
-                selection: investments::LotSelection::Fifo,
-                reference: Some("PR-SELL-001".into()),
-            },
-        )
-    })?;
-    Granted::<Post>::with_db(db, actor, |grant| {
-        investments::record_price(
-            grant,
-            &"personal".parse()?,
-            &investments::PriceParams {
-                symbol: "DEMO".into(),
-                date: date("2025-03-31")?,
-                price: NonNegativeMoney::new(Money::usd(13_000))
-                    .map_err(|error| CliError::Bean(error.into()))?,
-            },
-        )
-    })?;
-    Ok(())
+                reference: Some(reference.into()),
+            }),
+        )?;
+    }
+    sink.feature(
+        company,
+        Feature::Sell(investments::SellParams {
+            symbol: "DEMO".into(),
+            quantity: quantity("4")?,
+            proceeds: NonNegativeMoney::new(Money::usd(52_000))
+                .map_err(|error| CliError::Bean(error.into()))?,
+            date: anchor.month_day(0, 10),
+            asset: "1200".into(),
+            cash: "1100".into(),
+            gain: "4100".into(),
+            selection: investments::LotSelection::Fifo,
+            reference: Some("PR-SELL-001".into()),
+        }),
+    )?;
+    sink.feature(
+        company,
+        Feature::Price(investments::PriceParams {
+            symbol: "DEMO".into(),
+            date: anchor.date(),
+            price: NonNegativeMoney::new(Money::usd(13_000))
+                .map_err(|error| CliError::Bean(error.into()))?,
+        }),
+    )
 }
 
-fn seed_loan(db: &Db, actor: &Actor) -> Result<(), CliError> {
+fn seed_loan<S: DemoSink>(
+    sink: &S,
+    company: &CompanySlug,
+    anchor: DemoAnchor,
+) -> Result<(), CliError> {
     // Loans are stateless: store the funding and first calculated payment,
     // then show the original terms in the walkthrough's loan schedule command.
     let terms = LoanTerms::new(
@@ -232,18 +235,19 @@ fn seed_loan(db: &Db, actor: &Actor) -> Result<(), CliError> {
             .map_err(|error| CliError::Validation(format!("invalid demo loan amount: {error}")))
     };
     post(
-        (db, actor),
-        "acme-consulting",
-        "Business loan funding: $12,000 at 6% for 12 months",
-        "2025-01-01",
+        sink,
+        company,
+        (
+            "Business loan funding: $12,000 at 6% for 12 months",
+            anchor.month_day(1, 1),
+        ),
         &[dr("1000", 1_200_000), cr("2100", 1_200_000)],
         ("AC-LOAN-FUNDING", None),
     )?;
     post(
-        (db, actor),
-        "acme-consulting",
-        "Business loan payment 1",
-        "2025-02-01",
+        sink,
+        company,
+        ("Business loan payment 1", anchor.month_day(0, 1)),
         &[
             dr("2100", minor(first.principal)?),
             dr_tax("5400", minor(first.interest)?, "sched-c:16c"),
@@ -254,44 +258,49 @@ fn seed_loan(db: &Db, actor: &Actor) -> Result<(), CliError> {
     Ok(())
 }
 
-fn seed_settlement(db: &Db, actor: &Actor) -> Result<(), CliError> {
+/// A journal-level charge and short payment for the account aging and
+/// settlement reports. Typed invoices are the way to record customer billing;
+/// this example shows `applies_to` linking for journals that are not documents.
+/// The charge is 30 days old, so it can fall in the previous calendar year; it
+/// carries the free-form `income` tag rather than a Schedule C line.
+fn seed_settlement<S: DemoSink>(
+    sink: &S,
+    company: &CompanySlug,
+    anchor: DemoAnchor,
+) -> Result<(), CliError> {
     let charge = post(
-        (db, actor),
-        "acme-consulting",
-        "Settlement example - client invoice",
-        "2025-03-01",
-        &[dr("1150", 180_000), cr_tax("4000", 180_000, "sched-c:1")],
-        ("AC-SETTLE-INVOICE", None),
+        sink,
+        company,
+        (
+            "Settlement example - journal charge",
+            anchor.days_before(30),
+        ),
+        &[dr("1150", 180_000), cr_tax("4000", 180_000, "income")],
+        (SETTLEMENT_CHARGE, None),
     )?;
+    let metadata = serde_json::json!({ "applies_to": SETTLEMENT_CHARGE }).to_string();
     let payment = post_with_metadata(
-        (db, actor),
-        "acme-consulting",
-        ("Settlement example - partial payment", "2025-03-25"),
+        sink,
+        company,
+        (
+            "Settlement example - partial payment",
+            anchor.days_before(6),
+        ),
         &[dr("1000", 162_000), cr("1150", 162_000)],
-        ("AC-SETTLE-PAYMENT", None),
-        Some(r#"{"applies_to":"AC-SETTLE-INVOICE"}"#),
+        ("AC-SETTLE-PAYMENT-1", None),
+        Some(&metadata),
     )?;
     for id in [charge, payment] {
-        let (_, entries) = db::get_transaction(
-            &crate::db::companies::Company::bind(db.read(), "acme-consulting".parse()?)?,
+        sink.clear(
+            company,
             id,
+            &Clearing {
+                account: "1150",
+                amount: demo_amount(162_000),
+                date: anchor.date(),
+                statement: SETTLEMENT_STATEMENT,
+            },
         )?;
-        for entry in entries.iter().filter(|entry| entry.account_code == "1150") {
-            Granted::<Reconcile>::with_db(db, actor, |grant| {
-                audit::clear_entry(
-                    grant,
-                    &audit::ClearRequest {
-                        company_slug: &"acme-consulting".parse()?,
-                        transaction_id: id,
-                        entry_id: entry.id,
-                        amount: Some(162_000_i64.try_into()?),
-                        date: date("2025-03-31")?,
-                        statement: Some("DEMO-2025-03"),
-                        status: db::clearings::ClearingStatus::Cleared,
-                    },
-                )
-            })?;
-        }
     }
     Ok(())
 }

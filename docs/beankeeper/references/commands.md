@@ -26,13 +26,20 @@ bk init                          # Create beankeeper.db in current directory
 bk init --encrypt                # Create with passphrase encryption
 bk init --path /data/books.db    # Create at specific path
 bk init --demo                   # Populate with sample multi-company data
+bk init --demo --as-of 2027-01-01  # Sample data ending on a chosen date
 bk init --force                  # Overwrite existing database
 ```
 
-`init --demo` creates three companies with fixed Q1 2025 data, including budgets,
-a rule, a pending rent schedule, investment lots, tax tags and payee metadata,
-a funded loan with its first payment, and a short-pay settlement. Use explicit
-2025 report dates; see the README Demo Mode walkthrough.
+`init --demo` creates three companies dated over the current month and the two
+months before it, so this-month, prior-month and year-to-date reports work
+without date filters. It includes fictional customers and vendors, typed
+invoices (paid, overdue, partly paid and not yet due) and bills settled with
+`document allocate`, an office-supplies budget, a rule, a pending rent schedule,
+investment lots, tagged journals for the tax reports (documents carry no tax
+category) and payee metadata, a funded loan with its first payment, and a
+short-pay settlement linked by `applies_to`. No demo posting is dated after the
+day it was created, or after the `--as-of` date. See the README Demo Mode
+walkthrough.
 
 ### Backup and restore
 

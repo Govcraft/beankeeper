@@ -908,11 +908,14 @@ Create sample books for three companies and explore the walkthrough below:
 bk init --demo
 ```
 
-The demo uses fixed dates in **January through March 2025**, USD amounts, and
-fictional counterparties and securities. Use the explicit dates below: reports
-that default to the current year can be empty after 2025. Generated IDs and audit
-timestamps vary between runs; the sample dates, amounts, and report totals stay
-the same.
+The demo is dated over the current month and the two months before it, so
+reports that default to this month or the year to date show figures, and last
+month is there to compare against. No sample posting is dated after the day you
+create the demo. Add `--as-of YYYY-MM-DD` to end the books on another date
+instead; the same date always produces the same books. It uses USD amounts and
+fictional customers, vendors and securities. Generated IDs, audit timestamps
+and the calendar dates vary between runs; the amounts and report totals below
+stay the same.
 
 Generated audit activity and postings are credited to `demo`. The initializer's
 actor is recorded on the three company creations and one ledger-wide `demo_seed`
@@ -921,66 +924,98 @@ metadata. [Demo report and audit notes](docs/reports.md)
 
 | Company | Slug | Examples |
 |---------|------|----------|
-| Acme Consulting LLC | `acme-consulting` | Service revenue, payroll, budgets, import rule, recurring rent, contractor payments, loan, settlement |
-| Acme Products Inc | `acme-products` | Inventory, product sales, COGS, shipping |
-| Personal | `personal` | Checking/savings, salary, personal expenses, investment lots |
+| Acme Consulting LLC | `acme-consulting` | Customer invoices and supplier bills, payroll, budgets, import rule, recurring rent, contractor payments, loan, settlement |
+| Acme Products Inc | `acme-products` | Inventory, invoiced product sales, COGS, shipping |
+| Personal | `personal` | Checking/savings, salary, rent paid to a landlord, personal expenses, investment lots |
+
+Consulting bills two fictional customers with typed invoices on net-30 terms:
+one fully paid, one 18 days overdue, one partly paid and one issued today that
+is not yet due. A supplier's bill from last month is paid and this month's is
+open. Each payment is posted once and applied to its invoice or bill with
+`document allocate`, which also links the payment to the customer or vendor.
+Products invoices a fictional retailer and also records paid-on-order store
+sales, and the personal books link rent and groceries to their payees.
+
+Invoices and bills post without a tax category, so they do not appear in
+`report tax-summary` or `report schedule-c`. The tax examples are journals
+paid on receipt this month: a $1,500 advisory retainer tagged `sched-c:1`
+(Schedule C gross receipts), a $900 workshop fee tagged `income`, office
+supplies tagged `supplies` and `sched-c:22`, and $750 of store sales tagged
+`income` with their cost tagged `cogs`. Because they fall in the current month,
+the default year-to-date tax reports show them on any day of the year,
+including 1 January.
 
 Intercompany mirror pairs link the owner's loan, a software licence purchase,
 its settlement, and payroll with federal, state, and FICA withholdings. Other
-examples include a $2,500 monthly rent budget, an office-supplies import rule,
-and pending monthly rent from March through December. The schedule preview
-below leaves those obligations unposted.
+examples include a $300 monthly office-supplies budget (this month's $400 of
+supplies is over it), an office-supplies import rule, and pending monthly rent
+starting this month. The schedule preview below leaves that obligation
+unposted.
 
 The fictional `DEMO` fund has two purchases (10 shares at $100 and 5 at $120),
-a FIFO sale of 4 shares for $520, and a March 31 price of $130. The remaining
-11 shares have a $1,200 cost basis and a $1,430 market value.
+a FIFO sale of 4 shares for $520 this month, and today's price of $130. The
+remaining 11 shares have a $1,200 cost basis and a $1,430 market value.
 
-Consulting includes two fictional contractor payments totaling $1,500, canonical
-`sched-c:` tags, and the original free-form tags for comparison. A $12,000
-business loan at 6% over 12 months includes
-funding and its first payment. Loans are stateless, so the schedule command
-repeats the original terms. Settlement account `1150` has a $1,800 invoice and
-a linked $1,620 payment on statement `DEMO-2025-03`, leaving $180 open at the
-invoice's original age.
+Consulting includes two fictional contractor payments this month totaling
+$1,500, canonical `sched-c:` tags, and the original free-form tags for
+comparison. A $12,000 business loan at 6% over 12 months was funded last month,
+and its first payment falls this month. Loans are stateless, so the schedule
+command repeats the original terms. Settlement account `1150` keeps one
+journal-level example for the account aging report: a $1,800 charge with
+reference `AC-SETTLE-CHARGE-1` and a $1,620 payment whose `applies_to` metadata
+names that reference. Statement `DEMO-SETTLEMENT-1` clears the payment, leaving
+$180 open on a charge that is 30 days old. The charge is tagged with the
+free-form `income` category because it can fall in the previous year. Record
+customer billing as typed invoices, as the consulting examples do, rather than
+with journal links.
 
 Try it out:
 
 ```sh
-# Trial balance for the consulting company
-bk --company acme-consulting report trial-balance --from 2025-01-01 --to 2025-03-31
+# Trial balance for the consulting company through today
+bk --company acme-consulting report trial-balance
+
+# This month compared with last month, and the year to date
+bk --company acme-consulting summary
+bk --company acme-consulting report income-statement
+
+# Invoices and bills by due date, and receivables grouped by customer
+bk --company acme-consulting document aging
+bk --company acme-consulting report aging --account 1100 --group-by-counterparty
 
 # View the payroll split transaction
 bk --company acme-consulting txn list --description "payroll" --json
 
-# Personal reports over the actual demo dates
-bk --company personal report balance-sheet --to 2025-03-31
-bk --company personal report trial-balance --from 2025-01-01 --to 2025-03-31
-bk --company personal report balance --account 1000 --to 2025-03-16
+# Personal reports through today
+bk --company personal report balance-sheet
+bk --company personal report trial-balance
+bk --company personal report balance --account 1000
 
-# Rent budget versus actuals, plus the import categorization rule
-bk --company acme-consulting report budget-variance --year 2025 --from 1 --to 3
+# This month's office supplies budget versus actuals, plus the import categorization rule
+bk --company acme-consulting report budget-variance --year "$(date +%Y)" --month "$(date +%m)"
 bk --company acme-consulting rule list
 
-# Preview the next rent payment without changing the books
+# Preview this month's rent without changing the books
 bk --company acme-consulting schedule list
-bk --company acme-consulting schedule run --through 2025-03-31 --dry-run
+bk --company acme-consulting schedule run --dry-run
 
-# Mapped Schedule C lines and contractor totals above the default $600 threshold
-bk --company acme-consulting report schedule-c --from 2025-01-01 --to 2025-03-31
-bk --company acme-consulting report 1099 --from 2025-01-01 --to 2025-03-31
+# Tax categories, mapped Schedule C lines and contractor totals for the year to date
+bk --company acme-consulting report tax-summary
+bk --company acme-consulting report schedule-c
+bk --company acme-consulting report 1099
 
-# Open lots after the partial sale, and their quarter-end valuation
+# Open lots after the partial sale, and their value today
 bk --company personal security list
 bk --company personal investment lots DEMO
-bk --company personal investment holdings --as-of 2025-03-31
+bk --company personal investment holdings
 
 # Original loan schedule and the posted principal/interest split
 bk loan schedule --principal 12000 --rate 6 --months 12 --currency USD
-bk --company acme-consulting report ledger --account 2100 --from 2025-01-01 --to 2025-03-31
+bk --company acme-consulting report ledger --account 2100
 
 # A reconciled $1,620 statement with a $180 short-pay still outstanding
 bk --company acme-consulting report reconciliation --mode settlement --account 1150 \
-  --statement DEMO-2025-03 --statement-balance 1620 --to 2025-03-31
+  --statement DEMO-SETTLEMENT-1 --statement-balance 1620
 
 # Check accounting invariants and the audit trail
 bk verify
@@ -1021,14 +1056,25 @@ Use these choices in a profile:
 
 An empty profile generates one personal book with checking. The primary currency
 defaults to a supported currency associated with the country, or USD. An account
-without a currency uses the primary currency. Each selected currency gets Q1
-2025 activity and a synthetic checking account if it needs a cash source.
-Investments are opt-in. When both personal and business books exist, linked draws
-use the primary currency and the first personal book. Set `include_owner_draws`
-to `false` to omit those examples.
+without a currency uses the primary currency. Each selected currency gets
+activity in the current month and the two months before it, and a synthetic
+checking account if it needs a cash source. No posting is dated after the day
+the books are created. Every book has a fictional customer (or, for a household,
+an income payer) and a vendor linked to its income and spending. Business books
+record primary-currency sales as typed invoices and purchases as typed bills on
+net-30 terms (posted without tax categories), with payments applied by allocation: one invoice is fully paid,
+one is overdue, one is partly paid and one is not yet due. Investments are
+opt-in. When both personal and business books exist, linked draws use the
+primary currency and the first personal book. Set `include_owner_draws` to
+`false` to omit those examples.
 
 Embedded hosts can call `create_demo_ledger_from_profile` or expose the same
-profile through the authenticated `demo_ledger_create` MCP host tool.
+profile through the authenticated `demo_ledger_create` MCP host tool. The
+function takes a `DemoAnchor`, the last date the books may use; pass
+`DemoAnchor::today()` for books that look current. The host tool uses today's
+date unless the call passes an `as_of` date, and returns the date as `as_of`.
+Each tailored book records its purpose and functional currency, so
+multi-currency books can draft and issue new invoices and bills.
 [Host configuration](docs/mcp-host-tools.md#tailored-demo-books)
 
 Beyond the core guarantees above, `bk` provides the following capabilities for multi-entity accounting, automation, and reporting.

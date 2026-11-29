@@ -228,7 +228,14 @@ comes from the host's secret storage. The tool is available to callers with
 Call `demo_ledger_create` with the profile fields as the tool arguments.
 Discovery publishes an inline JSON Schema for
 `beankeeper_cli::demo::DemoProfile`. Success returns a plain-language summary,
-`is_demo`, and the number of books. Invalid choices and destination collisions
+`is_demo`, the number of books, and `as_of`, the date the books end on. Pass
+an optional `as_of` argument (`YYYY-MM-DD`) to choose that date; otherwise the
+tool reads today's date when called. Activity covers that month and the two
+months before it, and no posting is dated later. Each book records its purpose
+and the profile's primary currency as its functional currency. Hosts that call
+`create_demo_ledger_from_profile` or `create_demo_ledger` directly pass a
+`beankeeper_cli::demo::DemoAnchor`, usually `DemoAnchor::today()`, and can
+pass a fixed date for reproducible books. Invalid choices and destination collisions
 return structured errors. The host can open and register the new database as a
 separate ledger target and offer its own Desktop view link.
 [Profile example](../README.md#tailor-the-demo-to-your-situation)
