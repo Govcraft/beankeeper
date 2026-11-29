@@ -23,6 +23,7 @@ releases use `beankeeper-cli-vX.Y.Z`; library releases have independent versions
 - `report aging` honours payment links by default (`--method specific`); use `--method fifo` to apply every settlement to the oldest charges. Books without links age exactly as before. ([#386](https://github.com/Govcraft/beankeeper/issues/386))
 - Aging and settlement reconciliation name the transaction each link resolved to and how (`reference`, `explicit_id` or `integer_fallback`). A digits-only link now matches a reference anywhere in the company before falling back to a transaction ID. ([#387](https://github.com/Govcraft/beankeeper/issues/387))
 - Reserve the `txn:` reference prefix. Posting, proposing, JSON and CSV imports, statement imports and their MCP tools reject a new transaction reference that starts with `txn:` in any case, so a `txn:<id>` link cannot collide with a reference created from this release on. Existing references are unchanged, and a stored reference that equals a link string exactly still wins over the transaction ID. ([#387](https://github.com/Govcraft/beankeeper/issues/387))
+- MCP tool descriptions, the `report` aging and reconciliation schemas and the server instructions explain aging `method` and `link_key` and say which tool records an invoice payment: `document_allocate` for typed invoices and bills, an `applies_to` link on the payment for journal-only charges. ([#388](https://github.com/Govcraft/beankeeper/issues/388))
 
 ### Fixed
 

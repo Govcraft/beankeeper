@@ -35,9 +35,10 @@ or MCP `txn_list` with `{"company":"personal","meta":["beankeeper_source=demo"]}
 reconciliation and the summary's aged-balance attention items match a payment
 to the charge it is linked to. Link it with
 `bk txn link PAYMENT CHARGE --kind payment` (MCP `txn_link` with
-`kind: "payment"`) or name the charge in its `applies_to` metadata. Payment
-links get the same checks as metadata links and are used when present; a
-metadata link that names other transactions is reported as
+`kind: "payment"`) or name the charge in its `applies_to` metadata. The link
+points from the payment to its charge; a tag shared by both links nothing.
+Payment links get the same checks as metadata links and are used when present;
+a metadata link that names other transactions is reported as
 `disagrees_with_payment_link`. `bk report aging --method fifo` ignores every
 link.
 
@@ -77,3 +78,12 @@ inside the same batch by its row and reference (`batch_row`), never by the
 transaction ID it would roll back. A credential that may post but not read
 transactions gets only `resolved_by`, plus the transaction ID when the link
 itself named one, and `details_withheld: true`.
+
+Choose the link by how the invoice was recorded:
+
+- A typed invoice or bill (`document draft` and `document issue`): allocate the
+  payment with `document allocate` or MCP `document_allocate`, which applies it
+  to several documents in one call. `document aging` ages these by due date.
+- A journal-only charge: post the payment with `applies_to` in its metadata.
+  `applies_to` is reserved, so `txn meta set` cannot add it later; link an
+  already posted payment with `txn link PAYMENT CHARGE --kind payment`.

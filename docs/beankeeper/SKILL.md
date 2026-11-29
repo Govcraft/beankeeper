@@ -138,6 +138,10 @@ Reserved keys are `correlate`, `reverses`, `reversed_by`, `proposal_id`,
 `applies_to`, and `beankeeper_source`. Set custom settlement link keys at post
 time and treat them as relationships too. Each key must be unique, nonempty,
 and free of double quotes and NUL.
+`applies_to` is written only when a payment is posted: it points from the
+payment to the charge it paid (the charge's reference or `txn:<id>`). A tag
+shared by the payment and its invoice links nothing. To record that a posted
+payment paid something, see [Recording that a payment paid an invoice](#recording-that-a-payment-paid-an-invoice).
 Each changed batch records a `receipt` with whole-object snapshots and returns
 a `desktop_path` for optional detail. Tell the owner what changed and give them
 the receipt for one-step undo with `bk audit undo --company ACME RECEIPT` or
@@ -150,9 +154,10 @@ its age under `report aging --filter-metadata status=disputed`.
 
 Use `bk --company acme --json txn link 43 42 --kind refund` or call `txn_link`
 with `{"company":"acme","source_id":43,"target_id":42,"kind":"refund"}`.
-Point a refund at its original charge or a payment at its invoice. A
-`payment` link (source = payment, target = charge) is honoured by `report
-aging`, settlement reconciliation and summary attention items. Other
+Point a refund at its original charge or a payment at its invoice: the
+source is the refund or payment and the target is the charge. A `payment`
+link is honoured by `report aging`, settlement reconciliation and summary
+attention items. Other
 kinds are `transfer`, `adjustment`, `recategorization`, and `related`.
 Use the `links` array from either transaction in `txn_show` or `txn_list`.
 Lists hide links to either side of a reversed pair unless you pass
@@ -165,6 +170,25 @@ Tell the owner which transactions you linked and why. Offer the result's
 or `bk audit undo --company acme RECEIPT` if asked to remove the link.
 Undo uses your signed posting grant in direct mode or a signed owner grant and preserves the audit
 history. Links do not change balances or postings.
+
+## Recording that a payment paid an invoice
+
+When recording a payment, ask which invoice or bill it covers and record the
+link with the payment:
+
+- **Typed invoices and bills** (`document_draft` / `document_issue`): post the
+  payment, then apply it to one or more documents in one `document_allocate`
+  call (`bk document allocate`). `document_aging` then ages what is still open
+  by due date, per document and party.
+- **Journal-only charges** (an invoice posted with `txn_post`): post the
+  payment with `meta` `{"applies_to":"INV-102"}`, the charge's reference, or
+  `"txn:<id>"` for its transaction ID. Check the result's `settlement_link`.
+  For a payment already posted without one, use `txn_link` with kind
+  `payment`, the payment as `source_id` and the charge as `target_id`.
+  `applies_to` is reserved, so `txn_meta_set` cannot add it.
+- `report` kind `aging` ages journal charges on an account by posting date and
+  honours these links by default (`method: specific`). Do not combine its
+  totals with `document_aging`: invoice and bill postings appear in both.
 
 ## Record first and inform the owner
 
@@ -524,7 +548,7 @@ validated names and paths supplied through `--ledger`.
 - Call `txn_meta_set` with `company`, exactly one of `id` or `reference`, and `values: {"status":"pending"}`. Legacy arrays such as `["status=pending"]` still work. `txn_meta_unset` takes the same selector and `keys: ["status"]`. Report the returned `receipt` to the owner. Pass it with `company` to `audit_undo` using your signed bookkeeper grant when they ask for a correction. Read-only mode omits both write tools.
 - Call `txn_reverse` with `company` and the original `id` to create a linked mirror posting; optional fields are `date`, `description`, and `reference`. Supply the same explicit `reference` on retries to get `skipped: true` and `existing_id`. Reconciled transactions cannot be reversed. Existing clearings stay on the original; reversal entries start uncleared. This write tool is absent in read-only mode.
 - Call `txn_list` or `txn_show` to inspect posted entries. Lists, counts, and pagination totals hide both sides of reversed pairs by default. Include them with MCP `"include_reversed": true` or CLI `bk txn list --include-reversed`. Lists with an entry filter (`account`, `tax_category`, `direction` or an amount bound) also hide lines a recategorization moved away; include them with `"include_recategorized": true` or `--include-recategorized`. `txn_list` filters such as `direction` and `limit` are optional; `limit` defaults to 50 and `-1` returns every match. Use `report` with the required `kind` (for example `trial-balance`, `ledger`, or `cash-flow`) and the corresponding CLI options in snake_case.
-- For `report` with `kind: "reconciliation"`, `mode` accepts `bank` (default) or `settlement`. Settlement mode requires `statement` and accepts `link_key` (default `applies_to`) for payment-to-charge metadata links.
+- For `report` with `kind: "reconciliation"`, `mode` accepts `bank` (default) or `settlement`. Settlement mode requires `statement` and accepts `link_key` (default `applies_to`), the payment metadata key that points at the charge it paid.
 - Use `security_create`, `security_list`, and `security_price` to register symbols, inspect them and record price observations. Trade with `investment_buy` / `investment_sell`, inspect basis with `investment_lots`, and value positions with `investment_holdings`. Quantities and input money are decimal strings; `company` is required. Read-only mode retains the three inspection tools and hides the four writes. See [securities and investment lots](#securities-and-investment-lots) for account setup and trade rules.
 - Use `budget_list`, `budget_set`, `budget_delete`, and `txn_clear` for their CLI equivalents. Budget deletion is confirmed by calling the tool. `txn_clear.batch` accepts an in-memory array of `{reference, amount?}` rows with an `account`; it never reads a file or stdin.
 - Pass `with_balances: true` to `account_list` (`bk account list --with-balances`) for debit, credit, and balance totals. Choose a currency when a company uses more than one.
@@ -724,7 +748,7 @@ older binaries. `verify` detects mismatched or missing cutoff state.
 | `bk report 1099` | Vendor debit totals from payee metadata, filtered by threshold |
 | `bk report budget-variance` | Budget vs actual comparison |
 | `bk report ledger` | General ledger / account statement with running balances |
-| `bk report aging` | Receivables/payables aging buckets (linked settlements first, then FIFO, by transaction date) |
+| `bk report aging` | Receivables/payables aging buckets (linked-invoice matching with oldest-first fallback by default, or FIFO; by transaction date) |
 | `bk reconcile statement/list` | Match and lock monthly statements, get an undo receipt, and list account months that still need statements |
 | `bk report reconciliation` | Bank balances by default; `--mode settlement --statement ID` compares AR/AP charge applications with statement net, listing short pays, overpays and linked/unmatched credits. Supports metadata filters/grouping |
 | `bk contractor-tax review/worksheet/preview` | Review dated contractor payments and prepare or preview the redacted 2025 worksheet |
@@ -1152,7 +1176,8 @@ keep their original age; unapplied credit is not shown under a filter.
   `-m '{"customer":"Globex"}'`. Missing keys and non-JSON metadata go to
   `(unassigned)`.
 - Linked settlements are applied to their charge by default (`method:
-  "specific"`). Link a payment, credit note or reversal to its invoice with
+  "specific"`). The link points from the payment to the charge; it is not a
+  tag both share. Link a payment, credit note or reversal to its invoice with
   `bk txn link PAYMENT INVOICE --kind payment` (MCP `txn_link`), or post the
   invoice with a reference (`-r INV-102`) and the payment with
   `-m '{"applies_to":"INV-102"}'`. Excess and unlinked amounts fall back to
