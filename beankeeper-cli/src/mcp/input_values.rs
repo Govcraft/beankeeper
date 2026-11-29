@@ -399,6 +399,18 @@ impl TextValue for DecimalAmount {
     }
 }
 
+impl TextValue for crate::db::audit::recategorize::SplitAmount {
+    const NAME: &'static str = "split amount";
+
+    fn schema() -> Schema {
+        json_schema!({
+            "type": "string",
+            "pattern": "^[+-]?[0-9]+(\\.[0-9]*)?$",
+            "description": "Nonzero decimal in major units on the source line's side. A minus sign posts on the opposite side."
+        })
+    }
+}
+
 impl TextValue for crate::db::holds::SettlementAmount {
     const NAME: &'static str = "posted amount";
 

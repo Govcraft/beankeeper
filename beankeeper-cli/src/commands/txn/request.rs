@@ -299,6 +299,7 @@ impl TryFrom<&TxnRecategorizeArgs> for Recategorization {
             id: args.id,
             reference: args.reference.clone(),
             to_account: args.to_account.clone(),
+            split: recategorize::tag_split_lines(args.split.clone(), &args.tax)?,
             from_account: args.from_account.clone(),
             entry_id: args.entry_id,
             date: args.date.map(Into::into),

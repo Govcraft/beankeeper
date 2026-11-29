@@ -60,6 +60,14 @@ the authenticated net payout. After posting, link the imported bank deposit
 to that journal using `bank-feed link` or `bank_feed_link`; posting the feed
 item separately would record the deposit twice.
 
+A payout reconciliation needs payments recorded through this collection flow.
+For a deposit already imported from a statement or feed, or one from another
+processor or marketplace, split its category line instead. Call
+`txn_recategorize` with `split` lines, or run `bk txn recategorize --split`,
+to gross the net deposit up into revenue less fee and chargeback lines in one
+audited correction. The bank line keeps its clearing and statement tie. See
+the [command reference](beankeeper/references/commands.md#bk-txn-recategorize).
+
 Writes require ledger posting authority. The status and reporting tools
 appear on the read-only surface. Inspect provider IDs, timestamps, accounting
 amounts, and journal references through the tools. Raw payloads and provider

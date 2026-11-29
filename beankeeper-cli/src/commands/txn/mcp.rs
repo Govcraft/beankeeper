@@ -128,7 +128,20 @@ impl TryFrom<inputs::TxnRecategorize> for TxnRequest {
         let request = crate::db::audit::recategorize::Input {
             id: input.id,
             reference: input.reference.map(Text::into_inner),
-            to_account: input.to_account.into_inner(),
+            to_account: input.to_account.map(Text::into_inner),
+            split: input
+                .split
+                .into_iter()
+                .map(|line| {
+                    (
+                        line.account.into_inner(),
+                        line.amount.into_inner(),
+                        line.tax_category,
+                        line.memo,
+                    )
+                        .into()
+                })
+                .collect(),
             from_account: input.from_account.map(Text::into_inner),
             entry_id: input.entry_id,
             date: input.date.map(|date| date.into_inner().date().into()),
