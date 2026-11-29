@@ -25,6 +25,9 @@ mod host_owned;
 #[path = "mcp_http/statement_reconciliation.rs"]
 mod statement_reconciliation;
 
+#[path = "mcp_http/statement_files.rs"]
+mod statement_files;
+
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 const PASSPHRASE: &str = "http-test-passphrase";
 

@@ -1,6 +1,6 @@
 //! Move one immutable posting line with an audited, balanced journal.
 
-use std::fmt;
+use std::{fmt, str::FromStr};
 
 use beankeeper::{
     core::{JournalEntry, Transaction},
@@ -8,7 +8,7 @@ use beankeeper::{
 };
 use chrono::NaiveDate;
 use rusqlite::{OptionalExtension, params};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::{
     AuditAction, AuditChange, AuditEntity, AuditLinks, ReversalBlock, has_reconciled_entries,
@@ -19,7 +19,10 @@ use super::{
     snapshot,
 };
 use crate::{
-    commands::{reference::TransactionReference, txn::PostingDate},
+    commands::{
+        reference::TransactionReference,
+        txn::{MajorAmount, PostingDate},
+    },
     db::{
         Actor, TransactionRow,
         amounts::PositiveMinorUnits,
@@ -67,6 +70,21 @@ pub enum RecategorizeBlock {
     BeforePriorUndo(NaiveDate),
     /// The idempotency reference belongs to a different change.
     ReferenceConflict,
+    /// A request must name exactly one of a destination account or a split.
+    DestinationSelector,
+    /// A split needs between two and [`MAX_SPLIT_LINES`] destination lines.
+    SplitSize,
+    /// A split line amount must be a nonzero decimal.
+    SplitZeroAmount,
+    /// A split sets tax categories per line instead of for the whole request.
+    SplitTaxCategory,
+    /// The split lines must net exactly to the source line.
+    SplitUnbalanced {
+        /// The source line amount, on its own side.
+        expected: Money,
+        /// The signed total of the split lines.
+        actual: Money,
+    },
 }
 
 impl fmt::Display for RecategorizeBlock {
@@ -87,6 +105,11 @@ impl fmt::Display for RecategorizeBlock {
             Self::AlreadyMoved => f.write_str("this entry has an active recategorization. Undo its receipt before moving it again"),
             Self::BeforePriorUndo(date) => write!(f, "this entry was recategorized before. Choose a date on or after its last undo on {date}"),
             Self::ReferenceConflict => f.write_str("recategorization reference is already in use. For an exact retry, use the same request and conflict strategy 'skip'"),
+            Self::DestinationSelector => f.write_str("provide exactly one of to_account or split"),
+            Self::SplitSize => write!(f, "a split needs between 2 and {MAX_SPLIT_LINES} lines. Use to_account to move the whole line to one account"),
+            Self::SplitZeroAmount => f.write_str("split line amounts must be nonzero"),
+            Self::SplitTaxCategory => f.write_str("with split, set tax_category on each line instead of on the request"),
+            Self::SplitUnbalanced { expected, actual } => write!(f, "split lines total {actual} but the source line is {expected}. Amounts are on the source line's side; use a negative amount for the opposite side"),
         }
     }
 }
@@ -105,7 +128,8 @@ pub(crate) struct Input {
     pub reference: Option<TransactionReference>,
     pub from_account: Option<AccountCode>,
     pub entry_id: Option<EntryId>,
-    pub to_account: AccountCode,
+    pub to_account: Option<AccountCode>,
+    pub split: Vec<SplitLine>,
     pub date: Option<PostingDate>,
     pub tax_category: Option<String>,
     pub description: Option<String>,
@@ -152,12 +176,277 @@ impl TransactionSelector {
     }
 }
 
+/// The most destination lines one split may post.
+pub const MAX_SPLIT_LINES: usize = 100;
+
+/// A nonzero decimal in major units, signed relative to the source line's side.
+///
+/// A positive amount posts on the same side as the source line and a negative
+/// amount posts on the opposite side, so a net deposit can be grossed up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SplitAmount(MajorAmount);
+
+impl FromStr for SplitAmount {
+    type Err = CliError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let amount = value.parse::<MajorAmount>()?;
+        if amount.sign() == std::cmp::Ordering::Equal {
+            return Err(RecategorizeBlock::SplitZeroAmount.into());
+        }
+        Ok(Self(amount))
+    }
+}
+
+impl fmt::Display for SplitAmount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl Serialize for SplitAmount {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for SplitAmount {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+impl SplitAmount {
+    fn signed_minor_units(&self, currency: Currency) -> Result<i64, CliError> {
+        self.0.minor_units(currency)
+    }
+}
+
+/// One requested destination line of a split.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SplitLine {
+    account: AccountCode,
+    amount: SplitAmount,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tax_category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    memo: Option<String>,
+}
+
+impl From<(AccountCode, SplitAmount, Option<String>, Option<String>)> for SplitLine {
+    fn from(
+        (account, amount, tax_category, memo): (
+            AccountCode,
+            SplitAmount,
+            Option<String>,
+            Option<String>,
+        ),
+    ) -> Self {
+        let present = |text: Option<String>| text.filter(|text| !text.trim().is_empty());
+        Self {
+            account,
+            amount,
+            tax_category: present(tax_category),
+            memo: present(memo),
+        }
+    }
+}
+
+/// Parse the CLI form `ACCOUNT:AMOUNT[:MEMO]`, the same shape `bk txn post` uses.
+///
+/// Everything after the second colon is the memo, verbatim, so a memo may
+/// contain colons. Tax categories travel separately as [`SplitTax`] so that a
+/// category such as `sched-c:1` round-trips exactly.
+impl FromStr for SplitLine {
+    type Err = CliError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let invalid = |reason: String| {
+            CliError::Usage(format!(
+                "invalid split '{value}': {reason}. Expected ACCOUNT:AMOUNT[:MEMO]"
+            ))
+        };
+        let (account, rest) = value
+            .split_once(':')
+            .ok_or_else(|| invalid("missing amount".into()))?;
+        let (amount, memo) = rest.split_once(':').map_or((rest, None), |(amount, memo)| {
+            (amount, Some(memo.to_owned()))
+        });
+        let account = account
+            .parse::<AccountCode>()
+            .map_err(|error| invalid(error.to_string()))?;
+        Ok((account, amount.trim().parse()?, None, memo).into())
+    }
+}
+
+/// A CLI tax category for every split line on one account, as `ACCOUNT=CATEGORY`.
+///
+/// This mirrors `bk txn post --tax`. Everything after the first `=` is the
+/// category, verbatim, so canonical tags such as `sched-c:1` keep their colon.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SplitTax {
+    account: AccountCode,
+    category: String,
+}
+
+impl FromStr for SplitTax {
+    type Err = CliError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let invalid = |reason: &str| {
+            CliError::Usage(format!(
+                "invalid --tax '{value}': {reason}. Expected ACCOUNT=CATEGORY"
+            ))
+        };
+        let (account, category) = value
+            .split_once('=')
+            .ok_or_else(|| invalid("missing '='"))?;
+        if category.trim().is_empty() {
+            return Err(invalid("the category is empty"));
+        }
+        let account = account
+            .parse::<AccountCode>()
+            .map_err(|error| invalid(&error.to_string()))?;
+        Ok(Self {
+            account,
+            category: category.to_owned(),
+        })
+    }
+}
+
+/// Apply CLI `--tax ACCOUNT=CATEGORY` values to the split lines they name.
+///
+/// A category tags every split line on its account, as `bk txn post --tax`
+/// does. Naming an account twice, or an account with no split line, is refused
+/// rather than guessed.
+pub(crate) fn tag_split_lines(
+    mut lines: Vec<SplitLine>,
+    taxes: &[SplitTax],
+) -> Result<Vec<SplitLine>, CliError> {
+    for (index, tax) in taxes.iter().enumerate() {
+        if taxes[..index]
+            .iter()
+            .any(|seen| seen.account == tax.account)
+        {
+            return Err(CliError::Usage(format!(
+                "--tax names account {} more than once",
+                tax.account
+            )));
+        }
+        let mut tagged = false;
+        for line in lines.iter_mut().filter(|line| line.account == tax.account) {
+            line.tax_category = Some(tax.category.clone());
+            tagged = true;
+        }
+        if !tagged {
+            return Err(CliError::Usage(format!(
+                "--tax names account {}, which has no --split line",
+                tax.account
+            )));
+        }
+    }
+    Ok(lines)
+}
+
+/// Between two and [`MAX_SPLIT_LINES`] destination lines.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "Vec<SplitLine>", into = "Vec<SplitLine>")]
+pub struct SplitLines(Vec<SplitLine>);
+
+impl TryFrom<Vec<SplitLine>> for SplitLines {
+    type Error = RecategorizeBlock;
+
+    fn try_from(lines: Vec<SplitLine>) -> Result<Self, Self::Error> {
+        if (2..=MAX_SPLIT_LINES).contains(&lines.len()) {
+            Ok(Self(lines))
+        } else {
+            Err(RecategorizeBlock::SplitSize)
+        }
+    }
+}
+
+impl From<SplitLines> for Vec<SplitLine> {
+    fn from(lines: SplitLines) -> Self {
+        lines.0
+    }
+}
+
+/// Where the source line goes: one account, or a split across several lines.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+enum Destination {
+    Account { to_account: AccountCode },
+    Split { split: SplitLines },
+}
+
+impl TryFrom<(Option<AccountCode>, Vec<SplitLine>)> for Destination {
+    type Error = RecategorizeBlock;
+
+    fn try_from(
+        (to_account, split): (Option<AccountCode>, Vec<SplitLine>),
+    ) -> Result<Self, Self::Error> {
+        match (to_account, split.is_empty()) {
+            (Some(to_account), true) => Ok(Self::Account { to_account }),
+            (None, false) => Ok(Self::Split {
+                split: split.try_into()?,
+            }),
+            _ => Err(RecategorizeBlock::DestinationSelector),
+        }
+    }
+}
+
+impl Destination {
+    const fn account(&self) -> Option<&AccountCode> {
+        match self {
+            Self::Account { to_account } => Some(to_account),
+            Self::Split { .. } => None,
+        }
+    }
+}
+
+/// Resolve each signed split amount to a side and a positive amount.
+///
+/// Positive amounts keep the source line's side. The signed total must equal
+/// the source amount so the correcting journal balances against the offset.
+fn split_sides(
+    source: (DebitOrCredit, PositiveMinorUnits),
+    signed: &[i64],
+    currency: Currency,
+) -> Result<Vec<(DebitOrCredit, PositiveMinorUnits)>, CliError> {
+    let (direction, amount) = source;
+    let total: i128 = signed.iter().copied().map(i128::from).sum();
+    if total != i128::from(amount) {
+        return Err(RecategorizeBlock::SplitUnbalanced {
+            expected: Money::new(amount.into(), currency),
+            actual: Money::from_minor(total, currency),
+        }
+        .into());
+    }
+    signed
+        .iter()
+        .map(|&value| {
+            let side = if value > 0 {
+                direction
+            } else {
+                direction.opposite()
+            };
+            let magnitude = value
+                .checked_abs()
+                .ok_or_else(|| CliError::Validation("split amount is too large".into()))?;
+            Ok((side, PositiveMinorUnits::try_from(magnitude)?))
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Details {
     transaction: TransactionSelector,
     from_account: Option<AccountCode>,
     entry_id: Option<EntryId>,
-    to_account: AccountCode,
+    #[serde(flatten)]
+    destination: Destination,
     date: Option<NaiveDate>,
     tax_category: Option<String>,
     description: Option<String>,
@@ -175,12 +464,16 @@ impl TryFrom<Input> for Recategorization {
     type Error = CliError;
 
     fn try_from(input: Input) -> Result<Self, Self::Error> {
+        let destination = Destination::try_from((input.to_account, input.split))?;
+        if matches!(destination, Destination::Split { .. }) && input.tax_category.is_some() {
+            return Err(RecategorizeBlock::SplitTaxCategory.into());
+        }
         Ok(Self {
             details: Details {
                 transaction: (input.id, input.reference).try_into()?,
                 from_account: input.from_account,
                 entry_id: input.entry_id,
-                to_account: input.to_account,
+                destination,
                 date: input.date.map(Into::into),
                 tax_category: input.tax_category,
                 description: input.description,
@@ -240,7 +533,7 @@ impl SourceLine {
              FROM entries e JOIN accounts a ON a.company_slug = e.company_slug AND a.code = e.account_code
              WHERE e.company_slug = ?1 AND e.transaction_id = ?2
                AND (?3 IS NULL OR e.id = ?3) AND (?4 IS NULL OR a.code = ?4)
-               AND (?5 OR (a.type NOT IN ('asset', 'liability') AND a.code <> ?6))
+               AND (?5 OR (a.type NOT IN ('asset', 'liability') AND (?6 IS NULL OR a.code <> ?6)))
              ORDER BY e.id LIMIT 2",
         )?;
         let mut rows = statement.query(params![
@@ -249,7 +542,7 @@ impl SourceLine {
             request.entry_id,
             request.from_account,
             explicit,
-            request.to_account,
+            request.destination.account(),
         ])?;
         let Some(row) = rows.next()? else {
             return Err(if explicit {
@@ -279,20 +572,83 @@ impl SourceLine {
 pub struct Movement {
     entry_id: EntryId,
     from_account: AccountCode,
-    to_account: AccountCode,
+    #[serde(flatten)]
+    destination: MovedTo,
     direction: DebitOrCredit,
     amount: PositiveMinorUnits,
     currency: Currency,
     date: NaiveDate,
 }
 
+/// The posted destination of a movement: one account, or the split lines.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+enum MovedTo {
+    Account { to_account: AccountCode },
+    Split { split: Vec<MovedLine> },
+}
+
+/// One posted split line with its resolved side and positive amount.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct MovedLine {
+    account: AccountCode,
+    direction: DebitOrCredit,
+    amount: PositiveMinorUnits,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tax_category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    memo: Option<String>,
+}
+
+impl From<&Target> for MovedLine {
+    fn from(target: &Target) -> Self {
+        Self {
+            account: target.account.code().clone(),
+            direction: target.direction,
+            amount: target.amount,
+            tax_category: target.tax_category.clone(),
+            memo: target.memo.clone(),
+        }
+    }
+}
+
+impl MovedTo {
+    /// Destination account codes in request order, without repeats.
+    fn accounts(&self) -> String {
+        match self {
+            Self::Account { to_account } => to_account.to_string(),
+            Self::Split { split } => {
+                let mut codes: Vec<&AccountCode> = Vec::with_capacity(split.len());
+                for line in split {
+                    if !codes.contains(&&line.account) {
+                        codes.push(&line.account);
+                    }
+                }
+                codes
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+        }
+    }
+}
+
 impl Movement {
     fn summary(&self, original: TransactionId) -> String {
         let amount = Money::new(self.amount.into(), self.currency);
-        format!(
-            "Moved {amount} on transaction #{original} from account {} to account {}.",
-            self.from_account, self.to_account
-        )
+        match &self.destination {
+            MovedTo::Account { to_account } => format!(
+                "Moved {amount} on transaction #{original} from account {} to account {to_account}.",
+                self.from_account
+            ),
+            MovedTo::Split { split } => format!(
+                "Split {amount} on transaction #{original} from account {} into {} lines on accounts {}.",
+                self.from_account,
+                split.len(),
+                self.destination.accounts()
+            ),
+        }
     }
 }
 
@@ -313,7 +669,7 @@ struct ReadyMove {
     original: TransactionId,
     source_reference: Option<String>,
     movement: Movement,
-    entries: [PostEntryParams; 2],
+    entries: Vec<PostEntryParams>,
     journal: Transaction,
 }
 
@@ -342,7 +698,7 @@ impl ReadyMove {
         check_original(tx, company, &original)?;
         let source = SourceLine::load(company, original.id, request)?;
         super::projects::guard_project_entry(company, source.id)?;
-        let accounts = MoveAccounts::try_from((company, source, &request.to_account))?;
+        let accounts = MoveAccounts::load(company, source, request, original.currency)?;
         let history = MoveHistory::load(company, original.id, Some(accounts.source.id))?;
         let date = EffectiveDate::try_from((request.date, original.date, history))?;
         Self::build(original, accounts, date, request)
@@ -357,12 +713,13 @@ impl ReadyMove {
         let MoveAccounts {
             source,
             destination,
+            targets,
         } = accounts;
         let date = NaiveDate::from(date);
         let movement = Movement {
             entry_id: source.id,
             from_account: source.account.code().clone(),
-            to_account: destination.code().clone(),
+            destination,
             direction: source.direction,
             amount: source.amount,
             currency: original.currency,
@@ -370,36 +727,26 @@ impl ReadyMove {
         };
         let description =
             MoveDescription::from((request.description.as_deref(), original.id, &movement));
-        let amount = Money::new(source.amount.into(), original.currency);
-        let debit_or_credit = source.direction;
-        let offset = make_entry(
-            source.account,
-            amount,
-            debit_or_credit.opposite(),
-            source.memo.as_deref(),
-            source.tax_category.as_deref(),
-        )?;
-        let replacement = make_entry(
-            destination,
-            amount,
-            debit_or_credit,
-            source.memo.as_deref(),
-            request
-                .tax_category
-                .as_deref()
-                .or(source.tax_category.as_deref()),
-        )?;
-        let entries = [&offset, &replacement].map(|entry| PostEntryParams {
-            account_code: entry.account().code().to_string(),
-            direction: entry.direction(),
+        let offset = Target {
+            account: source.account,
+            direction: source.direction.opposite(),
             amount: source.amount,
-            memo: entry.memo().map(str::to_owned),
-            tax_category: entry.tax_category().map(str::to_owned),
-        });
-        let journal = JournalEntry::new(date, description.0, original.currency)
-            .entry(offset)?
-            .entry(replacement)?
-            .post()?;
+            memo: source.memo,
+            tax_category: source.tax_category,
+        };
+        let mut journal = JournalEntry::new(date, description.0, original.currency);
+        let mut entries = Vec::with_capacity(targets.len() + 1);
+        for target in std::iter::once(offset).chain(targets) {
+            entries.push(PostEntryParams {
+                account_code: target.account.code().to_string(),
+                direction: target.direction,
+                amount: target.amount,
+                memo: target.memo.clone(),
+                tax_category: target.tax_category.clone(),
+            });
+            journal = journal.entry(target.into_entry(original.currency)?)?;
+        }
+        let journal = journal.post()?;
         Ok(Self {
             original: original.id,
             source_reference: original.reference,
@@ -478,7 +825,8 @@ impl From<(Option<&str>, TransactionId, &Movement)> for MoveDescription {
             || {
                 format!(
                     "Recategorize #{original}: {} -> {}",
-                    movement.from_account, movement.to_account
+                    movement.from_account,
+                    movement.destination.accounts()
                 )
             },
             str::to_owned,
@@ -503,43 +851,148 @@ fn make_entry(
     })
 }
 
-struct MoveAccounts {
-    source: SourceLine,
-    destination: Account,
+/// One line of the correcting journal.
+struct Target {
+    account: Account,
+    direction: DebitOrCredit,
+    amount: PositiveMinorUnits,
+    memo: Option<String>,
+    tax_category: Option<String>,
 }
 
-impl TryFrom<(&Company<'_>, SourceLine, &AccountCode)> for MoveAccounts {
-    type Error = CliError;
-
-    fn try_from(
-        (company, source, code): (&Company<'_>, SourceLine, &AccountCode),
-    ) -> Result<Self, Self::Error> {
-        if source.account.code() == code {
-            return Err(RecategorizeBlock::SameAccount.into());
-        }
-        let (name, account_type, archived) = company
-            .read()
-            .query_row(
-                "SELECT name, type, archived FROM accounts WHERE company_slug = ?1 AND code = ?2",
-                params![company.slug(), code],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get(1)?,
-                        row.get::<_, bool>(2)?,
-                    ))
-                },
-            )
-            .optional()?
-            .ok_or_else(|| RecategorizeBlock::DestinationMissing(code.clone()))?;
-        if archived {
-            return Err(RecategorizeBlock::DestinationArchived(code.clone()).into());
-        }
-        Ok(Self {
-            source,
-            destination: Account::new(code.clone(), name, account_type),
-        })
+impl Target {
+    fn into_entry(self, currency: Currency) -> Result<Entry, CliError> {
+        make_entry(
+            self.account,
+            Money::new(self.amount.into(), currency),
+            self.direction,
+            self.memo.as_deref(),
+            self.tax_category.as_deref(),
+        )
     }
+}
+
+struct MoveAccounts {
+    source: SourceLine,
+    destination: MovedTo,
+    targets: Vec<Target>,
+}
+
+impl MoveAccounts {
+    fn load(
+        company: &Company<'_>,
+        source: SourceLine,
+        request: &Details,
+        currency: Currency,
+    ) -> Result<Self, CliError> {
+        match &request.destination {
+            Destination::Account { to_account } => {
+                if source.account.code() == to_account {
+                    return Err(RecategorizeBlock::SameAccount.into());
+                }
+                let (account, _) = active_destination(company, to_account)?;
+                let target = Target {
+                    account,
+                    direction: source.direction,
+                    amount: source.amount,
+                    memo: source.memo.clone(),
+                    tax_category: request
+                        .tax_category
+                        .clone()
+                        .or_else(|| source.tax_category.clone()),
+                };
+                Ok(Self {
+                    source,
+                    destination: MovedTo::Account {
+                        to_account: to_account.clone(),
+                    },
+                    targets: vec![target],
+                })
+            }
+            Destination::Split { split } => {
+                let lines = &split.0;
+                if lines
+                    .iter()
+                    .all(|line| &line.account == source.account.code())
+                {
+                    return Err(RecategorizeBlock::SameAccount.into());
+                }
+                let signed = lines
+                    .iter()
+                    .map(|line| line.amount.signed_minor_units(currency))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let sides = split_sides((source.direction, source.amount), &signed, currency)?;
+                let targets = lines
+                    .iter()
+                    .zip(sides)
+                    .map(|(line, (direction, amount))| {
+                        let (account, default_tax) = active_destination(company, &line.account)?;
+                        Ok(Target {
+                            account,
+                            direction,
+                            amount,
+                            memo: line.memo.clone().or_else(|| source.memo.clone()),
+                            tax_category: split_line_tax(line, &source, default_tax),
+                        })
+                    })
+                    .collect::<Result<Vec<_>, CliError>>()?;
+                Ok(Self {
+                    source,
+                    destination: MovedTo::Split {
+                        split: targets.iter().map(MovedLine::from).collect(),
+                    },
+                    targets,
+                })
+            }
+        }
+    }
+}
+
+/// The tax category a split line posts with when the request names none.
+///
+/// A line kept on the source account inherits the source line's category, as a
+/// single-destination move does, so the offset and the retained amount net in
+/// the same category. Lines on other accounts fall back to the account default.
+fn split_line_tax(
+    line: &SplitLine,
+    source: &SourceLine,
+    default_tax: Option<String>,
+) -> Option<String> {
+    line.tax_category.clone().or_else(|| {
+        if &line.account == source.account.code() {
+            source.tax_category.clone()
+        } else {
+            default_tax
+        }
+    })
+}
+
+/// Load an active destination account and its default tax category.
+fn active_destination(
+    company: &Company<'_>,
+    code: &AccountCode,
+) -> Result<(Account, Option<String>), CliError> {
+    let (name, account_type, archived, default_tax) = company
+        .read()
+        .query_row(
+            "SELECT name, type, archived, default_tax_category
+             FROM accounts WHERE company_slug = ?1 AND code = ?2",
+            params![company.slug(), code],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get(1)?,
+                    row.get::<_, bool>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or_else(|| RecategorizeBlock::DestinationMissing(code.clone()))?;
+    if archived {
+        return Err(RecategorizeBlock::DestinationArchived(code.clone()).into());
+    }
+    Ok((Account::new(code.clone(), name, account_type), default_tax))
 }
 
 /// A balanced move and its posting metadata sealed inside the authorized write scope.
@@ -753,5 +1206,226 @@ impl Recategorization {
         let ready = ReadyMove::load(tx, company, &self.details)?;
         periods::check_open_date(tx.read(), company.slug(), ready.movement.date)?;
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn line(value: &str) -> Result<SplitLine, CliError> {
+        value.parse()
+    }
+
+    fn minor(value: i64) -> Result<PositiveMinorUnits, CliError> {
+        value.try_into()
+    }
+
+    #[test]
+    fn single_destination_receipts_keep_their_stored_shape() -> TestResult {
+        // Byte-for-byte the text a single-destination move stored before splits existed.
+        let text = concat!(
+            r#"{"movement":{"entry_id":5,"from_account":"4000","to_account":"4100","#,
+            r#""direction":"credit","amount":1250,"currency":"USD","date":"2026-03-01"},"#,
+            r#""request":{"transaction":{"id":1},"from_account":null,"entry_id":null,"#,
+            r#""to_account":"4100","date":null,"tax_category":"new-tax","description":null,"#,
+            r#""reference":"category-fix"},"source_reference":"original-category"}"#
+        );
+        let recorded: RecordedMove = serde_json::from_str(text)?;
+        assert_eq!(
+            recorded.request.destination,
+            Destination::Account {
+                to_account: "4100".parse()?
+            }
+        );
+        assert_eq!(serde_json::to_string(&recorded)?, text);
+        Ok(())
+    }
+
+    #[test]
+    fn split_receipts_round_trip_with_resolved_lines() -> TestResult {
+        let lines = vec![line("4100:100")?, line("6100:-5:Processor fee")?];
+        let split: SplitLines = tag_split_lines(lines, &["6100=fees".parse()?])?.try_into()?;
+        let details = Details {
+            transaction: TransactionSelector::Reference("payout-1".parse()?),
+            from_account: None,
+            entry_id: None,
+            destination: Destination::Split { split },
+            date: None,
+            tax_category: None,
+            description: None,
+            reference: Some("split-1".parse()?),
+        };
+        let movement = Movement {
+            entry_id: 9.try_into()?,
+            from_account: "4000".parse()?,
+            destination: MovedTo::Split {
+                split: vec![
+                    MovedLine {
+                        account: "4100".parse()?,
+                        direction: DebitOrCredit::Credit,
+                        amount: minor(10_000)?,
+                        tax_category: None,
+                        memo: None,
+                    },
+                    MovedLine {
+                        account: "6100".parse()?,
+                        direction: DebitOrCredit::Debit,
+                        amount: minor(500)?,
+                        tax_category: Some("fees".into()),
+                        memo: Some("Processor fee".into()),
+                    },
+                ],
+            },
+            direction: DebitOrCredit::Credit,
+            amount: minor(9_500)?,
+            currency: Currency::USD,
+            date: NaiveDate::from_ymd_opt(2026, 3, 1).ok_or("date")?,
+        };
+        let recorded = RecordedMove {
+            movement,
+            request: details,
+            source_reference: None,
+        };
+        let value = serde_json::to_value(&recorded)?;
+        assert_eq!(
+            value["request"]["split"],
+            json!([
+                {"account": "4100", "amount": "100"},
+                {"account": "6100", "amount": "-5", "tax_category": "fees", "memo": "Processor fee"}
+            ])
+        );
+        assert!(value["request"].get("to_account").is_none());
+        assert_eq!(value["movement"]["split"][1]["direction"], "debit");
+        assert_eq!(value["movement"]["split"][1]["amount"], 500);
+        let decoded: RecordedMove = serde_json::from_value(value)?;
+        assert_eq!(decoded, recorded);
+        assert_eq!(
+            decoded.movement.summary(7.try_into()?),
+            "Split USD 95.00 on transaction #7 from account 4000 into 2 lines on accounts 4100, 6100."
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn split_lines_parse_the_cli_form() -> TestResult {
+        let parsed = line("6100:-2.90:Fees: card:visa")?;
+        assert_eq!(parsed.account, "6100".parse()?);
+        assert_eq!(parsed.amount.to_string(), "-2.90");
+        assert_eq!(parsed.tax_category, None);
+        assert_eq!(parsed.memo.as_deref(), Some("Fees: card:visa"));
+        assert_eq!(line("6100:-2.90:")?.memo, None);
+        assert_eq!(
+            line("4100:+1")?.amount.signed_minor_units(Currency::USD)?,
+            100
+        );
+        assert!(matches!(
+            line("4100:0.00"),
+            Err(CliError::RecategorizeBlocked(
+                RecategorizeBlock::SplitZeroAmount
+            ))
+        ));
+        assert!(line("4100").is_err());
+        assert!(line("4100:abc").is_err());
+        assert!(line(":12.50").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn split_tax_categories_keep_colons_and_tag_every_line_on_their_account() -> TestResult {
+        let tax: SplitTax = "4000=sched-c:1".parse()?;
+        assert_eq!(tax.category, "sched-c:1");
+        let equals: SplitTax = "6100=a=b: c".parse()?;
+        assert_eq!(equals.category, "a=b: c");
+        let lines = vec![
+            line("4000:60:Kept: retained")?,
+            line("6100:30")?,
+            line("6100:10:Second: fee")?,
+        ];
+        let tagged = tag_split_lines(lines, &[tax, "6100=sched-c:24b".parse()?])?;
+        let summary: Vec<_> = tagged
+            .iter()
+            .map(|line| (line.tax_category.as_deref(), line.memo.as_deref()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (Some("sched-c:1"), Some("Kept: retained")),
+                (Some("sched-c:24b"), None),
+                (Some("sched-c:24b"), Some("Second: fee")),
+            ]
+        );
+        for malformed in ["4000", "4000=", "4000=  ", "=sched-c:1"] {
+            assert!(
+                malformed.parse::<SplitTax>().is_err(),
+                "{malformed} was accepted"
+            );
+        }
+        let twice = tag_split_lines(
+            vec![line("4000:1")?, line("6100:1")?],
+            &["4000=a".parse()?, "4000=b".parse()?],
+        );
+        assert!(twice.is_err_and(|error| error.to_string().contains("more than once")));
+        let stray = tag_split_lines(vec![line("4000:1")?, line("6100:1")?], &["4100=a".parse()?]);
+        assert!(stray.is_err_and(|error| error.to_string().contains("no --split line")));
+        Ok(())
+    }
+
+    #[test]
+    fn a_request_names_exactly_one_destination_form() -> TestResult {
+        let lines =
+            || -> Result<Vec<SplitLine>, CliError> { Ok(vec![line("4100:1")?, line("4200:1")?]) };
+        let account: AccountCode = "4100".parse()?;
+        assert!(matches!(
+            Destination::try_from((Some(account.clone()), Vec::new())),
+            Ok(Destination::Account { .. })
+        ));
+        assert!(matches!(
+            Destination::try_from((None, lines()?)),
+            Ok(Destination::Split { .. })
+        ));
+        for selector in [(Some(account), lines()?), (None, Vec::new())] {
+            assert!(matches!(
+                Destination::try_from(selector),
+                Err(RecategorizeBlock::DestinationSelector)
+            ));
+        }
+        assert!(matches!(
+            Destination::try_from((None, vec![line("4100:1")?])),
+            Err(RecategorizeBlock::SplitSize)
+        ));
+        let too_many = vec![line("4100:1")?; MAX_SPLIT_LINES + 1];
+        assert!(matches!(
+            Destination::try_from((None, too_many)),
+            Err(RecategorizeBlock::SplitSize)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn split_sides_follow_the_source_and_must_net_to_it() -> TestResult {
+        let source = (DebitOrCredit::Credit, minor(8_500)?);
+        let sides = split_sides(source, &[10_000, -500, -1_000], Currency::USD)?;
+        assert_eq!(
+            sides,
+            vec![
+                (DebitOrCredit::Credit, minor(10_000)?),
+                (DebitOrCredit::Debit, minor(500)?),
+                (DebitOrCredit::Debit, minor(1_000)?),
+            ]
+        );
+        let Err(CliError::RecategorizeBlocked(block)) =
+            split_sides(source, &[10_000, -500], Currency::USD)
+        else {
+            return Err("unbalanced split was accepted".into());
+        };
+        assert_eq!(
+            block.to_string(),
+            "split lines total USD 95.00 but the source line is USD 85.00. Amounts are on the source line's side; use a negative amount for the opposite side"
+        );
+        Ok(())
     }
 }

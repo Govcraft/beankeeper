@@ -3,7 +3,7 @@ mod request;
 use crate::operation::Operation;
 use std::io::Write;
 
-use beankeeper::types::{AccountCode, AccountType, Currency};
+use beankeeper::types::{AccountCode, AccountType, Currency, Money};
 use chrono::{Month, NaiveDate};
 use serde::Serialize;
 
@@ -15,12 +15,14 @@ use super::{
 use crate::cli::{Cli, Command, OutputFormat, ReportCommand, resolve_format};
 use crate::commands::report_currency::resolve_report_currency;
 use crate::db;
+use crate::db::recategorized::ActivityTotals;
 use crate::db::{
     companies::{Company, CompanySlug},
     connection::{Db, ReadConn},
 };
 use crate::error::CliError;
 use crate::output;
+use crate::output::amounts::{MoneyField, format_money_grouped};
 use crate::output::chart::{self, Chart, WithChart};
 use crate::output::json::{Envelope, Meta};
 pub(crate) use request::{Comparison, ReportQuery, ReportScope};
@@ -328,7 +330,7 @@ enum ReportData {
     Vendor1099(report_tax::TaxReport<report_tax::VendorSummary>),
     Trend(report_trend::TrendReport),
     TrialBalance(StatementWindow, Vec<db::BalanceRow>),
-    Balance(StatementWindow, db::BalanceRow),
+    Balance(StatementWindow, db::BalanceRow, ActivityTotals),
     IncomeStatement(output::statements::IncomeStatement),
     BalanceSheet(output::statements::BalanceSheet),
     TaxSummary(DateRange, Currency, Vec<db::TaxSummaryRow>),
@@ -575,7 +577,7 @@ impl ReportReader<'_> {
     ) -> Result<ReportData, CliError> {
         let account = db::get_account(self.company, account.as_ref())?;
         let currency = self.currency(scope.currency)?;
-        let (debit_total, credit_total) = db::compute_account_balance(
+        let activity = db::recategorized::compute_account_activity(
             self.company,
             &account.code,
             scope.dates.from(),
@@ -591,9 +593,10 @@ impl ReportReader<'_> {
                 code: account.code,
                 name: account.name,
                 account_type: account.account_type,
-                debit_total,
-                credit_total,
+                debit_total: activity.debits,
+                credit_total: activity.credits,
             },
+            activity,
         ))
     }
 
@@ -682,7 +685,9 @@ impl ReportData {
             Self::Vendor1099(report) => report_tax::render_vendors(context, report, output),
             Self::Trend(report) => report_trend::render(context, report, output),
             Self::TrialBalance(window, rows) => render_trial_balance(context, window, rows, output),
-            Self::Balance(window, row) => render_balance(context, row, window, output),
+            Self::Balance(window, row, activity) => {
+                render_balance(context, (row, activity), window, output)
+            }
             Self::IncomeStatement(statement) => render_income_statement(context, statement, output),
             Self::BalanceSheet(sheet) => render_balance_sheet(context, sheet, output),
             Self::TaxSummary(dates, currency, rows) => {
@@ -739,13 +744,25 @@ fn render_trial_balance(
     Ok(())
 }
 
+/// An account balance with its activity net of corrections.
+#[derive(Serialize)]
+struct BalanceWithNetJson {
+    #[serde(flatten)]
+    balance: output::json::BalanceJson,
+    #[serde(flatten)]
+    net_debit_total: MoneyField,
+    #[serde(flatten)]
+    net_credit_total: MoneyField,
+}
+
 fn render_balance(
     context: &ReportPresentation<'_>,
-    balance_row: &db::BalanceRow,
+    (balance_row, activity): (&db::BalanceRow, &ActivityTotals),
     window: &StatementWindow,
     output: &mut ReportOutput<'_>,
 ) -> Result<(), CliError> {
     let currency = window.currency;
+    let money = |minor| format_money_grouped(Money::from_minor(i128::from(minor), currency));
     let (from, to) = (window.dates.from(), Some(window.dates.to()));
     match output.format {
         OutputFormat::Table => {
@@ -761,12 +778,30 @@ fn render_balance(
             let title = build_period_title("Account Balance", currency.code(), from, to);
             let rendered = output::table::render_account_balance(&params);
             print_period_table(&rendered, &title, output.writer)?;
+            writeln!(
+                output.writer,
+                "Net of corrections: debits {}, credits {}",
+                money(activity.net_debits),
+                money(activity.net_credits)
+            )?;
         }
         OutputFormat::Json => {
             let meta = context.meta().with_currency(currency);
             output.write_json(
                 meta,
-                output::json::account_balance_data(balance_row, currency),
+                BalanceWithNetJson {
+                    balance: output::json::account_balance_data(balance_row, currency),
+                    net_debit_total: MoneyField::from_minor(
+                        "net_debit_total",
+                        activity.net_debits,
+                        currency,
+                    ),
+                    net_credit_total: MoneyField::from_minor(
+                        "net_credit_total",
+                        activity.net_credits,
+                        currency,
+                    ),
+                },
                 None,
             )?;
         }

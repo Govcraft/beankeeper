@@ -6,8 +6,16 @@ releases use `beankeeper-cli-vX.Y.Z`; library releases have independent versions
 
 ## [Unreleased]
 
+### Added
+
+- Let a local agent preview or import a statement by naming a file saved in the `imports` folder beside the ledger, instead of pasting its contents. Links, paths and remote connections are refused with a typed `STATEMENT_FILE` error, previews report `row_count`, and `bk setup statement-import` accepts a file path. ([#379](https://github.com/Govcraft/beankeeper/issues/379))
+- Split one posted line across several accounts in a single recategorization with `txn_recategorize` `split` lines or repeated `bk txn recategorize --split ACCOUNT:AMOUNT[:MEMO]` with `--tax ACCOUNT=CATEGORY`, posting one journal with one receipt that undoes as a unit. A line kept on the source account keeps the source line's tax category. ([#383](https://github.com/Govcraft/beankeeper/issues/383))
+- Attribute a posted line to projects by transaction ID or reference plus account, with decimal major-unit amounts or one project for the full line. Set `project` on `txn_import` journal entries to record splits in the same batch. `txn post` and `txn import` results now list entry IDs. A skipped import replay records no split and reports the existing transaction, its entries and whether each requested project is already on the line. An ambiguous account returns `AMBIGUOUS_ENTRY` with the candidate entry IDs, and `amount_minor` remains accepted. ([#380](https://github.com/Govcraft/beankeeper/issues/380))
+
 ### Changed
 
+- Advance the ledger schema to v56 so releases that cannot read split recategorization receipts refuse the book instead of failing to list its receipts. ([#383](https://github.com/Govcraft/beankeeper/issues/383))
+- Show recategorized lines under their current account. `txn list` and `txn_list` calls with an entry filter (`account`, `tax_category`, `direction`, or an amount bound) hide a moved line and its offsetting correction line unless `include_recategorized` is set; with a date window the pair is hidden only when both transactions fall inside it, and a correction also matches description, reference and metadata filters through the transaction it corrects and names it in `recategorizes`. For example, `txn list --direction credit` now lists the correction instead of a moved sale. `txn show` marks moved lines with their destination and correcting transaction, and `report balance` and `report ledger` add activity totals net of corrections. ([#381](https://github.com/Govcraft/beankeeper/issues/381))
 - Date demo books over the current month and the two months before it, and record their sales and purchases as typed invoices and bills for fictional customers and vendors with payments applied by allocation. Embedded hosts pass a `DemoAnchor` to `create_demo_ledger` and `create_demo_ledger_from_profile`; `demo_ledger_create` returns the date as `as_of`. ([#385](https://github.com/Govcraft/beankeeper/issues/385))
 
 ### Fixed
