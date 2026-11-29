@@ -34,8 +34,15 @@ use super::{
     counterparties, projects,
     recategorize::{self, BatchTag, LineMove, Recategorization, RecategorizeBlock},
     receipts::ReceiptId,
+    rule_actions::{
+        self, ActionAuthority, ActionFacts, ActionPlan, Attribution, CategorizedLine, RecordedRule,
+        RuleEffects,
+    },
     savepoint::AuditedTx,
 };
+
+mod plan;
+
 use crate::{
     commands::reference::TransactionReference,
     db::{
@@ -46,10 +53,15 @@ use crate::{
         ids::{EntryId, TransactionId},
         metadata_filter::MetadataFilter,
         projects::{BillableState, EntryDistribution, ProjectId, SplitInput},
+        rules::{self, InactiveRuleNotice, InactiveRuleNotices, LineFacts, Rule, RuleBook, RuleId},
         transactions::{self, ConflictStrategy, ListTransactionParams, TransactionValueFilter},
     },
     error::CliError,
     output::amounts::MoneyField,
+};
+pub use plan::{
+    AttributionCounts, AttributionState, AttributionStatus, BlockedLine, BlockedLines, LineEffect,
+    LinesBlocked, RuleChange, RuleMove, StatementAccount,
 };
 
 /// The most lines one bulk correction may change, matching `txn_import`.
@@ -297,6 +309,16 @@ pub enum BulkChange {
         /// Whether each split may be billed to the project's customer.
         #[serde(default)]
         billable: BillableState,
+        /// Replace attributions to other projects instead of skipping them.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        replace_existing: bool,
+    },
+    /// Move each matched line to the account of the first categorization rule
+    /// that fires for it, and apply that rule's counterparty and project.
+    ApplyRules {
+        /// Apply only this rule. Defaults to every active rule in priority order.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rule: Option<RuleId>,
     },
 }
 
@@ -310,13 +332,15 @@ pub enum BulkKind {
     Associate,
     /// Entries attributed to a project.
     Attribute,
+    /// Lines categorized by rules.
+    ApplyRules,
 }
 
 impl BulkKind {
     const fn noun(self) -> &'static str {
         match self {
             Self::Associate => "transaction",
-            Self::Recategorize | Self::Attribute => "line",
+            Self::Recategorize | Self::Attribute | Self::ApplyRules => "line",
         }
     }
 
@@ -325,7 +349,23 @@ impl BulkKind {
             Self::Recategorize => "recategorize",
             Self::Associate => "link",
             Self::Attribute => "attribute",
+            Self::ApplyRules => "categorize",
         }
+    }
+
+    /// What the kind did, in the past tense.
+    const fn done(self) -> &'static str {
+        match self {
+            Self::Recategorize => "recategorized",
+            Self::Associate => "linked",
+            Self::Attribute => "attributed",
+            Self::ApplyRules => "categorized",
+        }
+    }
+
+    /// Whether this kind posts journal entries under one batch receipt.
+    const fn posts(self) -> bool {
+        matches!(self, Self::Recategorize | Self::ApplyRules)
     }
 }
 
@@ -335,6 +375,7 @@ impl BulkChange {
             Self::Recategorize { .. } => BulkKind::Recategorize,
             Self::Associate { .. } => BulkKind::Associate,
             Self::Attribute { .. } => BulkKind::Attribute,
+            Self::ApplyRules { .. } => BulkKind::ApplyRules,
         }
     }
 }
@@ -486,7 +527,7 @@ impl BulkRequest {
             ));
         }
         selector.check()?;
-        if kind != BulkKind::Recategorize && (reference.is_some() || conflict.is_some()) {
+        if !kind.posts() && (reference.is_some() || conflict.is_some()) {
             return Err(CliError::Validation(
                 "reference and on_conflict apply only to bulk recategorization".into(),
             ));
@@ -518,7 +559,7 @@ impl BulkRequest {
 
     /// Whether this request posts journal entries and uses the posting policy.
     pub(crate) const fn posts(&self) -> bool {
-        matches!(self.change, BulkChange::Recategorize { .. })
+        self.kind().posts()
     }
 
     /// Whether two requests ask for the same change, ignoring the retry strategy.
@@ -566,8 +607,11 @@ impl BulkRequest {
 
     /// Apply the change to every matched line inside the caller's write scope.
     ///
-    /// Each line is changed exactly as the single form would change it. Any
-    /// failure returns an error, and the caller's savepoint discards the batch.
+    /// Each line is changed exactly as the single form would change it. A
+    /// line a guard refuses fails the whole batch with [`LinesBlocked`], which
+    /// names every refused line; `rule apply` instead leaves such lines out
+    /// and reports them. Any other failure returns an error, and the caller's
+    /// savepoint discards the batch.
     ///
     /// # Errors
     /// Returns selection, validation, period or storage errors, and
@@ -582,8 +626,9 @@ impl BulkRequest {
             return Ok(recorded);
         }
         let selection = self.selection(company)?;
+        let planned = self.plan(tx, actor, company, selection, None)?;
         if let Some(expected) = &self.expected {
-            let current = selection.token();
+            let current = planned.selection.token();
             if current != *expected {
                 return Err(SelectionChanged::Token {
                     previewed: expected.count(),
@@ -592,17 +637,19 @@ impl BulkRequest {
                 .into());
             }
         }
-        self.apply_selection(tx, actor, company, selection)
+        self.apply_planned(tx, actor, company, planned)
     }
 
     /// Apply the change to exactly the lines frozen in a proposal.
     ///
     /// New lines that match the selector are never picked up. If any frozen
-    /// line is no longer eligible, nothing is written.
+    /// line is no longer eligible, or its previewed effect changed, nothing
+    /// is written.
     ///
     /// # Errors
-    /// Returns [`SelectionChanged::Frozen`] for ineligible lines, or the same
-    /// errors as [`Self::apply`].
+    /// Returns [`SelectionChanged::Frozen`] for ineligible or changed lines,
+    /// [`LinesBlocked`] when a guard refuses a frozen line, or the same errors
+    /// as [`Self::apply`].
     pub(in crate::db) fn apply_frozen(
         &self,
         tx: &AuditedTx<'_>,
@@ -614,16 +661,17 @@ impl BulkRequest {
             return Ok(recorded);
         }
         let current = self.selection_of(company, &frozen.lines)?;
-        let lines = frozen.resolve(current.lines)?;
-        self.apply_selection(
-            tx,
-            actor,
-            company,
-            Selection {
-                lines,
-                excluded: Vec::new(),
-            },
-        )
+        let mut planned = self.plan(tx, actor, company, current, Some(frozen))?;
+        if !planned.report.blocked.is_empty() {
+            return Err(LinesBlocked::new(self.kind().done(), planned.report.blocked).into());
+        }
+        let (lines, work) = frozen.resolve(planned.selection.lines, planned.work)?;
+        planned.selection = Selection {
+            lines,
+            excluded: Vec::new(),
+        };
+        planned.work = work;
+        self.apply_planned(tx, actor, company, planned)
     }
 
     /// Validate the batch as a dry run and summarize what it would change.
@@ -640,14 +688,208 @@ impl BulkRequest {
             .map(BulkOutcome::into_dry_run)
     }
 
-    fn apply_selection(
+    /// Decide what the change does to each selected line.
+    ///
+    /// For `rule apply`, lines no rule changes are dropped and counted, and
+    /// lines a guard refuses are dropped and reported, so the selection holds
+    /// exactly the lines that will change. With a frozen selection, each line
+    /// is planned with the rule version frozen for it.
+    fn plan(
         &self,
         tx: &AuditedTx<'_>,
         actor: &Actor,
         company: &Company<'_>,
         selection: Selection,
+        frozen: Option<&FrozenSelection>,
+    ) -> Result<Planned, CliError> {
+        let Selection {
+            lines: selected,
+            excluded,
+        } = selection;
+        let mut report = PlanReport::default();
+        let mut lines = Vec::with_capacity(selected.len());
+        let mut work = Vec::with_capacity(selected.len());
+        match &self.change {
+            BulkChange::Recategorize { .. } => {
+                for line in selected {
+                    lines.push(line);
+                    work.push(LineWork::Move);
+                }
+            }
+            BulkChange::Associate {
+                counterparty,
+                replace_existing,
+            } => {
+                for mut line in selected {
+                    let status =
+                        LinkStatus::of(line.linked.as_ref(), counterparty, *replace_existing);
+                    line.effect = Some(LineEffect::Link {
+                        linked: line.linked.clone(),
+                    });
+                    lines.push(line);
+                    work.push(LineWork::Link(status));
+                }
+            }
+            BulkChange::Attribute {
+                project,
+                billable,
+                replace_existing,
+                ..
+            } => {
+                for mut line in selected {
+                    let entry = line.entry_id()?;
+                    let current = rule_actions::attribution(company, entry)?;
+                    let exact = attributed_in_full(
+                        company,
+                        entry,
+                        &SplitInput {
+                            project: project.clone(),
+                            amount_minor: line.amount,
+                            billable: *billable,
+                        },
+                    )?;
+                    let status = AttributionStatus::of(&current, project, exact, *replace_existing);
+                    line.effect = Some(LineEffect::Attribution {
+                        current: AttributionState::from(&current),
+                    });
+                    lines.push(line);
+                    work.push(LineWork::Attribute(status));
+                }
+            }
+            BulkChange::ApplyRules { rule } => {
+                (lines, work) = self.plan_rules(
+                    tx,
+                    actor,
+                    company,
+                    (selected, rule.as_ref(), frozen),
+                    &mut report,
+                )?;
+            }
+        }
+        Ok(Planned {
+            selection: Selection { lines, excluded },
+            work,
+            report,
+        })
+    }
+
+    /// Plan `rule apply`: fire each line's rule and keep the lines that change.
+    fn plan_rules(
+        &self,
+        tx: &AuditedTx<'_>,
+        actor: &Actor,
+        company: &Company<'_>,
+        (selected, rule, frozen): (Vec<MatchedLine>, Option<&RuleId>, Option<&FrozenSelection>),
+        report: &mut PlanReport,
+    ) -> Result<(Vec<MatchedLine>, Vec<LineWork>), CliError> {
+        let mut lines = Vec::with_capacity(selected.len());
+        let mut work = Vec::with_capacity(selected.len());
+        if let Some(account) = &self.selector.account {
+            plan::refuse_statement_account(company, account)?;
+        }
+        let book = match (frozen, rule) {
+            (Some(_), _) => None,
+            (None, Some(id)) => Some(RuleBook::of_active(vec![rules::get_active_rule(
+                company, id,
+            )?])),
+            (None, None) => Some(RuleBook::load(company)?),
+        };
+        let authority = match frozen {
+            Some(_) => ActionAuthority::Allowed,
+            None => ActionAuthority::of(tx, actor)?,
+        };
+        let mut notices = InactiveRuleNotices::default();
+        for line in selected {
+            let book = match &book {
+                Some(book) => std::borrow::Cow::Borrowed(book),
+                None => match frozen.and_then(|frozen| frozen.rule_for(&line)) {
+                    Some(id) => match rules::get_active_rule(company, id) {
+                        Ok(rule) => std::borrow::Cow::Owned(RuleBook::of_active(vec![rule])),
+                        Err(error) => {
+                            // The frozen rule version was amended, deleted or
+                            // lost a target: the line drops out, and the frozen
+                            // selection names it as changed.
+                            plan::guard_refusal(error)?;
+                            continue;
+                        }
+                    },
+                    None => std::borrow::Cow::Owned(RuleBook::default()),
+                },
+            };
+            match plan_rule_line(company, &line, &book, &mut notices)? {
+                RulePlanned::NotMatched => report.not_matched += 1,
+                RulePlanned::Unchanged => report.unchanged += 1,
+                RulePlanned::Blocked(refusal) => report.block(&line, refusal),
+                RulePlanned::Change(change) => {
+                    if authority == ActionAuthority::Denied && change.rule.has_actions() {
+                        return Err(CliError::Forbidden(format!(
+                            "rule {} links a counterparty or attributes a project, which this credential may not do (it lacks the capability counterparty_associate and project_split require). Use a credential with bookkeeping access, or apply a rule without actions",
+                            change.rule.id()
+                        )));
+                    }
+                    let mut line = line;
+                    line.rule = Some(change.rule.id().clone());
+                    line.change = Some(change.change);
+                    line.effect = Some(LineEffect::Rule(RuleMove::of(
+                        &change.rule,
+                        (change.change, change.move_date),
+                        &change.actions,
+                    )));
+                    lines.push(line);
+                    work.push(LineWork::Rule(change));
+                }
+            }
+        }
+        report.inactive_rules = notices.finish();
+        report.rules = true;
+        self.probe_rules(tx, actor, company, (lines, work), report)
+    }
+
+    /// Try each planned rule change alone and leave out the lines a guard refuses.
+    fn probe_rules(
+        &self,
+        tx: &AuditedTx<'_>,
+        actor: &Actor,
+        company: &Company<'_>,
+        (lines, work): (Vec<MatchedLine>, Vec<LineWork>),
+        report: &mut PlanReport,
+    ) -> Result<(Vec<MatchedLine>, Vec<LineWork>), CliError> {
+        let mut kept_lines = Vec::with_capacity(lines.len());
+        let mut kept_work = Vec::with_capacity(work.len());
+        for (line, planned) in lines.into_iter().zip(work) {
+            let LineWork::Rule(change) = &planned else {
+                kept_lines.push(line);
+                kept_work.push(planned);
+                continue;
+            };
+            let probe = tx.preview_nested("sp_rule_probe", |tx| {
+                Ok(self
+                    .apply_rule_line(tx, actor, company, (&line, change), None)
+                    .map(drop))
+            })?;
+            match probe {
+                Ok(()) => {
+                    kept_lines.push(line);
+                    kept_work.push(planned);
+                }
+                Err(error) => report.block(&line, plan::guard_refusal(error)?),
+            }
+        }
+        Ok((kept_lines, kept_work))
+    }
+
+    fn apply_planned(
+        &self,
+        tx: &AuditedTx<'_>,
+        actor: &Actor,
+        company: &Company<'_>,
+        planned: Planned,
     ) -> Result<BulkOutcome, CliError> {
-        let lines = &selection.lines;
+        let Planned {
+            selection,
+            work,
+            report,
+        } = planned;
         let results = match &self.change {
             BulkChange::Recategorize {
                 to_account,
@@ -655,48 +897,183 @@ impl BulkRequest {
                 tax_category,
                 description,
             } => {
-                let references = lines
-                    .iter()
-                    .enumerate()
-                    .map(|(position, line)| self.member_reference(position, line))
-                    .collect::<Result<Vec<_>, CliError>>()?;
-                check_member_references(company, &references)?;
-                let moves = references
-                    .into_iter()
-                    .map(|reference| LineMove {
-                        to_account: to_account.clone(),
-                        date: *date,
-                        tax_category: tax_category.clone(),
-                        description: description.clone(),
+                let template = LineMove {
+                    to_account: to_account.clone(),
+                    date: *date,
+                    tax_category: tax_category.clone(),
+                    description: description.clone(),
+                    reference: None,
+                };
+                let batch = self.batch(company, selection.lines.iter())?;
+                self.guarded(tx, &selection.lines, |tx, position, line| {
+                    let (reference, tag) = batch.member(position, None);
+                    let change = LineMove {
                         reference,
-                    })
-                    .collect();
-                self.recategorize(tx, actor, company, lines, moves)?
+                        ..template.clone()
+                    };
+                    self.recategorize_line(tx, actor, company, (line, change), tag)
+                })?
             }
-            BulkChange::Associate {
-                counterparty,
-                replace_existing,
-            } => lines
-                .iter()
-                .map(|line| associate(tx, actor, company, line, counterparty, *replace_existing))
-                .collect::<Result<_, CliError>>()?,
+            BulkChange::Associate { counterparty, .. } => {
+                self.guarded(tx, &selection.lines, |tx, position, line| {
+                    let LineWork::Link(status) = work[position] else {
+                        return Err(planned_mismatch());
+                    };
+                    associate(tx, actor, company, line, counterparty, status)
+                })?
+            }
             BulkChange::Attribute {
                 project,
                 date,
                 billable,
-            } => lines
-                .iter()
-                .map(|line| {
-                    let target = ProjectTarget {
-                        project,
-                        date: *date,
-                        billable: *billable,
-                    };
-                    attribute(tx, actor, company, line, &target)
-                })
-                .collect::<Result<_, CliError>>()?,
+                ..
+            } => self.guarded(tx, &selection.lines, |tx, position, line| {
+                let LineWork::Attribute(status) = work[position] else {
+                    return Err(planned_mismatch());
+                };
+                let target = ProjectTarget {
+                    project,
+                    date: *date,
+                    billable: *billable,
+                };
+                attribute(tx, actor, company, line, &target, status)
+            })?,
+            BulkChange::ApplyRules { .. } => {
+                self.apply_rules(tx, actor, company, &selection.lines, &work)?
+            }
         };
-        BulkOutcome::new(self.kind(), selection, results, Recorded::No)
+        BulkOutcome::new(self.kind(), selection, results, Recorded::No, report)
+    }
+
+    /// Change each line in its own savepoint and collect every guard refusal.
+    ///
+    /// Any refusal fails the batch with [`LinesBlocked`] naming every refused
+    /// line; storage errors stop at once.
+    fn guarded(
+        &self,
+        tx: &AuditedTx<'_>,
+        lines: &[MatchedLine],
+        mut change: impl FnMut(&AuditedTx<'_>, usize, &MatchedLine) -> Result<LineResult, CliError>,
+    ) -> Result<Vec<LineResult>, CliError> {
+        let mut results = Vec::with_capacity(lines.len());
+        let mut blocked = BlockedLines::default();
+        for (position, line) in lines.iter().enumerate() {
+            match tx.nested("sp_bulk_line", |tx| change(tx, position, line)) {
+                Ok(result) => results.push(result),
+                Err(error) => blocked.push(blocked_line(line, plan::guard_refusal(error)?)),
+            }
+        }
+        if blocked.is_empty() {
+            Ok(results)
+        } else {
+            Err(LinesBlocked::new(self.kind().done(), blocked).into())
+        }
+    }
+
+    /// Categorize each planned line: moves first under one batch receipt,
+    /// then each line's actions, then the actions of lines already on the
+    /// rule's account.
+    fn apply_rules(
+        &self,
+        tx: &AuditedTx<'_>,
+        actor: &Actor,
+        company: &Company<'_>,
+        lines: &[MatchedLine],
+        work: &[LineWork],
+    ) -> Result<Vec<LineResult>, CliError> {
+        let moves = |(_, planned): &(&MatchedLine, &LineWork)| matches!(planned, LineWork::Rule(change) if change.change == RuleChange::Move);
+        let batch = self.batch(
+            company,
+            lines.iter().zip(work).filter(moves).map(|(line, _)| line),
+        )?;
+        let mut position = 0;
+        lines
+            .iter()
+            .zip(work)
+            .map(|(line, planned)| {
+                let LineWork::Rule(change) = planned else {
+                    return Err(planned_mismatch());
+                };
+                let member = (change.change == RuleChange::Move).then(|| {
+                    let at = position;
+                    position += 1;
+                    batch.member(at, Some(RecordedRule::of(&change.rule, &change.actions)))
+                });
+                self.apply_rule_line(tx, actor, company, (line, change), member)
+                    .map_err(|error| line_failed(line, error))
+            })
+            .collect()
+    }
+
+    /// Move one line to its rule's account, when planned, and apply the
+    /// rule's actions to the categorized entry.
+    fn apply_rule_line(
+        &self,
+        tx: &AuditedTx<'_>,
+        actor: &Actor,
+        company: &Company<'_>,
+        (line, change): (&MatchedLine, &RuleLine),
+        tag: Option<(Option<TransactionReference>, BatchTag)>,
+    ) -> Result<LineResult, CliError> {
+        let entry = line.entry.as_ref().ok_or_else(planned_mismatch)?;
+        let (mut result, categorized) = match change.change {
+            RuleChange::ActionsOnly => (
+                LineResult::from_receipt(None),
+                CategorizedLine {
+                    transaction: line.transaction_id,
+                    entry: entry.entry_id,
+                },
+            ),
+            RuleChange::Move => {
+                let (reference, tag) = tag.unwrap_or_else(|| (None, probe_tag()));
+                let to_account = change.rule.account_code().clone();
+                let movement = LineMove {
+                    to_account,
+                    date: change.move_date,
+                    tax_category: None,
+                    description: None,
+                    reference,
+                };
+                let result = self.recategorize_line(tx, actor, company, (line, movement), tag)?;
+                let posting = result.posting_id.ok_or_else(planned_mismatch)?;
+                let categorized = CategorizedLine::find(
+                    company,
+                    line.transaction_id,
+                    posting,
+                    &change.rule,
+                    entry.direction,
+                )?;
+                (result, categorized)
+            }
+        };
+        result.effects =
+            rule_actions::apply(tx, actor, company, categorized, change.actions.clone())?;
+        if change.change == RuleChange::ActionsOnly {
+            result.skipped = result.effects.counterparty_receipt_id.is_none()
+                && result.effects.project_receipt_id.is_none();
+        }
+        Ok(result)
+    }
+
+    /// The batch key, intent and member references shared by the moves of one
+    /// request, refusing a batch whose derived references are already in use.
+    fn batch<'l>(
+        &self,
+        company: &Company<'_>,
+        members: impl Iterator<Item = &'l MatchedLine>,
+    ) -> Result<Batch, CliError> {
+        let intent = serde_json::to_string(&BatchIntent::from(self))
+            .map_err(|error| CliError::General(format!("bulk request: {error}")))?;
+        let references = members
+            .enumerate()
+            .map(|(position, line)| self.member_reference(position, line))
+            .collect::<Result<Vec<_>, CliError>>()?;
+        check_member_references(company, &references)?;
+        Ok(Batch {
+            key: "bulk".create_type_id::<V7>().to_string(),
+            intent,
+            references,
+        })
     }
 
     /// The reference of one batch member: the batch reference first, then
@@ -720,56 +1097,43 @@ impl BulkRequest {
         })
     }
 
-    fn recategorize(
+    fn recategorize_line(
         &self,
         tx: &AuditedTx<'_>,
         actor: &Actor,
         company: &Company<'_>,
-        lines: &[MatchedLine],
-        moves: Vec<LineMove>,
-    ) -> Result<Vec<LineResult>, CliError> {
+        (line, change): (&MatchedLine, LineMove),
+        tag: BatchTag,
+    ) -> Result<LineResult, CliError> {
         let Some(from_account) = &self.selector.account else {
             return Err(CliError::Validation(
                 "a source account is required for bulk recategorization".into(),
             ));
         };
-        let key = "bulk".create_type_id::<V7>().to_string();
-        let intent = serde_json::to_string(&BatchIntent::from(self))
-            .map_err(|error| CliError::General(format!("bulk request: {error}")))?;
-        lines
-            .iter()
-            .zip(moves)
-            .enumerate()
-            .map(|(position, (line, change))| {
-                let entry = line.entry_id()?;
-                let request = Recategorization::line(
-                    line.transaction_id,
-                    entry,
-                    from_account.clone(),
-                    change,
-                );
-                let tag = BatchTag {
-                    key: key.clone(),
-                    position,
-                    size: lines.len(),
-                    intent: (position == 0).then(|| intent.clone()),
-                };
-                let applied = request.apply_in_batch(tx, actor, company, tag)?;
-                Ok(LineResult {
-                    posting_id: Some(applied.posting()),
-                    receipt_id: Some(applied.receipt()),
-                    link: None,
-                    skipped: false,
-                })
-            })
-            .collect()
+        let request = Recategorization::line(
+            line.transaction_id,
+            line.entry_id()?,
+            from_account.clone(),
+            change,
+        );
+        let applied = request.apply_in_batch(tx, actor, company, tag)?;
+        Ok(LineResult {
+            posting_id: Some(applied.posting()),
+            receipt_id: Some(applied.receipt()),
+            link: None,
+            attribution: None,
+            skipped: false,
+            effects: RuleEffects::default(),
+        })
     }
 
     /// The recorded batch for an exact retry by reference, if one exists.
     ///
     /// A recorded batch is returned as skipped in every mode, including a dry
     /// run and a propose-only request, even after it was undone or when the
-    /// selector would now match other lines.
+    /// selector would now match other lines. It reports the same lines,
+    /// rules and action receipts as the original apply, and how many of its
+    /// moves are still in effect.
     ///
     /// # Errors
     /// Returns [`RecategorizeBlock::ReferenceConflict`] when the reference is
@@ -794,20 +1158,41 @@ impl BulkRequest {
         let lead = recategorize::batch_member_at(company, posting)?
             .filter(|member| member.tag.intent.as_deref() == Some(intent.as_str()))
             .ok_or(RecategorizeBlock::ReferenceConflict)?;
-        let undone = posting_reversed(company, posting)?;
         let members = recategorize::batch_members(company, &lead.tag.key)?;
+        let postings: Vec<_> = members
+            .iter()
+            .map(|member| (member.applied.receipt(), member.applied.posting()))
+            .collect();
+        let in_effect =
+            super::receipts::members_in_effect(company.read(), company.slug(), &postings)?;
         let mut lines = Vec::with_capacity(members.len());
         let mut results = Vec::with_capacity(members.len());
+        let report = PlanReport {
+            rules: self.kind() == BulkKind::ApplyRules,
+            ..PlanReport::default()
+        };
         for member in members {
+            let rule = member.tag.rule.clone();
             let applied = member.applied.into_retry();
-            lines.push(MatchedLine::moved(company, &applied)?);
+            let mut line = MatchedLine::moved(company, &applied)?;
+            let mut effects = RuleEffects::default();
+            if let Some(recorded) = rule {
+                let categorized = categorized_move(company, &line, applied.posting())?;
+                effects = recorded.effects(company, categorized, applied.receipt())?;
+                line.rule = Some(recorded.rule);
+                line.change = Some(RuleChange::Move);
+            }
+            lines.push(line);
             results.push(LineResult {
                 posting_id: Some(applied.posting()),
                 receipt_id: Some(applied.receipt()),
                 link: None,
+                attribution: None,
                 skipped: true,
+                effects,
             });
         }
+        let total = postings.len();
         BulkOutcome::new(
             self.kind(),
             Selection {
@@ -815,12 +1200,282 @@ impl BulkRequest {
                 excluded: Vec::new(),
             },
             results,
-            Recorded::Yes { undone },
+            Recorded::Yes { total, in_effect },
+            report,
         )
         .map(Some)
     }
 }
 
+/// The key, intent and member references shared by the moves of one batch.
+struct Batch {
+    key: String,
+    intent: String,
+    references: Vec<Option<TransactionReference>>,
+}
+
+impl Batch {
+    /// The posting reference and batch membership of the move at `position`.
+    fn member(
+        &self,
+        position: usize,
+        rule: Option<RecordedRule>,
+    ) -> (Option<TransactionReference>, BatchTag) {
+        let tag = BatchTag {
+            key: self.key.clone(),
+            position,
+            size: self.references.len(),
+            intent: (position == 0).then(|| self.intent.clone()),
+            rule,
+        };
+        (self.references.get(position).cloned().flatten(), tag)
+    }
+}
+
+/// The batch membership of a rolled-back probe of one move.
+fn probe_tag() -> BatchTag {
+    BatchTag {
+        key: "probe".into(),
+        position: 0,
+        size: 1,
+        intent: None,
+        rule: None,
+    }
+}
+
+/// The planned change to every selected line, and what the plan left out.
+struct Planned {
+    selection: Selection,
+    work: Vec<LineWork>,
+    report: PlanReport,
+}
+
+/// Lines a `rule apply` plan left out, and inactive rules it passed over.
+#[derive(Debug, Clone, Default)]
+struct PlanReport {
+    /// Whether this report belongs to `rule apply`.
+    rules: bool,
+    not_matched: usize,
+    unchanged: usize,
+    blocked: BlockedLines,
+    inactive_rules: Vec<InactiveRuleNotice>,
+}
+
+impl PlanReport {
+    fn block(&mut self, line: &MatchedLine, refusal: (crate::error::ErrorCode, String)) {
+        self.blocked.push(blocked_line(line, refusal));
+    }
+}
+
+fn blocked_line(
+    line: &MatchedLine,
+    (code, reason): (crate::error::ErrorCode, String),
+) -> BlockedLine {
+    BlockedLine {
+        transaction_id: line.transaction_id,
+        entry_id: line.entry.as_ref().map(|entry| entry.entry_id),
+        date: line.date,
+        code,
+        reason,
+    }
+}
+
+/// An apply-time failure of one line, wrapped with the line's identity.
+fn line_failed(line: &MatchedLine, error: CliError) -> CliError {
+    match plan::guard_refusal(error) {
+        Ok(refusal) => {
+            let mut blocked = BlockedLines::default();
+            blocked.push(blocked_line(line, refusal));
+            LinesBlocked::new(BulkKind::ApplyRules.done(), blocked).into()
+        }
+        Err(error) => error,
+    }
+}
+
+/// The entry a recorded move put on its destination account.
+fn categorized_move(
+    company: &Company<'_>,
+    line: &MatchedLine,
+    posting: TransactionId,
+) -> Result<CategorizedLine, CliError> {
+    let moved = line.entry.as_ref().ok_or_else(planned_mismatch)?;
+    let entry = company
+        .read()
+        .query_row(
+            "SELECT id FROM entries WHERE company_slug = ?1 AND transaction_id = ?2
+               AND direction = ?3 AND account_code <> ?4 ORDER BY id LIMIT 1",
+            params![
+                company.slug(),
+                posting,
+                moved.direction,
+                moved.account.as_str()
+            ],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or_else(planned_mismatch)?;
+    Ok(CategorizedLine {
+        transaction: line.transaction_id,
+        entry,
+    })
+}
+
+fn planned_mismatch() -> CliError {
+    CliError::Database("a bulk line was applied without its planned change".into())
+}
+
+/// The planned change to one selected line.
+#[derive(Debug, Clone)]
+enum LineWork {
+    /// Move the line to the request's account.
+    Move,
+    /// Link the transaction, keep it, or replace its link.
+    Link(LinkStatus),
+    /// Attribute the entry, keep it, or replace its attribution.
+    Attribute(AttributionStatus),
+    /// Apply a rule.
+    Rule(Box<RuleLine>),
+}
+
+/// A rule's planned change to one line.
+#[derive(Debug, Clone)]
+struct RuleLine {
+    rule: Rule,
+    change: RuleChange,
+    actions: ActionPlan,
+    /// The move's date when it is later than the line's date.
+    move_date: Option<NaiveDate>,
+}
+
+/// What the rules do to one line.
+enum RulePlanned {
+    NotMatched,
+    Unchanged,
+    Blocked((crate::error::ErrorCode, String)),
+    Change(Box<RuleLine>),
+}
+
+/// Plan the first active rule that fires for a posted line.
+///
+/// The direction is read from the statement-side line, and a transaction
+/// linked to a counterparty uses that link.
+fn plan_rule_line(
+    company: &Company<'_>,
+    line: &MatchedLine,
+    book: &RuleBook,
+    notices: &mut InactiveRuleNotices,
+) -> Result<RulePlanned, CliError> {
+    let Some(entry) = &line.entry else {
+        return Ok(RulePlanned::NotMatched);
+    };
+    let linked = rule_actions::linked_counterparty(company, line.transaction_id)?;
+    let facts = LineFacts {
+        description: &line.description,
+        direction: plan::statement_flow(
+            company,
+            line.transaction_id,
+            (entry.entry_id, entry.direction),
+        )?,
+        amount: Some(line.money()),
+        counterparty: linked.as_ref(),
+    };
+    let firing = book.fire(&facts);
+    notices.note(&firing);
+    let Some(rule) = firing.rule else {
+        return Ok(RulePlanned::NotMatched);
+    };
+    let mut move_date = None;
+    let change = if rule.account_code() == &entry.account {
+        RuleChange::ActionsOnly
+    } else {
+        let elsewhere: bool = company.read().query_row(
+            "SELECT EXISTS(SELECT 1 FROM entries WHERE company_slug = ?1 AND transaction_id = ?2
+               AND id <> ?3 AND account_code = ?4)",
+            params![
+                company.slug(),
+                line.transaction_id,
+                entry.entry_id,
+                rule.account_code().as_str()
+            ],
+            |row| row.get(0),
+        )?;
+        if elsewhere {
+            return Ok(RulePlanned::Blocked((
+                crate::error::ErrorCode::Validation,
+                format!(
+                    "rule {} selects account '{}', which is already on this transaction",
+                    rule.id(),
+                    rule.account_code()
+                ),
+            )));
+        }
+        match rule_move_date(company, line, entry.entry_id)? {
+            Ok(date) => move_date = date,
+            Err(refusal) => return Ok(RulePlanned::Blocked(refusal)),
+        }
+        RuleChange::Move
+    };
+    let attribution = match change {
+        RuleChange::Move => Attribution::None,
+        RuleChange::ActionsOnly => rule_actions::attribution(company, entry.entry_id)?,
+    };
+    let project_currency = rule
+        .set_project()
+        .map(|project| {
+            crate::db::projects::find_project(company, project).map(|found| found.terms.currency)
+        })
+        .transpose()?;
+    let actions = rule_actions::plan(
+        rule,
+        &ActionFacts {
+            linked: linked.clone(),
+            line_currency: line.currency,
+            project_currency,
+            attribution,
+            authority: ActionAuthority::Allowed,
+        },
+    );
+    if change == RuleChange::ActionsOnly && !actions.writes() {
+        return Ok(RulePlanned::Unchanged);
+    }
+    Ok(RulePlanned::Change(Box::new(RuleLine {
+        rule: rule.clone(),
+        change,
+        actions,
+        move_date,
+    })))
+}
+
+/// The date a rule moves a line on, when it differs from the line's date.
+///
+/// A move is dated on the line's date, or on the date the line's last move
+/// was undone when that is later, which the recategorize guard requires. A
+/// line in a closed period is refused, so a move never carries it into
+/// another period.
+///
+/// # Errors
+/// Returns storage errors; a closed period is a refusal for the line.
+fn rule_move_date(
+    company: &Company<'_>,
+    line: &MatchedLine,
+    entry: EntryId,
+) -> Result<Result<Option<NaiveDate>, (crate::error::ErrorCode, String)>, CliError> {
+    if let Err(error) =
+        crate::db::periods::check_open_date(company.read(), company.slug(), line.date)
+    {
+        return Ok(Err(plan::guard_refusal(error)?));
+    }
+    let history = recategorize::MoveHistory::load(company, line.transaction_id, Some(entry))?;
+    Ok(Ok(later_undo(line.date, &history)))
+}
+
+/// The undo date of a line's last move, when it is later than the line's date.
+fn later_undo(date: NaiveDate, history: &recategorize::MoveHistory) -> Option<NaiveDate> {
+    match *history {
+        recategorize::MoveHistory::UndoneOn(undo) if undo > date => Some(undo),
+        _ => None,
+    }
+}
 /// Refuse a batch whose derived member references are already in use.
 fn check_member_references(
     company: &Company<'_>,
@@ -834,15 +1489,6 @@ fn check_member_references(
         }
     }
     Ok(())
-}
-
-fn posting_reversed(company: &Company<'_>, posting: TransactionId) -> Result<bool, CliError> {
-    Ok(company.read().query_row(
-        "SELECT EXISTS(SELECT 1 FROM posting_reversals
-         WHERE company_slug = ?1 AND original_id = CAST(?2 AS TEXT))",
-        params![company.slug(), posting],
-        |row| row.get(0),
-    )?)
 }
 
 /// The SQL that lists a selector's lines with an exclusion reason for each.
@@ -917,7 +1563,7 @@ impl SelectionQuery {
                         .into(),
                 ));
             }
-            let correction = if kind == BulkKind::Recategorize {
+            let correction = if kind.posts() {
                 format!(
                     "WHEN EXISTS (SELECT 1 FROM {audit} fix WHERE fix.company_slug = ?1
                        AND fix.action = 'recategorize' AND fix.related_posting = t.id)
@@ -1071,15 +1717,12 @@ fn associate(
     company: &Company<'_>,
     line: &MatchedLine,
     counterparty: &CounterpartyId,
-    replace: bool,
+    status: LinkStatus,
 ) -> Result<LineResult, CliError> {
-    let status = LinkStatus::of(line.linked.as_ref(), counterparty, replace);
     if !status.writes() {
         return Ok(LineResult {
-            posting_id: None,
-            receipt_id: None,
             link: Some(status),
-            skipped: true,
+            ..LineResult::from_receipt(None)
         });
     }
     let result = counterparties::associate(
@@ -1095,10 +1738,8 @@ fn associate(
         ));
     };
     Ok(LineResult {
-        posting_id: None,
-        skipped: receipt_id.is_none(),
-        receipt_id,
         link: Some(status),
+        ..LineResult::from_receipt(receipt_id)
     })
 }
 
@@ -1115,26 +1756,29 @@ fn attribute(
     company: &Company<'_>,
     line: &MatchedLine,
     target: &ProjectTarget<'_>,
+    status: AttributionStatus,
 ) -> Result<LineResult, CliError> {
     let ProjectTarget {
         project,
         date,
         billable,
     } = *target;
-    let entry = line.entry_id()?;
+    if !status.writes() {
+        return Ok(LineResult {
+            attribution: Some(status),
+            ..LineResult::from_receipt(None)
+        });
+    }
     let split = SplitInput {
         project: project.clone(),
         amount_minor: line.amount,
         billable,
     };
-    if attributed_in_full(company, entry, &split)? {
-        return Ok(LineResult::from_receipt(None));
-    }
     let change = projects::set_splits(
         tx,
         actor,
         company,
-        entry,
+        line.entry_id()?,
         date.unwrap_or(line.date),
         vec![split],
     )?;
@@ -1143,7 +1787,10 @@ fn attribute(
             "project attribution returned another change".into(),
         ));
     };
-    Ok(LineResult::from_receipt(Some(receipt_id)))
+    Ok(LineResult {
+        attribution: Some(status),
+        ..LineResult::from_receipt(Some(receipt_id))
+    })
 }
 
 /// Whether the entry's current distribution already is exactly this full split.
@@ -1226,6 +1873,15 @@ pub struct MatchedLine {
         skip_serializing_if = "Option::is_none"
     )]
     pub linked: Option<CounterpartyId>,
+    /// The categorization rule that fired for this line, when rules were applied.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rule: Option<RuleId>,
+    /// Whether the rule moves the line or only applies its actions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub change: Option<RuleChange>,
+    /// The previewed effect the selection token covers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effect: Option<LineEffect>,
     #[serde(skip)]
     sides: Sides,
 }
@@ -1254,6 +1910,9 @@ impl MatchedLine {
                 credit: row.get(9)?,
             },
             linked: row.get(10)?,
+            rule: None,
+            change: None,
+            effect: None,
         })
     }
 
@@ -1276,6 +1935,9 @@ impl MatchedLine {
             amount,
             currency,
             linked: None,
+            rule: None,
+            change: None,
+            effect: None,
             sides: Sides::of(direction, amount),
         })
     }
@@ -1306,9 +1968,17 @@ pub struct LineKey {
     pub amount: PositiveMinorUnits,
     /// Transaction currency.
     pub currency: Currency,
+    /// The previewed effect: the link, attribution or rule outcome.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect: Option<LineEffect>,
 }
 
 impl LineKey {
+    /// Whether two keys name the same line, whatever its effect.
+    fn same_line(&self, other: &Self) -> bool {
+        self.transaction_id == other.transaction_id && self.entry_id == other.entry_id
+    }
+
     fn label(&self) -> String {
         self.entry_id.map_or_else(
             || format!("transaction #{}", self.transaction_id),
@@ -1324,6 +1994,7 @@ impl From<&MatchedLine> for LineKey {
             entry_id: line.entry.as_ref().map(|entry| entry.entry_id),
             amount: line.amount,
             currency: line.currency,
+            effect: line.effect.clone(),
         }
     }
 }
@@ -1349,9 +2020,13 @@ impl SelectionToken {
             let entry = line
                 .entry_id
                 .map_or_else(|| "-".to_owned(), |entry| entry.to_string());
+            let effect = line
+                .effect
+                .as_ref()
+                .map_or_else(String::new, |effect| format!(":{}", effect.digest_text()));
             hash.update(
                 format!(
-                    "{}:{entry}:{}:{}\n",
+                    "{}:{entry}:{}:{}{effect}\n",
                     line.transaction_id,
                     line.amount.minor_units(),
                     line.currency.code()
@@ -1496,7 +2171,7 @@ impl Serialize for CurrencyTotal {
 }
 
 /// What the batch recorded for one matched line.
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 struct LineResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     posting_id: Option<TransactionId>,
@@ -1504,16 +2179,23 @@ struct LineResult {
     receipt_id: Option<ReceiptId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     link: Option<LinkStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attribution: Option<AttributionStatus>,
     skipped: bool,
+    /// Receipts of a fired rule's counterparty and project actions.
+    #[serde(flatten)]
+    effects: RuleEffects,
 }
 
 impl LineResult {
-    const fn from_receipt(receipt_id: Option<ReceiptId>) -> Self {
+    fn from_receipt(receipt_id: Option<ReceiptId>) -> Self {
         Self {
             posting_id: None,
             receipt_id,
             link: None,
+            attribution: None,
             skipped: receipt_id.is_none(),
+            effects: RuleEffects::default(),
         }
     }
 }
@@ -1530,11 +2212,18 @@ struct OutcomeLine {
 
 /// Whether an outcome reports a batch recorded by an earlier call.
 ///
-/// Serializes as `skipped`, plus `batch_undone: true` for an undone batch.
+/// Serializes as `skipped`. A recorded batch also reports
+/// `members_in_effect` and `members_reversed`, and `batch_undone: true`
+/// once no move is still in effect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Recorded {
     No,
-    Yes { undone: bool },
+    Yes {
+        /// Moves in the batch.
+        total: usize,
+        /// Moves not yet reversed by an undo or another reversal.
+        in_effect: usize,
+    },
 }
 
 impl Recorded {
@@ -1543,7 +2232,17 @@ impl Recorded {
     }
 
     const fn undone(self) -> bool {
-        matches!(self, Self::Yes { undone: true })
+        matches!(self, Self::Yes { in_effect: 0, .. })
+    }
+
+    /// Moves still in effect and moves reversed, for a partly undone batch.
+    const fn partly_undone(self) -> Option<(usize, usize)> {
+        match self {
+            Self::Yes { total, in_effect } if in_effect > 0 && in_effect < total => {
+                Some((in_effect, total))
+            }
+            _ => None,
+        }
     }
 }
 
@@ -1551,10 +2250,76 @@ impl Serialize for Recorded {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(None)?;
         map.serialize_entry("skipped", &self.skipped())?;
+        if let Self::Yes { total, in_effect } = *self {
+            map.serialize_entry("members_in_effect", &in_effect)?;
+            map.serialize_entry("members_reversed", &(total - in_effect))?;
+        }
         if self.undone() {
             map.serialize_entry("batch_undone", &true)?;
         }
         map.end()
+    }
+}
+
+/// What `rule apply` left out and passed over, beside the lines it changes.
+#[derive(Debug, Clone, Serialize)]
+struct RuleReport {
+    /// Lines that move to a rule's account.
+    moves: usize,
+    /// Moves dated on the line's last undo, which is later than the line's
+    /// date; each such line reports `move_date` in its effect.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    moves_dated_after_undo: Option<usize>,
+    /// Lines already on the rule's account that get missing actions only.
+    actions_only: usize,
+    /// Lines no active rule fires for.
+    not_matched: usize,
+    /// Lines already on the rule's account with nothing missing.
+    unchanged: usize,
+    /// Lines a guard refuses, left out of the batch.
+    blocked: BlockedLines,
+    /// Inactive rules that would have fired first for some lines.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    inactive_rules: Vec<InactiveRuleNotice>,
+}
+
+/// Why a `rule apply` that changed lines returned no batch receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoBatchReceipt {
+    /// No line was moved: every changed line got only rule actions, and each
+    /// link or attribution has its own receipt on its line.
+    ActionsOnly,
+}
+
+impl RuleReport {
+    /// Append the rule counts, redated moves, refusals and notices.
+    fn describe(&self, text: &mut String) {
+        let _ = write!(
+            text,
+            " Rules: {} moved, {} actions only, {} matched no rule, {} already categorized.",
+            self.moves, self.actions_only, self.not_matched, self.unchanged
+        );
+        if let Some(count) = self.moves_dated_after_undo {
+            let _ = write!(
+                text,
+                " {count} move{} {} dated on the day the line's earlier move was undone, which is later than the line's own date (move_date).",
+                if count == 1 { "" } else { "s" },
+                if count == 1 { "is" } else { "are" }
+            );
+        }
+        if !self.blocked.is_empty() {
+            let _ = write!(
+                text,
+                " Left out {} line{} a guard refuses: {}.",
+                self.blocked.count,
+                if self.blocked.count == 1 { "" } else { "s" },
+                self.blocked.describe()
+            );
+        }
+        for notice in &self.inactive_rules {
+            let _ = write!(text, " {}", notice.message);
+        }
     }
 }
 
@@ -1569,9 +2334,16 @@ pub struct BulkOutcome {
     selection_token: SelectionToken,
     excluded: Vec<Excluded>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    association: Option<AssociationCounts>,
+    association: Option<Box<AssociationCounts>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attribution: Option<Box<AttributionCounts>>,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    rules: Option<Box<RuleReport>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     receipt_id: Option<ReceiptId>,
+    /// Why a `rule apply` that changed lines has no batch receipt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    no_batch_receipt: Option<NoBatchReceipt>,
     #[serde(flatten)]
     recorded: Recorded,
     lines: Vec<OutcomeLine>,
@@ -1587,16 +2359,54 @@ impl BulkOutcome {
         selection: Selection,
         results: Vec<LineResult>,
         recorded: Recorded,
+        report: PlanReport,
     ) -> Result<Self, CliError> {
         let Selection { lines, excluded } = selection;
+        let rules = report.rules.then(|| {
+            let moves = lines
+                .iter()
+                .filter(|line| line.change == Some(RuleChange::Move))
+                .count();
+            let moves_dated_after_undo = lines
+                .iter()
+                .filter(|line| {
+                    matches!(&line.effect, Some(LineEffect::Rule(planned)) if planned.move_date.is_some())
+                })
+                .count();
+            Box::new(RuleReport {
+                moves,
+                moves_dated_after_undo: (moves_dated_after_undo > 0)
+                    .then_some(moves_dated_after_undo),
+                actions_only: lines.len() - moves,
+                not_matched: report.not_matched,
+                unchanged: report.unchanged,
+                blocked: report.blocked,
+                inactive_rules: report.inactive_rules,
+            })
+        });
         let keys: Vec<LineKey> = lines.iter().map(LineKey::from).collect();
         let changed = results.iter().filter(|result| !result.skipped).count();
-        // Only recategorized lines share one receipt that undoes the batch.
-        let receipt_id = (kind == BulkKind::Recategorize)
-            .then(|| results.first().and_then(|result| result.receipt_id))
+        // Only moved lines share one receipt that undoes the batch: the
+        // receipt of the first move. Lines given only rule actions have none.
+        let receipt_id = kind
+            .posts()
+            .then(|| results.iter().find_map(|result| result.receipt_id))
             .flatten();
+        let no_batch_receipt = (kind == BulkKind::ApplyRules
+            && recorded == Recorded::No
+            && receipt_id.is_none()
+            && changed > 0)
+            .then_some(NoBatchReceipt::ActionsOnly);
         let association = (kind == BulkKind::Associate)
-            .then(|| results.iter().filter_map(|result| result.link).collect());
+            .then(|| Box::new(results.iter().filter_map(|result| result.link).collect()));
+        let attribution = (kind == BulkKind::Attribute).then(|| {
+            Box::new(
+                results
+                    .iter()
+                    .filter_map(|result| result.attribution)
+                    .collect(),
+            )
+        });
         let totals = CurrencyTotal::of(&lines)?;
         let lines: Vec<_> = lines
             .into_iter()
@@ -1616,7 +2426,10 @@ impl BulkOutcome {
             selection_token: SelectionToken::of(&keys),
             excluded,
             association,
+            attribution,
+            rules,
             receipt_id,
+            no_batch_receipt,
             recorded,
             lines,
             lines_truncated: false,
@@ -1632,6 +2445,7 @@ impl BulkOutcome {
         if !self.recorded.skipped() {
             self.receipt_id = None;
         }
+        self.no_batch_receipt = None;
         self.lines_truncated = self.lines.len() > SAMPLE_LINES;
         self.lines.truncate(SAMPLE_LINES);
         for line in &mut self.lines {
@@ -1667,6 +2481,11 @@ impl BulkOutcome {
                 text.push_str(
                     " That batch was undone. Use a new posting_reference to apply the change again.",
                 );
+            } else if let Some((in_effect, total)) = self.recorded.partly_undone() {
+                let _ = write!(
+                    text,
+                    " Part of that batch was undone: {in_effect} of {total} moves are still in effect."
+                );
             }
             text
         } else if self.dry_run {
@@ -1675,9 +2494,20 @@ impl BulkOutcome {
                 self.matched, self.selection_token
             )
         } else if let Some(receipt) = self.receipt_id {
-            format!(
+            let mut text = format!(
                 "Changed {} {noun}{plural}{totals}. Undo receipt #{receipt} to reverse the whole batch.",
                 self.changed
+            );
+            if self.rules.is_some() && self.recorded_actions() {
+                text.push_str(
+                    " That undo reverses the moves only. Links and attributions the rules made stay in place; the undo lists the counterparty links on moved lines, but not those on lines given actions only.",
+                );
+            }
+            text
+        } else if self.no_batch_receipt.is_some() {
+            format!(
+                "Changed {} of {} matched {noun}{plural}{totals}. There is no batch receipt because no line was moved: each link or attribution has its own receipt on its line (counterparty_receipt_id, project_receipt_id). Undo does not remove links or attributions; change a link with counterparty_associate and an attribution with project_split.",
+                self.changed, self.matched
             )
         } else {
             format!(
@@ -1685,7 +2515,7 @@ impl BulkOutcome {
                 self.changed, self.matched
             )
         };
-        if let Some(counts) = self.association {
+        if let Some(counts) = &self.association {
             let _ = write!(
                 text,
                 " Links: {} new, {} already linked, {} replaced, {} linked to another customer or vendor and kept.",
@@ -1694,6 +2524,19 @@ impl BulkOutcome {
                 counts.replaced,
                 counts.skipped_linked_elsewhere
             );
+        }
+        if let Some(counts) = &self.attribution {
+            let _ = write!(
+                text,
+                " Attributions: {} new, {} already attributed to this project, {} replaced, {} attributed to another project and kept.",
+                counts.newly_attributed,
+                counts.already_attributed,
+                counts.replaced,
+                counts.skipped_attributed_elsewhere
+            );
+        }
+        if let Some(rules) = &self.rules {
+            rules.describe(&mut text);
         }
         for excluded in &self.excluded {
             let _ = write!(
@@ -1711,6 +2554,17 @@ impl BulkOutcome {
     #[must_use]
     pub const fn receipt(&self) -> Option<ReceiptId> {
         self.receipt_id
+    }
+
+    /// Whether a rule action recorded a link or attribution on any line.
+    fn recorded_actions(&self) -> bool {
+        self.lines
+            .iter()
+            .filter_map(|line| line.result.as_ref())
+            .any(|result| {
+                result.effects.counterparty_receipt_id.is_some()
+                    || result.effects.project_receipt_id.is_some()
+            })
     }
 
     /// Number of matched lines or transactions.
@@ -1759,17 +2613,63 @@ impl FrozenSelection {
             .map(CurrencyTotal::describe)
             .collect::<Vec<_>>()
             .join("; ");
+        let mut summary = format!(
+            "Approving applies {} to exactly these {} {noun}{plural} ({totals}) and nothing else.",
+            outcome.action.verb(),
+            outcome.matched
+        );
+        if let Some(counts) = &outcome.association {
+            let _ = write!(
+                summary,
+                " Links: {} new, {} already linked, {} replaced, {} linked to another customer or vendor and kept.",
+                counts.newly_linked,
+                counts.already_linked,
+                counts.replaced,
+                counts.skipped_linked_elsewhere
+            );
+        }
+        if let Some(counts) = &outcome.attribution {
+            let _ = write!(
+                summary,
+                " Attributions: {} new, {} already attributed to this project, {} replaced, {} already attributed to another project and kept.",
+                counts.newly_attributed,
+                counts.already_attributed,
+                counts.replaced,
+                counts.skipped_attributed_elsewhere
+            );
+        }
+        if let Some(rules) = &outcome.rules {
+            let _ = write!(
+                summary,
+                " Rules: {} moved and {} actions only, each with the rule version, account and actions shown.",
+                rules.moves, rules.actions_only
+            );
+        }
         Self {
             matched: outcome.matched,
             totals: outcome.totals.clone(),
             selection_token: outcome.selection_token,
-            summary: format!(
-                "Approving applies {} to exactly these {} {noun}{plural} ({totals}) and nothing else.",
-                outcome.action.verb(),
-                outcome.matched
-            ),
+            summary,
             lines: outcome.keys.clone(),
         }
+    }
+
+    /// The approver-facing sentence, with the counts the dry run reported.
+    #[must_use]
+    pub fn summary(&self) -> &str {
+        &self.summary
+    }
+
+    /// The rule version frozen for a line, for `rule apply`.
+    fn rule_for(&self, line: &MatchedLine) -> Option<&RuleId> {
+        let key = LineKey::from(line);
+        self.lines
+            .iter()
+            .find(|frozen| frozen.same_line(&key))
+            .and_then(|frozen| match &frozen.effect {
+                Some(LineEffect::Rule(planned)) => Some(&planned.rule),
+                _ => None,
+            })
     }
 
     /// The frozen lines in order.
@@ -1784,26 +2684,36 @@ impl FrozenSelection {
         self.selection_token
     }
 
-    /// Order the current lines as frozen, or name the frozen lines that are gone.
-    fn resolve(&self, current: Vec<MatchedLine>) -> Result<Vec<MatchedLine>, SelectionChanged> {
-        let mut current: Vec<Option<MatchedLine>> = current.into_iter().map(Some).collect();
+    /// Order the current lines and their plans as frozen, or name the frozen
+    /// lines that are gone or whose previewed effect changed.
+    fn resolve(
+        &self,
+        current: Vec<MatchedLine>,
+        work: Vec<LineWork>,
+    ) -> Result<(Vec<MatchedLine>, Vec<LineWork>), SelectionChanged> {
+        let mut current: Vec<Option<(MatchedLine, LineWork)>> =
+            current.into_iter().zip(work).map(Some).collect();
         let mut lines = Vec::with_capacity(self.lines.len());
+        let mut planned = Vec::with_capacity(self.lines.len());
         let mut ineligible = Vec::new();
         for key in &self.lines {
             let found = current
                 .iter_mut()
                 .find(|line| {
                     line.as_ref()
-                        .is_some_and(|line| LineKey::from(line) == *key)
+                        .is_some_and(|(line, _)| LineKey::from(line) == *key)
                 })
                 .and_then(Option::take);
             match found {
-                Some(line) => lines.push(line),
+                Some((line, work)) => {
+                    lines.push(line);
+                    planned.push(work);
+                }
                 None => ineligible.push(key.clone()),
             }
         }
         if ineligible.is_empty() {
-            Ok(lines)
+            Ok((lines, planned))
         } else {
             Err(SelectionChanged::Frozen {
                 previewed: self.lines.len(),
@@ -1868,6 +2778,9 @@ mod tests {
             amount,
             currency,
             linked: None,
+            rule: None,
+            change: None,
+            effect: None,
             sides: Sides::of(direction, amount),
         })
     }
@@ -1904,6 +2817,7 @@ mod tests {
             project: "project".create_type_id::<V7>().to_string().parse()?,
             date: None,
             billable: BillableState::Internal,
+            replace_existing: false,
         };
         assert!(BulkRequest::new(selector(None)?, attribute, None, None).is_err());
         Ok(())
@@ -2017,7 +2931,9 @@ mod tests {
                     posting_id: Some(line.transaction_id),
                     receipt_id: Some(receipt(7)?),
                     link: None,
+                    attribution: None,
                     skipped: false,
+                    effects: RuleEffects::default(),
                 })
             })
             .collect::<Result<Vec<_>, CliError>>()?;
@@ -2026,6 +2942,7 @@ mod tests {
             selection(lines),
             results,
             Recorded::No,
+            PlanReport::default(),
         )?;
         assert_eq!(applied.receipt(), Some(receipt(7)?));
         assert_eq!(applied.changed, 12);
@@ -2110,6 +3027,7 @@ mod tests {
             selection(lines.clone()),
             Vec::new(),
             Recorded::No,
+            PlanReport::default(),
         )?
         .into_dry_run();
         let frozen = FrozenSelection::of(&outcome);
@@ -2117,10 +3035,11 @@ mod tests {
         assert!(frozen.summary.contains("exactly these 2 lines"));
         // New matching lines are ignored and the frozen order is kept.
         let current = vec![line(3, 999)?, lines[1].clone(), lines[0].clone()];
-        let resolved = frozen.resolve(current)?;
+        let work = vec![LineWork::Move, LineWork::Move, LineWork::Move];
+        let (resolved, _) = frozen.resolve(current, work)?;
         let ids: Vec<_> = resolved.iter().map(|line| line.transaction_id).collect();
         assert_eq!(ids, vec![lines[0].transaction_id, lines[1].transaction_id]);
-        let missing = frozen.resolve(vec![lines[1].clone()]);
+        let missing = frozen.resolve(vec![lines[1].clone()], vec![LineWork::Move]);
         let Err(changed) = missing else {
             return Err(CliError::General("a missing line was accepted".into()));
         };
@@ -2177,13 +3096,19 @@ mod tests {
             posting_id: Some(5.try_into()?),
             receipt_id: Some(receipt(9)?),
             link: None,
+            attribution: None,
             skipped: true,
+            effects: RuleEffects::default(),
         }];
         let recorded = BulkOutcome::new(
             BulkKind::Recategorize,
             selection(lines),
             results,
-            Recorded::Yes { undone: true },
+            Recorded::Yes {
+                total: 1,
+                in_effect: 0,
+            },
+            PlanReport::default(),
         )?
         .into_dry_run();
         assert!(recorded.skipped());
@@ -2208,6 +3133,7 @@ mod tests {
             selection(lines.clone()),
             results,
             Recorded::No,
+            PlanReport::default(),
         )?;
         assert_eq!(outcome.receipt(), None);
         assert_eq!(outcome.changed, 1);
@@ -2218,9 +3144,12 @@ mod tests {
                 posting_id: None,
                 receipt_id: None,
                 link: Some(LinkStatus::AlreadyLinked),
+                attribution: None,
                 skipped: true,
+                effects: RuleEffects::default(),
             }],
             Recorded::No,
+            PlanReport::default(),
         )?;
         assert_eq!(skipped.changed, 0);
         assert_eq!(

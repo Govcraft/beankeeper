@@ -75,6 +75,7 @@ impl BulkTxnRequest {
             BulkChange::Recategorize { .. } => Operation::TxnBulkRecategorize,
             BulkChange::Associate { .. } => Operation::TxnBulkAssociate,
             BulkChange::Attribute { .. } => Operation::TxnBulkAttribute,
+            BulkChange::ApplyRules { .. } => Operation::RuleApply,
         }
     }
 
@@ -180,6 +181,7 @@ impl TryFrom<&TxnBulkAttributeArgs> for BulkTxnRequest {
                 project: args.project.clone(),
                 date: args.date.map(Into::into),
                 billable: args.billable,
+                replace_existing: args.replace_existing,
             },
             reference: None,
             conflict: None,
@@ -262,6 +264,7 @@ impl TryFrom<inputs::TxnBulkAttribute> for TxnRequest {
                 project: input.project,
                 date: input.date.map(|date| date.into_inner().date()),
                 billable: input.billable,
+                replace_existing: input.replace_existing,
             },
             reference: None,
             conflict: None,

@@ -747,6 +747,38 @@ impl TransactionValueFilter {
     pub(in crate::db) const fn has_bounds(&self) -> bool {
         self.gt.is_some() || self.lt.is_some() || self.eq.is_some()
     }
+
+    /// The currency and the exclusive minimum, exclusive maximum and exact bounds.
+    pub(crate) const fn parts(&self) -> (Currency, Option<i64>, Option<i64>, Option<i64>) {
+        (self.currency, self.gt, self.lt, self.eq)
+    }
+
+    /// Rebuild stored bounds, or `None` when no bound was stored.
+    pub(crate) const fn from_parts(
+        currency: Currency,
+        gt: Option<i64>,
+        lt: Option<i64>,
+        eq: Option<i64>,
+    ) -> Option<Self> {
+        if gt.is_none() && lt.is_none() && eq.is_none() {
+            return None;
+        }
+        Some(Self {
+            currency,
+            gt,
+            lt,
+            eq,
+        })
+    }
+
+    /// Whether an amount uses this currency and meets every bound.
+    pub(crate) fn admits(&self, amount: Money) -> bool {
+        let minor = amount.amount().minor_units();
+        amount.currency() == self.currency
+            && self.gt.is_none_or(|bound| minor > i128::from(bound))
+            && self.lt.is_none_or(|bound| minor < i128::from(bound))
+            && self.eq.is_none_or(|bound| minor == i128::from(bound))
+    }
 }
 
 /// Whether transaction listings include both sides of an audited reversal.

@@ -6,6 +6,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 
+use super::super::rule_actions::{ActionSkip, RuleEffects};
 use super::super::{AuditAction, AuditChange, AuditEntity, record};
 use super::requests::SetupReference;
 use super::statements::{StatementFormat, StatementPreview, StatementRequest, prepare_in_session};
@@ -50,6 +51,13 @@ struct FrozenRow {
     metadata: Option<String>,
     entries: Vec<FrozenEntry>,
     existing_transaction: Option<TransactionId>,
+    /// The categorization rule that chose the row's contra account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rule: Option<crate::db::rules::RuleId>,
+    /// The rule's link and project actions, which a reviewed batch does not
+    /// apply.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    skipped_actions: Vec<crate::db::audit::rule_actions::SkippedAction>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -144,6 +152,30 @@ pub struct StatementTransaction {
     /// Original hold and signed minor-unit delta when the row settled a hold.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settlement: Option<crate::db::holds::SettlementLink>,
+    /// The categorization rule that chose the row's contra account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<crate::db::rules::RuleId>,
+    /// What the rule linked and attributed, and the actions it skipped.
+    #[serde(flatten)]
+    pub rule_effects: Box<crate::db::audit::rule_actions::RuleEffects>,
+}
+
+impl StatementTransaction {
+    /// A row with no rule outcome to report.
+    #[must_use]
+    pub fn plain(
+        reference: String,
+        transaction_id: TransactionId,
+        settlement: Option<crate::db::holds::SettlementLink>,
+    ) -> Self {
+        Self {
+            reference,
+            transaction_id,
+            settlement,
+            rule: None,
+            rule_effects: Box::default(),
+        }
+    }
 }
 
 /// Provenance and idempotent outcome of a committed statement batch.
@@ -508,6 +540,11 @@ fn freeze_row(row: &super::statements::PreparedRow) -> Result<FrozenRow, CliErro
                 })
             })
             .collect::<Result<_, _>>()?;
+    // A preexisting row is reported as found; the rule did not post it.
+    let rule = row
+        .rule
+        .as_ref()
+        .filter(|_| row.existing_transaction.is_none());
     Ok(FrozenRow {
         reference: row.reference.as_str().to_owned(),
         date: row.journal.date(),
@@ -515,6 +552,10 @@ fn freeze_row(row: &super::statements::PreparedRow) -> Result<FrozenRow, CliErro
         metadata: row.journal.metadata().map(str::to_owned),
         entries,
         existing_transaction: row.existing_transaction,
+        rule: rule.map(|rule| rule.id().clone()),
+        skipped_actions: rule
+            .map(|rule| RuleEffects::skipped(rule, ActionSkip::StatementBatch).skipped_actions)
+            .unwrap_or_default(),
     })
 }
 
@@ -759,9 +800,12 @@ fn apply_batch(
             (id, &mut receipt.created)
         };
         items.push(StatementTransaction {
-            reference: row.reference.clone(),
-            transaction_id,
-            settlement: None,
+            rule: row.rule.clone(),
+            rule_effects: Box::new(RuleEffects {
+                skipped_actions: row.skipped_actions.clone(),
+                ..RuleEffects::default()
+            }),
+            ..StatementTransaction::plain(row.reference.clone(), transaction_id, None)
         });
     }
     Ok(receipt)

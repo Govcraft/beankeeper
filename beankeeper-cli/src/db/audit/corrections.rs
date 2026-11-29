@@ -108,9 +108,21 @@ enum Correction {
     },
     Bulk {
         request: Box<BulkRequest>,
-        /// The exact lines, count and totals the approver approves.
-        selection: Box<FrozenSelection>,
+        /// The exact lines, count and totals the approver approves. A stored
+        /// proposal without one decodes as absent, and approval refuses it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selection: Option<Box<FrozenSelection>>,
     },
+}
+
+/// The frozen lines a bulk proposal approves, or a refusal for a stored
+/// proposal that has none.
+fn frozen_lines(selection: Option<&FrozenSelection>) -> Result<&FrozenSelection, CliError> {
+    selection.ok_or_else(|| {
+        CliError::Validation(
+            "this bulk proposal has no frozen selection of lines, so it cannot be approved safely. Ask the proposer to withdraw it with txn_reject and propose the correction again".into(),
+        )
+    })
 }
 
 impl Correction {
@@ -126,7 +138,11 @@ impl Correction {
                     request: right,
                     selection: right_lines,
                 },
-            ) => left.same_intent(right) && left_lines.lines() == right_lines.lines(),
+            ) => {
+                left.same_intent(right)
+                    && left_lines.as_deref().map(FrozenSelection::lines)
+                        == right_lines.as_deref().map(FrozenSelection::lines)
+            }
             _ => self == other,
         }
     }
@@ -289,7 +305,7 @@ pub(crate) fn bulk(
         }
         let correction = Correction::Bulk {
             request: Box::new(request.clone()),
-            selection: Box::new(FrozenSelection::of(&preview)),
+            selection: Some(Box::new(FrozenSelection::of(&preview))),
         };
         reserve(tx, actor, &scope, &correction.into()).map(BulkSubmission::Proposed)
     };
@@ -490,6 +506,7 @@ impl CorrectionProposal {
                 BulkKind::Recategorize => "Recategorize matched lines",
                 BulkKind::Associate => "Link a customer or vendor to matched transactions",
                 BulkKind::Attribute => "Allocate matched entries to a project",
+                BulkKind::ApplyRules => "Apply categorization rules to posted lines",
             },
             Correction::Bookkeeping { change } => match change {
                 Bookkeeping::StripeCollection(StripeCollection::ReportEvidence { .. }) => {
@@ -759,6 +776,7 @@ pub fn approve(
                             "a proposer cannot approve their own bulk correction".into(),
                         ));
                     }
+                    let selection = frozen_lines(selection.as_deref())?;
                     let active = Company::bind(tx.read(), company.clone())?;
                     let outcome = request.apply_frozen(tx, actor, &active, selection)?;
                     Applied::Bulk {
@@ -882,4 +900,32 @@ fn resolve(
 
 fn already_resolved(id: &ProposalId) -> CliError {
     CliError::Validation(format!("proposal '{id}' is already resolved"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stored_bulk_proposal_without_a_selection_decodes_and_is_refused() -> Result<(), CliError> {
+        let stored = serde_json::json!({
+            "kind": "bulk",
+            "request": {
+                "selector": {"account": "9000", "from": "2026-03-01"},
+                "change": {"action": "apply_rules"}
+            }
+        });
+        let decoded: Correction = serde_json::from_value(stored)
+            .map_err(|error| CliError::General(format!("decode: {error}")))?;
+        let Correction::Bulk { selection, .. } = decoded else {
+            return Err(CliError::General("decoded another correction".into()));
+        };
+        assert!(selection.is_none());
+        let Err(refused) = frozen_lines(selection.as_deref()) else {
+            return Err(CliError::General("an absent selection was approved".into()));
+        };
+        assert_eq!(refused.error_code(), "VALIDATION");
+        assert!(refused.to_string().contains("withdraw it with txn_reject"));
+        Ok(())
+    }
 }

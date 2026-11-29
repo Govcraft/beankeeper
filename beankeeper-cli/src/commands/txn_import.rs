@@ -188,7 +188,7 @@ impl JournalImportRequest {
             company: &self.company,
             actor,
             format: ImportFormat::Json,
-            rules: &[],
+            rules: &db::rules::RuleBook::default(),
             bank: None,
             suspense: None,
             strategy: self.strategy,
@@ -566,6 +566,9 @@ pub struct BatchResult {
     skipped: usize,
     errors: usize,
     transactions: Vec<ImportOutcome>,
+    /// Rules that matched rows but did not fire because a target is archived.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    inactive_rules: Vec<db::rules::InactiveRuleNotice>,
 }
 
 #[derive(Serialize)]
@@ -582,6 +585,12 @@ struct ImportOutcome {
     status: ImportStatus,
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     settlement: Option<ImportSettlement>,
+    /// The categorization rule that chose this line's contra account.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rule: Option<db::rules::RuleId>,
+    /// What the rule linked and attributed, and the actions it skipped.
+    #[serde(flatten)]
+    rule_effects: db::audit::rule_actions::RuleEffects,
     /// What an imported `applies_to` link resolves to after the whole batch.
     #[serde(skip_serializing_if = "Option::is_none")]
     settlement_link: Option<super::report_aging::LinkNote>,
@@ -620,7 +629,7 @@ struct ImportContext<'a> {
     company: &'a db::companies::CompanySlug,
     actor: &'a db::Actor,
     format: ImportFormat,
-    rules: &'a [db::rules::Rule],
+    rules: &'a db::rules::RuleBook,
     bank: Option<&'a str>,
     suspense: Option<&'a str>,
     strategy: transactions::ConflictStrategy,
@@ -636,7 +645,9 @@ impl ImportContext<'_> {
             skipped: 0,
             errors: 0,
             transactions: Vec::with_capacity(prepared.len()),
+            inactive_rules: Vec::new(),
         };
+        let mut notices = db::rules::InactiveRuleNotices::default();
         // Every transaction this batch creates gets a larger id than any
         // before it; a matched hold may name an earlier, committed one.
         let last_before: i64 = self.db.read().query_row(
@@ -648,7 +659,7 @@ impl ImportContext<'_> {
         let mut metadata = Vec::with_capacity(prepared.len());
         for (index, prepared) in prepared.into_iter().enumerate() {
             metadata.push(prepared.metadata.as_ref().map(|m| m.as_str().to_owned()));
-            let outcome = post_import(self, prepared, &mut occurrences)
+            let outcome = post_import(self, prepared, &mut occurrences, &mut notices)
                 .map_err(|error| import_error(index + 1, error))?;
             match outcome.status {
                 ImportStatus::Imported => result.imported += 1,
@@ -684,6 +695,7 @@ impl ImportContext<'_> {
                 });
             }
         }
+        result.inactive_rules = notices.finish();
         Ok(result)
     }
 }
@@ -722,6 +734,7 @@ fn post_import(
     ctx: &ImportContext<'_>,
     mut prepared: PreparedTransaction,
     occurrences: &mut HashMap<String, usize>,
+    notices: &mut db::rules::InactiveRuleNotices,
 ) -> Result<ImportOutcome, CliError> {
     let reference = row_reference(&mut prepared, ctx.format, occurrences)?;
     if ctx.format == ImportFormat::Csv
@@ -764,6 +777,8 @@ fn post_import(
                     matched.currency,
                     matched.date,
                 )),
+                rule: None,
+                rule_effects: db::audit::rule_actions::RuleEffects::default(),
                 settlement_link: None,
             });
         }
@@ -773,9 +788,11 @@ fn post_import(
     let skip_source = ctx.format == ImportFormat::Csv
         && ctx.strategy == transactions::ConflictStrategy::Skip
         && transactions::reference_exists(ctx.db.read(), ctx.company, reference.as_str())?;
-    if !skip_source && ctx.format == ImportFormat::Csv {
-        categorize_csv(&mut prepared, ctx.rules, ctx.bank, ctx.suspense)?;
-    }
+    let rule = if !skip_source && ctx.format == ImportFormat::Csv {
+        categorize_csv(&mut prepared, ctx.rules, ctx.bank, ctx.suspense, notices)?
+    } else {
+        None
+    };
     let entries = prepared
         .entries
         .iter()
@@ -802,7 +819,7 @@ fn post_import(
         on_conflict: ctx.strategy,
         actor: ctx.actor,
     };
-    let committed = commit(ctx, skip_source, &params, &prepared)?;
+    let committed = commit(ctx, skip_source, &params, &prepared, rule)?;
     Ok(ImportOutcome {
         id: committed.id,
         batch_transaction: committed.batch_transaction,
@@ -811,6 +828,8 @@ fn post_import(
         reference: reference.into(),
         status: committed.status,
         settlement: None,
+        rule: rule.map(|rule| rule.id().clone()),
+        rule_effects: committed.rule_effects,
         settlement_link: None,
         existing_id: committed.existing_id,
         entries: committed.entries,
@@ -827,12 +846,18 @@ struct Committed {
     status: ImportStatus,
     entries: Vec<ImportedEntry>,
     project_attribution: Vec<replay::ReplayAttribution>,
+    rule_effects: db::audit::rule_actions::RuleEffects,
 }
 
 impl Committed {
     /// A posting this batch created. A dry run withholds the rolled-back ID
     /// and lines but still names the batch transaction for link notes.
-    fn imported(created: TransactionId, entries: Vec<ImportedEntry>, dry_run: bool) -> Self {
+    fn imported(
+        created: TransactionId,
+        entries: Vec<ImportedEntry>,
+        rule_effects: db::audit::rule_actions::RuleEffects,
+        dry_run: bool,
+    ) -> Self {
         Self {
             id: (!dry_run).then_some(created),
             batch_transaction: Some(created),
@@ -840,6 +865,11 @@ impl Committed {
             status: ImportStatus::Imported,
             entries: if dry_run { Vec::new() } else { entries },
             project_attribution: Vec::new(),
+            rule_effects: if dry_run {
+                rule_effects.into_preview()
+            } else {
+                rule_effects
+            },
         }
     }
 
@@ -862,6 +892,7 @@ impl Committed {
             status: ImportStatus::Skipped,
             entries: found.entries,
             project_attribution: found.attribution,
+            rule_effects: db::audit::rule_actions::RuleEffects::default(),
         })
     }
 }
@@ -872,6 +903,7 @@ fn commit(
     skip_source: bool,
     params: &transactions::PostTransactionParams<'_>,
     prepared: &PreparedTransaction,
+    rule: Option<&db::rules::Rule>,
 ) -> Result<Committed, CliError> {
     let source = transactions::PostingSource::Import;
     if skip_source {
@@ -886,13 +918,18 @@ fn commit(
         return Committed::skipped(ctx, existing, prepared);
     }
     let posted = Granted::<Post>::with_db(ctx.db, ctx.actor, |grant| {
-        transactions::post_from_source(grant, params, source)
+        db::audit::rule_actions::post_categorized(grant, params, source, rule)
     })?;
-    match posted {
+    match posted.result {
         transactions::PostResult::Created(id) => {
             // A dry run still validates the splits before its rollback.
             let entries = record_lines(ctx, id, prepared)?;
-            Ok(Committed::imported(id, entries, ctx.dry_run))
+            Ok(Committed::imported(
+                id,
+                entries,
+                posted.effects,
+                ctx.dry_run,
+            ))
         }
         transactions::PostResult::Skipped(existing) => Committed::skipped(ctx, existing, prepared),
     }
@@ -954,9 +991,9 @@ fn load_csv_rules(
     format: ImportFormat,
     bank: Option<&str>,
     suspense: Option<&str>,
-) -> Result<Vec<db::rules::Rule>, CliError> {
+) -> Result<db::rules::RuleBook, CliError> {
     if format != ImportFormat::Csv {
-        return Ok(Vec::new());
+        return Ok(db::rules::RuleBook::default());
     }
     for code in [bank, suspense].into_iter().flatten() {
         accounts::get_active_account(
@@ -965,27 +1002,38 @@ fn load_csv_rules(
         )
         .map_err(|error| invalid(format!("CSV account validation: {error}")))?;
     }
-    db::rules::list_active_rules(&crate::db::companies::Company::bind(
+    db::rules::RuleBook::load(&crate::db::companies::Company::bind(
         db.read(),
         company.parse()?,
     )?)
 }
 
-fn categorize_csv(
+/// Route the suspense line to the first matching rule's account and return
+/// that rule, noting inactive rules that would have fired first.
+fn categorize_csv<'a>(
     prepared: &mut PreparedTransaction,
-    rules: &[db::rules::Rule],
+    rules: &'a db::rules::RuleBook,
     bank: Option<&str>,
-    suspense: Option<&str>,
-) -> Result<(), CliError> {
+    suspense: Option<&'a str>,
+    notices: &mut db::rules::InactiveRuleNotices,
+) -> Result<Option<&'a db::rules::Rule>, CliError> {
     let bank = bank.ok_or_else(|| invalid("missing bank account"))?;
     let fallback = suspense.ok_or_else(|| invalid("missing suspense account"))?;
-    let contra = db::rules::contra_account(rules, &prepared.description, bank, fallback)?;
+    let bank_entry = prepared
+        .entries
+        .iter()
+        .find(|entry| entry.account_code == bank)
+        .ok_or_else(|| invalid("CSV row has no bank entry"))?;
+    let amount = Money::from_minor(i128::from(bank_entry.amount), prepared.currency);
+    let line = db::rules::LineFacts::bank_line(&prepared.description, bank_entry.direction, amount);
+    let (contra, firing) = rules.contra_account(&line, bank, fallback)?;
+    notices.note(&firing);
     for entry in &mut prepared.entries {
         if entry.account_code == fallback {
-            entry.account_code = contra.to_string();
+            entry.account_code = contra.account.to_string();
         }
     }
-    Ok(())
+    Ok(contra.rule)
 }
 
 /// Run the CSV/JSON importer, committing the entire batch or rolling it back.
@@ -1091,6 +1139,17 @@ pub(crate) fn render_result(
     if matched > 0 {
         let _ = write!(summary, " Matched {matched} card holds to posted charges.");
     }
+    for row in &result.transactions {
+        if let Some(rule) = &row.rule {
+            let effects = row.rule_effects.describe();
+            if !effects.is_empty() {
+                let _ = write!(summary, "\n{}: rule {rule}: {effects}", row.reference);
+            }
+        }
+    }
+    for notice in &result.inactive_rules {
+        let _ = write!(summary, "\n{}", notice.message);
+    }
     // A skipped duplicate records no project split. Say where each requested
     // project stands on the existing transaction.
     for row in &result.transactions {
@@ -1155,6 +1214,8 @@ mod tests {
                 reference: reference.into(),
                 status: ImportStatus::Imported,
                 settlement: None,
+                rule: None,
+                rule_effects: db::audit::rule_actions::RuleEffects::default(),
                 settlement_link: None,
                 existing_id: None,
                 entries: Vec::new(),

@@ -16,7 +16,7 @@ use crate::db::audit::receipts::{AuditCursor, ReceiptContinuation, ReceiptId, Re
 use crate::db::audit::{AuditPageLimit, AuditPageOffset, txn_links::TxnLinkKind};
 use crate::db::companies::{CompanyName, CompanySlug};
 use crate::db::ids::{EntryId, PartnerTransactionId, TransactionId};
-use crate::db::rules::{DescriptionPattern, RuleId, RulePriority, RuleTerms};
+use crate::db::rules::{DescriptionPattern, RuleId, RulePriority};
 use crate::db::standing::{BookkeepingPolicy, InformPreference};
 use crate::db::{ActorLabel, BlankActorLabel, LedgerUpgrade, SnapshotOverwrite};
 use crate::error::CliError;
@@ -1194,7 +1194,7 @@ pub struct LoanPayArgs {
 #[command(
     subcommand_required = true,
     arg_required_else_help = true,
-    after_help = "EXAMPLES:\n  bk --company acme rule create --contains Starbucks --account 5000 --priority 10\n  bk --company acme rule match --description 'Starbucks 123'\n  bk --company acme rule list --json\n\nRules apply to future CSV/OFX imports. Higher priority wins; ties use ascending rule ID."
+    after_help = "EXAMPLES:\n  bk --company acme rule create --contains Starbucks --account 5000 --priority 10\n  bk --company acme rule create --contains 'ACME STORE' --direction inflow --account 4900\n  bk --company acme rule match --description 'Starbucks 123' --direction outflow --amount 4.50\n  bk --company acme rule apply --account 9999 --from 2026-01-01 --dry-run\n  bk --company acme rule list --json\n\nRules apply to future CSV/OFX imports, and rule apply runs them on posted lines.\nA rule fires when all of its conditions hold. Higher priority wins; ties use ascending rule ID."
 )]
 pub struct RuleArgs {
     #[command(subcommand)]
@@ -1204,10 +1204,10 @@ pub struct RuleArgs {
     pub company: Option<CompanySlug>,
 }
 
-/// Literal description rules applied to CSV and OFX bank imports.
+/// Categorization rules applied to CSV and OFX bank imports and to posted lines.
 #[derive(Subcommand, Debug)]
 pub enum RuleCommand {
-    /// Create a case-insensitive description-contains rule.
+    /// Create a rule that fires when all of its conditions hold.
     Create(RuleTermsArgs),
     /// Supersede an active rule with fully specified replacement terms.
     Amend {
@@ -1218,12 +1218,29 @@ pub enum RuleCommand {
     },
     /// List active rules in evaluation order.
     List,
-    /// Check a candidate description without posting.
+    /// Check a candidate bank line without posting.
     Match {
         /// Candidate transaction's description.
         #[arg(long)]
         description: String,
+        /// Whether the money arrived (inflow) or left (outflow) the bank account.
+        #[arg(long, value_enum)]
+        direction: Option<crate::db::rules::Flow>,
+        /// Positive line amount in major units, for example 12.99.
+        #[arg(long)]
+        amount: Option<String>,
+        /// Currency of the amount. Defaults to the book's currency.
+        #[arg(long)]
+        currency: Option<Currency>,
+        /// Counterparty already linked to the line, if any.
+        #[arg(long)]
+        counterparty: Option<crate::db::counterparties::CounterpartyId>,
     },
+    /// Apply rules to lines already posted on an account, under one undoable receipt.
+    #[command(
+        after_help = "EXAMPLES:\n  bk --company acme rule apply --account 9999 --from 2026-01-01 --to 2026-03-31 --dry-run\n  bk --company acme rule apply --account 9999 --rule rule_01h... --posting-reference RULES-Q1\n\nUndo the returned receipt to reverse every moved line. Retry with the same\n--posting-reference and --on-conflict skip to return the recorded batch."
+    )]
+    Apply(RuleApplyArgs),
     /// Undo a rule creation immediately with a signed owner credential.
     Undo {
         /// ID returned when the rule was created.
@@ -1239,24 +1256,72 @@ pub enum RuleCommand {
     },
 }
 
-/// Rule terms accepted at the CLI boundary.
+/// Rule terms accepted at the CLI boundary. Give at least one condition.
 #[derive(Args, Debug)]
 pub struct RuleTermsArgs {
-    /// Nonempty literal substring to find in the imported description.
+    /// Condition: nonempty literal substring to find in the description.
     #[arg(long)]
-    contains: DescriptionPattern,
+    pub(crate) contains: Option<DescriptionPattern>,
+    /// Condition: money arrived (inflow) or left (outflow) the bank account.
+    #[arg(long, value_enum)]
+    pub(crate) direction: Option<crate::db::rules::Flow>,
+    /// Condition: exact line amount in major units.
+    #[arg(long)]
+    pub(crate) amount_eq: Option<String>,
+    /// Condition: line amount greater than this, in major units.
+    #[arg(long)]
+    pub(crate) amount_gt: Option<String>,
+    /// Condition: line amount less than this, in major units.
+    #[arg(long)]
+    pub(crate) amount_lt: Option<String>,
+    /// Currency of the amount condition. Defaults to the book's currency.
+    #[arg(long)]
+    pub(crate) currency: Option<Currency>,
+    /// Condition: the line is from or to this counterparty. A linked
+    /// counterparty decides; otherwise its name must appear in the description.
+    #[arg(long)]
+    pub(crate) counterparty: Option<crate::db::counterparties::CounterpartyId>,
     /// Destination account replacing suspense on matching bank rows.
     #[arg(long)]
-    account: AccountCode,
+    pub(crate) account: AccountCode,
+    /// Action: link each categorized transaction to this counterparty.
+    #[arg(long)]
+    pub(crate) set_counterparty: Option<crate::db::counterparties::CounterpartyId>,
+    /// Action: attribute each categorized line to this project.
+    #[arg(long)]
+    pub(crate) set_project: Option<crate::db::projects::ProjectId>,
     /// Higher priority wins; ties use ascending rule ID.
     #[arg(long, allow_negative_numbers = true)]
-    priority: Option<RulePriority>,
+    pub(crate) priority: Option<RulePriority>,
 }
 
-impl From<&RuleTermsArgs> for RuleTerms {
-    fn from(args: &RuleTermsArgs) -> Self {
-        (args.contains.clone(), args.account.clone(), args.priority).into()
-    }
+/// Arguments accepted by `bk rule apply`.
+#[derive(Args, Debug)]
+pub struct RuleApplyArgs {
+    /// Account holding the lines to categorize, usually suspense.
+    #[arg(long)]
+    pub account: AccountCode,
+    /// First transaction date (inclusive).
+    #[arg(long)]
+    pub from: Option<chrono::NaiveDate>,
+    /// Last transaction date (inclusive).
+    #[arg(long)]
+    pub to: Option<chrono::NaiveDate>,
+    /// Apply only this rule. Defaults to every active rule in priority order.
+    #[arg(long)]
+    pub rule: Option<RuleId>,
+    /// Validate the batch and report the matched count, totals and a sample without writing.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Idempotency reference for the batch.
+    #[arg(long)]
+    pub posting_reference: Option<crate::commands::reference::TransactionReference>,
+    /// How to handle an existing batch reference.
+    #[arg(long, value_enum)]
+    pub on_conflict: Option<OnConflictArg>,
+    /// Selection token from the dry run. The batch is refused unchanged if a line, its rule, destination or actions changed.
+    #[arg(long)]
+    pub selection_token: Option<crate::db::audit::bulk::SelectionToken>,
 }
 
 /// Manage company-scoped bookkeeping instructions.
@@ -2507,6 +2572,9 @@ pub struct TxnBulkAttributeArgs {
     /// Mark each split billable to the project's customer.
     #[arg(long, value_enum, default_value_t)]
     pub billable: crate::db::projects::BillableState,
+    /// Replace attributions to other projects instead of skipping those entries.
+    #[arg(long)]
+    pub replace_existing: bool,
 }
 
 /// Arguments accepted by `bk txn settle-hold`.

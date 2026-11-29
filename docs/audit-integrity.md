@@ -297,7 +297,7 @@ verification checks references in the current bookkeeping history. Restoring
 keeps the live high-water marks for bookkeeping IDs so later writes cannot
 reuse IDs already present in history.
 
-## Schema v56 bulk correction receipts
+## Schema v57 bulk correction receipts
 
 A bulk recategorization records one ordinary `recategorize` receipt per moved
 line, so each receipt keeps the hash format, posting link, and verification of
@@ -305,8 +305,51 @@ the single form. Each receipt's payload also carries a `batch` object with a
 shared key, the line's position, and the batch size. The first receipt also
 stores the bulk request, which an exact retry by reference must match.
 
-An undo of any receipt in the batch reverses every line in one write. Each
-line's reversal links back to that line's receipt through `undo_of`, so a
-retry returns the recorded outcome and a partial undo cannot be recorded.
-Schema v56 adds no tables. It stops older binaries, which would undo only one
+An undo of any receipt in the batch reverses every line still in effect in
+one write. Each line's reversal links back to that line's receipt through
+`undo_of`, so a retry returns the recorded outcome. A line already reversed
+another way, for example with `txn reverse`, is skipped and listed in
+`already_reversed`, so a batch can be partly reversed. An exact retry of the
+bulk request reads each member's state and reports `members_in_effect` and
+`members_reversed`, and `batch_undone` only once no move is still in effect.
+Schema v57 adds no tables. It stops older binaries, which would undo only one
 line, from opening a ledger that may hold batch receipts or bulk proposals.
+
+## Schema v58 rule conditions
+
+Schema v58 rebuilds `categorization_rules` with optional `direction`, amount
+(`amount_currency` with `amount_eq`, `amount_gt` or `amount_lt`) and
+`counterparty_id` conditions, and optional `set_counterparty` and
+`set_project` actions. `contains` becomes nullable. Checks require at least
+one condition and a currency exactly when an amount bound is present. Existing
+rows are copied unchanged, so they stay description-only rules with the same
+IDs, priorities and `supersedes` links, and the guards on deactivated rules are
+recreated. Rule versions stay append-only: an amendment inserts a new row and
+records `rule_supersede`, and rule audit snapshots carry the new fields.
+
+`rule apply` reuses the v57 batch format with the request kind `apply_rules`.
+Each moved line gets an ordinary `recategorize` receipt. A rule's counterparty
+link and project attribution record their own `counterparty` and `project`
+receipts in the same write. Each move's `batch` tag also records the rule
+version and the actions it planned and skipped, so an exact retry reports the
+same rule effects and receipts. Undoing the batch reverses every moved line and
+mirrors their project attributions onto the reversals. Counterparty links have
+no undo and stay in place; the undo result lists the links made on moved
+lines in `remaining_counterparty_links`. A rule never replaces an existing
+link. Lines already on the rule's account get only their missing actions;
+those `counterparty` and `project` receipts are not members of the batch, are
+not listed by its undo, and leave a batch of actions only without a batch
+receipt (`no_batch_receipt`). The batch receipt is the first move's receipt.
+
+A move is dated on the line's date, or on the date of the line's last
+recategorize undo when that is later, which the recategorize guard requires.
+The move's `recategorize` receipt then records that date in its request. A line
+in a closed period is refused before the date is chosen, so a move never
+carries a line into another period.
+
+A bulk proposal stores its frozen lines with each line's previewed effect: the
+linked counterparty for an association, the current project attribution for an
+attribution, and the rule version, destination and actions for `rule apply`.
+Approval re-plans each line and applies it only if the effect is unchanged;
+otherwise the whole approval fails with `SELECTION_CHANGED`. A stored proposal
+without a frozen selection still decodes and is refused on approval.

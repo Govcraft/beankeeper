@@ -110,6 +110,8 @@ pub struct ImportResult {
     pub imported: Vec<ImportedTransaction>,
     pub skipped: Vec<SkippedTransaction>,
     pub errors: Vec<FailedTransaction>,
+    /// Rules that matched lines but did not fire because a target is archived.
+    pub inactive_rules: Vec<crate::db::rules::InactiveRuleNotice>,
 }
 
 /// A successfully posted transaction.
@@ -121,6 +123,10 @@ pub struct ImportedTransaction {
     pub amount: Money,
     pub is_inflow: bool,
     pub(crate) settlement: Option<(crate::db::holds::SettlementLink, NaiveDate)>,
+    /// The categorization rule that chose the contra account.
+    pub rule: Option<crate::db::rules::RuleId>,
+    /// What the rule linked and attributed, and the actions it skipped.
+    pub rule_effects: Box<crate::db::audit::rule_actions::RuleEffects>,
 }
 
 /// A transaction skipped due to duplicate reference.
@@ -339,6 +345,8 @@ fn post_one(ctx: &StatementContext<'_>, prepared: &PreparedTransaction) -> Trans
                 amount: prepared.amount(),
                 is_inflow: prepared.is_inflow,
                 settlement: Some((matched.settlement, matched.date)),
+                rule: None,
+                rule_effects: Box::default(),
             });
         }
         Ok(None) => {}
@@ -350,8 +358,8 @@ fn post_one(ctx: &StatementContext<'_>, prepared: &PreparedTransaction) -> Trans
         return outcome;
     }
 
-    let entries = match build_entries(ctx, prepared) {
-        Ok(entries) => entries,
+    let (entries, rule) = match build_entries(ctx, prepared) {
+        Ok(built) => built,
         Err(error) => {
             return TransactionOutcome::Failed(FailedTransaction {
                 date: prepared.date.to_string(),
@@ -362,18 +370,9 @@ fn post_one(ctx: &StatementContext<'_>, prepared: &PreparedTransaction) -> Trans
         }
     };
 
-    if ctx.dry_run {
-        return TransactionOutcome::Imported(ImportedTransaction {
-            id: None,
-            date: prepared.date.to_string(),
-            description: prepared.description.clone(),
-            amount: prepared.amount(),
-            is_inflow: prepared.is_inflow,
-            settlement: None,
-        });
-    }
-
-    insert_transaction(ctx, prepared, &entries)
+    // A dry run posts inside the caller's rolled-back batch, so the preview
+    // reports what the rule would link and attribute.
+    insert_transaction(ctx, prepared, &entries, rule)
 }
 
 /// Resolve a pre-existing duplicate reference into an early [`TransactionOutcome`].
@@ -417,16 +416,30 @@ fn check_conflict(
 }
 
 /// Resolve the contra account and build the balanced double-entry pair.
-fn build_entries(
-    ctx: &StatementContext<'_>,
+///
+/// Also returns the rule that chose the contra account, if any.
+fn build_entries<'a>(
+    ctx: &StatementContext<'a>,
     prepared: &PreparedTransaction,
-) -> Result<Vec<transactions::PostEntryParams>, CliError> {
-    let contra = crate::db::rules::contra_account(
-        ctx.rules,
-        &prepared.description,
-        ctx.account_code,
-        ctx.suspense_code,
-    )?;
+) -> Result<
+    (
+        Vec<transactions::PostEntryParams>,
+        Option<&'a crate::db::rules::Rule>,
+    ),
+    CliError,
+> {
+    let bank_side = if prepared.is_inflow {
+        beankeeper::types::DebitOrCredit::Debit
+    } else {
+        beankeeper::types::DebitOrCredit::Credit
+    };
+    let line =
+        crate::db::rules::LineFacts::bank_line(&prepared.description, bank_side, prepared.amount());
+    let (categorized, firing) =
+        ctx.rules
+            .contra_account(&line, ctx.account_code, ctx.suspense_code)?;
+    ctx.notices.borrow_mut().note(&firing);
+    let contra = categorized.account;
     // Preserve the bank side and route the contra side through the selected account.
     let (debit_code, credit_code) = if prepared.is_inflow {
         (ctx.account_code, contra)
@@ -436,7 +449,7 @@ fn build_entries(
 
     let amount = prepared.amount_minor;
     let scope = crate::db::companies::Company::bind(ctx.reader, ctx.company.clone())?;
-    Ok(vec![
+    let entries = vec![
         transactions::PostEntryParams {
             account_code: debit_code.to_string(),
             direction: beankeeper::types::DebitOrCredit::Debit,
@@ -451,7 +464,8 @@ fn build_entries(
             memo: None,
             tax_category: accounts::get_account(&scope, credit_code)?.default_tax_category,
         },
-    ])
+    ];
+    Ok((entries, categorized.rule))
 }
 
 /// Persist the validated bank/contra pair through the audited posting path.
@@ -459,6 +473,7 @@ fn insert_transaction(
     ctx: &StatementContext<'_>,
     prepared: &PreparedTransaction,
     entries: &[transactions::PostEntryParams],
+    rule: Option<&crate::db::rules::Rule>,
 ) -> TransactionOutcome {
     let params = transactions::PostTransactionParams {
         company_slug: ctx.company,
@@ -474,19 +489,34 @@ fn insert_transaction(
     };
 
     match Granted::<Post>::with_db(ctx.db, ctx.actor, |grant| {
-        transactions::post_transaction(grant, &params)
+        crate::db::audit::rule_actions::post_categorized(
+            grant,
+            &params,
+            transactions::PostingSource::Storage,
+            rule,
+        )
     }) {
-        Ok(transactions::PostResult::Created(id)) => {
-            TransactionOutcome::Imported(ImportedTransaction {
-                id: Some(id),
-                date: prepared.date.to_string(),
-                description: prepared.description.clone(),
-                amount: prepared.amount(),
-                is_inflow: prepared.is_inflow,
-                settlement: None,
-            })
-        }
-        Ok(transactions::PostResult::Skipped(_)) => {
+        Ok(crate::db::audit::rule_actions::CategorizedPost {
+            result: transactions::PostResult::Created(id),
+            effects,
+        }) => TransactionOutcome::Imported(ImportedTransaction {
+            id: (!ctx.dry_run).then_some(id),
+            date: prepared.date.to_string(),
+            description: prepared.description.clone(),
+            amount: prepared.amount(),
+            is_inflow: prepared.is_inflow,
+            settlement: None,
+            rule: rule.map(|rule| rule.id().clone()),
+            rule_effects: Box::new(if ctx.dry_run {
+                effects.into_preview()
+            } else {
+                effects
+            }),
+        }),
+        Ok(crate::db::audit::rule_actions::CategorizedPost {
+            result: transactions::PostResult::Skipped(_),
+            ..
+        }) => {
             // This should already be caught by our pre-check above, but for completeness:
             TransactionOutcome::Skipped(SkippedTransaction {
                 date: prepared.date.to_string(),
@@ -527,7 +557,8 @@ enum TransactionOutcome {
 /// Context for processing a statement's transactions.
 struct StatementContext<'a> {
     reader: ReadConn<'a>,
-    rules: &'a [crate::db::rules::Rule],
+    rules: &'a crate::db::rules::RuleBook,
+    notices: &'a std::cell::RefCell<crate::db::rules::InactiveRuleNotices>,
     actor: &'a crate::db::Actor,
     db: &'a Db,
     company: &'a crate::db::companies::CompanySlug,
@@ -652,7 +683,7 @@ pub fn run_import_ofx(
     let verbose = cli.verbosity.verbose;
     let dry_run = args.dry_run;
     let actor = cli.principal();
-    let rules = crate::db::rules::list_active_rules(&crate::db::companies::Company::bind(
+    let rules = crate::db::rules::RuleBook::load(&crate::db::companies::Company::bind(
         db_handle.read(),
         company.parse()?,
     )?)?;
@@ -674,7 +705,9 @@ pub fn run_import_ofx(
             imported: Vec::new(),
             skipped: Vec::new(),
             errors: Vec::new(),
+            inactive_rules: Vec::new(),
         };
+        let notices = std::cell::RefCell::default();
 
         let company_slug = company.parse()?;
         for stmt in statements(&doc) {
@@ -682,6 +715,7 @@ pub fn run_import_ofx(
             let ctx = StatementContext {
                 reader: db_handle.read(),
                 rules: &rules,
+                notices: &notices,
                 actor: &actor,
                 db: db_handle,
                 company: &company_slug,
@@ -698,6 +732,7 @@ pub fn run_import_ofx(
                 process_transactions(&ctx, list, &mut result)?;
             }
         }
+        result.inactive_rules = notices.take().finish();
         Ok(result)
     };
     let result = if dry_run {
@@ -801,6 +836,23 @@ fn render_result(
         if matched > 0 {
             use std::fmt::Write as _;
             let _ = write!(summary, " Matched {matched} card holds to posted charges.");
+        }
+        for row in &result.imported {
+            use std::fmt::Write as _;
+            if let Some(rule) = &row.rule {
+                let effects = row.rule_effects.describe();
+                if !effects.is_empty() {
+                    let _ = write!(
+                        summary,
+                        "\n{} {}: rule {rule}: {effects}",
+                        row.date, row.description
+                    );
+                }
+            }
+        }
+        for notice in &result.inactive_rules {
+            use std::fmt::Write as _;
+            let _ = write!(summary, "\n{}", notice.message);
         }
 
         if !cli.verbosity.quiet {

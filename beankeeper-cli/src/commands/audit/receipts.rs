@@ -247,6 +247,7 @@ fn undo_message(outcome: &ReceiptUndoOutcome) -> String {
             batch_receipt,
             reversals,
             already_reversed,
+            remaining_counterparty_links,
             ..
         }) => {
             let plural = if reversals.len() == 1 { "" } else { "s" };
@@ -264,6 +265,28 @@ fn undo_message(outcome: &ReceiptUndoOutcome) -> String {
                     message,
                     " {} recategorization{earlier} already reversed and left unchanged.",
                     already_reversed.len()
+                );
+            }
+            if !remaining_counterparty_links.is_empty() {
+                let count = remaining_counterparty_links.len();
+                let listed = remaining_counterparty_links
+                    .iter()
+                    .map(|link| {
+                        let receipt = link
+                            .receipt
+                            .map_or_else(String::new, |receipt| format!(", receipt #{receipt}"));
+                        format!(
+                            "transaction #{} to {}{receipt}",
+                            link.transaction, link.counterparty
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                let _ = write!(
+                    message,
+                    " {count} counterparty link{} the rules made on moved lines {} still in place: {listed}. Undo does not remove counterparty links; to change one, associate the transaction with the right counterparty (counterparty_associate). Links and attributions on lines the rules did not move are not part of this batch and are not listed.",
+                    if count == 1 { "" } else { "s" },
+                    if count == 1 { "is" } else { "are" }
                 );
             }
             message

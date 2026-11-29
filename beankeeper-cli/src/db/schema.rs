@@ -10,12 +10,14 @@ use crate::error::CliError;
 const INITIAL_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(1);
 const RESTORE_VERSION_NUMBER: i64 = 38;
 const STATEMENT_CORRECTIONS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(53);
-const LATEST_VERSION: i64 = 57;
+const LATEST_VERSION: i64 = 58;
 const MAINTENANCE_PROPOSALS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(55);
 /// Split recategorization receipts and proposals that older readers cannot decode.
 const SPLIT_RECATEGORIZATION_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(56);
 /// Batch receipts and frozen bulk proposals that older readers cannot undo or decode.
 const BULK_CORRECTIONS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(57);
+/// Rules with direction, amount and counterparty conditions and optional actions.
+pub(super) const RULE_CONDITIONS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(58);
 pub(super) const STRIPE_AGENT_EVIDENCE_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(54);
 const BOOKKEEPING_PROPOSALS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(52);
 pub(super) const PROJECT_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(48);
@@ -482,6 +484,13 @@ fn apply_subledger_migrations(conn: &Connection, version: SchemaVersion) -> Resu
             apply_bulk_corrections_schema,
         )?;
     }
+    if version < RULE_CONDITIONS_SCHEMA_VERSION {
+        migrate_with_writer(
+            conn,
+            RULE_CONDITIONS_SCHEMA_VERSION,
+            apply_rule_conditions_schema,
+        )?;
+    }
     Ok(())
 }
 
@@ -506,6 +515,69 @@ fn apply_bulk_corrections_schema(conn: &Connection) -> Result<(), CliError> {
         [BULK_CORRECTIONS_SCHEMA_VERSION],
     )?;
     Ok(())
+}
+
+/// Rebuild categorization rules so the description becomes one optional
+/// condition among direction, amount and counterparty, and rules can set a
+/// counterparty and a project. Existing rules keep their description, account,
+/// priority and lineage, so they match exactly as before.
+///
+/// The rebuild runs only while the table still has its legacy shape, so
+/// renumbering or re-running the step can never copy the table without its
+/// condition and action columns.
+fn apply_rule_conditions_schema(conn: &Connection) -> Result<(), CliError> {
+    super::audit::atomically(conn, || {
+        if !rules_store_conditions(conn)? {
+            rebuild_rules_with_conditions(conn)?;
+        }
+        conn.execute(
+            "INSERT INTO schema_version (version) VALUES (?1)",
+            [RULE_CONDITIONS_SCHEMA_VERSION],
+        )?;
+        Ok(())
+    })
+}
+
+/// Whether `categorization_rules` has every condition and action column.
+///
+/// Rule readers and the migration both check the table's shape instead of
+/// the recorded schema version.
+pub(super) fn rules_store_conditions(conn: &Connection) -> Result<bool, CliError> {
+    Ok(conn.query_row(
+        "SELECT COUNT(*) = 6 FROM pragma_table_info('categorization_rules')
+         WHERE name IN ('direction', 'amount_currency', 'amount_eq', 'counterparty_id',
+                        'set_counterparty', 'set_project')",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+/// Copy the legacy rules into the new shape, keeping every trigger that names the table.
+fn rebuild_rules_with_conditions(conn: &Connection) -> Result<(), CliError> {
+    {
+        // Triggers that name the table are restored verbatim after the rebuild.
+        let mut statement = conn.prepare(
+            "SELECT name, sql FROM sqlite_master
+             WHERE type = 'trigger' AND sql LIKE '%categorization_rules%' ORDER BY name",
+        )?;
+        let dependents = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(statement);
+        for (name, _) in &dependents {
+            conn.execute_batch(&format!("DROP TRIGGER \"{}\";", name.replace('"', "\"\"")))?;
+        }
+        conn.pragma_update(None, "defer_foreign_keys", true)?;
+        conn.execute_batch(include_str!("schema/rule_conditions.sql"))?;
+        for (_, sql) in &dependents {
+            conn.execute_batch(sql)?;
+        }
+        super::verification::verify_foreign_keys(ReadConn::physical(conn))?;
+        conn.pragma_update(None, "defer_foreign_keys", false)?;
+        Ok(())
+    }
 }
 
 fn apply_stripe_agent_evidence_schema(conn: &Connection) -> Result<(), CliError> {
@@ -3015,7 +3087,8 @@ mod tests {
         use crate::db::{Actor, Db, create_company};
 
         assert_eq!(i64::from(BULK_CORRECTIONS_SCHEMA_VERSION), 57);
-        assert_eq!(CURRENT_VERSION, BULK_CORRECTIONS_SCHEMA_VERSION);
+        assert_eq!(i64::from(RULE_CONDITIONS_SCHEMA_VERSION), 58);
+        assert_eq!(CURRENT_VERSION, RULE_CONDITIONS_SCHEMA_VERSION);
         for from in [
             MAINTENANCE_PROPOSALS_SCHEMA_VERSION,
             SPLIT_RECATEGORIZATION_SCHEMA_VERSION,
@@ -3042,6 +3115,7 @@ mod tests {
             let expected: Vec<i64> = [
                 SPLIT_RECATEGORIZATION_SCHEMA_VERSION,
                 BULK_CORRECTIONS_SCHEMA_VERSION,
+                RULE_CONDITIONS_SCHEMA_VERSION,
             ]
             .into_iter()
             .filter(|version| *version > from)
@@ -3589,7 +3663,7 @@ mod tests {
         assert_eq!(tail()?, v26_tail);
         let scope = Company::bind(ReadConn::physical(&conn), company)?;
         let active = rules::list_rules(&scope)?;
-        let rule = rules::matching_rule(&active, "Retail SALE")
+        let rule = rules::matching_rule(&active, &rules::LineFacts::description("Retail SALE"))
             .ok_or_else(|| CliError::NotFound("migrated match".into()))?;
         assert_eq!(rule.id(), &id);
         assert_eq!(rule.supersedes(), None);
@@ -3682,6 +3756,378 @@ mod tests {
         Ok(())
     }
 
+    /// Rebuild `categorization_rules` in its shape before v58, keeping every
+    /// trigger that names it, as a v55 to v57 book stores it.
+    fn legacy_rules_table(conn: &Connection) -> Result<(), CliError> {
+        super::super::audit::atomically(conn, || {
+            let mut statement = conn.prepare(
+                "SELECT name, sql FROM sqlite_master
+                 WHERE type = 'trigger' AND sql LIKE '%categorization_rules%' ORDER BY name",
+            )?;
+            let triggers = statement
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(statement);
+            for (name, _) in &triggers {
+                conn.execute_batch(&format!("DROP TRIGGER \"{name}\";"))?;
+            }
+            conn.pragma_update(None, "defer_foreign_keys", true)?;
+            conn.execute_batch(
+                "CREATE TABLE legacy_rules (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    company_slug TEXT NOT NULL REFERENCES companies(slug),
+                    contains TEXT NOT NULL CHECK(length(trim(contains)) > 0),
+                    account_code TEXT NOT NULL,
+                    priority INTEGER NOT NULL DEFAULT 0,
+                    supersedes TEXT CHECK(supersedes IS NULL OR supersedes != id),
+                    FOREIGN KEY (company_slug, account_code) REFERENCES accounts(company_slug, code)
+                );
+                INSERT INTO legacy_rules SELECT id, company_slug, contains, account_code,
+                    priority, supersedes FROM categorization_rules;
+                DROP TABLE categorization_rules;
+                ALTER TABLE legacy_rules RENAME TO categorization_rules;
+                CREATE INDEX idx_rules_company_priority
+                    ON categorization_rules(company_slug, priority DESC, id ASC);",
+            )?;
+            for (_, sql) in &triggers {
+                conn.execute_batch(sql)?;
+            }
+            conn.pragma_update(None, "defer_foreign_keys", false)?;
+            Ok(())
+        })
+    }
+
+    fn code(raw: &str) -> Result<beankeeper::types::AccountCode, CliError> {
+        raw.parse()
+            .map_err(|_| CliError::Validation(format!("account {raw}")))
+    }
+
+    fn rule_triggers(conn: &Connection) -> Result<Vec<String>, CliError> {
+        let mut statement = conn.prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'trigger'
+               AND sql LIKE '%categorization_rules%' ORDER BY name",
+        )?;
+        Ok(statement
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?)
+    }
+
+    /// An encrypted book with an active rule, an amended rule and a rule
+    /// deactivated by owner undo. Returns the active, original, amended and
+    /// deactivated versions.
+    fn seed_rule_history(db: &crate::db::Db) -> Result<[crate::db::rules::Rule; 4], CliError> {
+        use crate::db::{Actor, CreateAccountParams, accounts, create_company, rules};
+        use crate::identity::{OwnerUndo, Post};
+
+        let local = Actor::new("fixture".parse()?);
+        let company: crate::db::companies::CompanySlug = "acme".parse()?;
+        Granted::<Admin>::with_db(db, &local, |grant| {
+            create_company(grant, &company, &"Acme".parse()?, None)
+        })?;
+        for (code, account_type) in [
+            ("4000", beankeeper::types::AccountType::Revenue),
+            ("5000", beankeeper::types::AccountType::Expense),
+        ] {
+            Granted::<Admin>::with_db(db, &local, |grant| {
+                accounts::create_account(
+                    grant,
+                    &CreateAccountParams {
+                        company_slug: &company,
+                        code,
+                        name: code,
+                        account_type,
+                        default_tax_category: None,
+                    },
+                )
+            })?;
+        }
+        let create = |pattern: &str, account: &str| {
+            Granted::<Post>::with_db(db, &local, |grant| {
+                rules::create_rule(
+                    grant,
+                    &company,
+                    (pattern.parse()?, code(account)?, Some(2.into())).into(),
+                )
+            })
+        };
+        let active = create("sale", "4000")?;
+        let original = create("coffee", "5000")?;
+        let amended = Granted::<Post>::with_db(db, &local, |grant| {
+            rules::amend_rule(
+                grant,
+                &company,
+                original.id(),
+                ("coffee shop".parse()?, code("5000")?, None).into(),
+            )
+        })?;
+        let deactivated = create("rent", "5000")?;
+        Granted::<Admin>::with_db(db, &local, crate::identity::init_root)?;
+        let owner = {
+            let credential = Granted::<Admin>::with_db(db, &local, |grant| {
+                crate::identity::issue_credential(
+                    grant,
+                    &crate::identity::IssueRequest {
+                        name: "owner",
+                        capabilities: &[crate::capability::Capability::Admin.path().into()],
+                        ttl: std::time::Duration::from_hours(1),
+                        public_key: None,
+                        generate_key: true,
+                    },
+                )
+            })?;
+            let verified = crate::identity::verify(
+                db.read(),
+                secrecy::ExposeSecret::expose_secret(credential.token()),
+            )?;
+            Actor::new("desktop".parse()?).with_identity(verified)
+        };
+        Granted::<OwnerUndo>::with_db(db, &owner, |grant| {
+            super::super::audit::receipts::undo_rule_creation(
+                grant,
+                &company,
+                deactivated.id().clone(),
+            )
+        })?;
+        Ok([active, original, amended, deactivated])
+    }
+
+    #[test]
+    fn v58_upgrades_active_deactivated_and_amended_rules_from_v55_v56_and_v57_books()
+    -> Result<(), CliError> {
+        use crate::db::{
+            Db, SnapshotOverwrite, companies::Company, rules, snapshot::VerifiedSnapshot,
+        };
+
+        let key = secrecy::SecretString::from("rules-upgrade-test");
+        for from in [
+            MAINTENANCE_PROPOSALS_SCHEMA_VERSION,
+            SPLIT_RECATEGORIZATION_SCHEMA_VERSION,
+            BULK_CORRECTIONS_SCHEMA_VERSION,
+        ] {
+            let directory = tempfile::tempdir()?;
+            let path = directory.path().join("books.db");
+            let db = Db::open(&path, Some(&key))?;
+            let [active, original, amended, deactivated] = seed_rule_history(&db)?;
+            let company: crate::db::companies::CompanySlug = "acme".parse()?;
+            let triggers_before = rule_triggers(db.conn())?;
+            assert!(triggers_before.contains(&"protect_rule_deactivation".to_owned()));
+            legacy_rules_table(db.conn())?;
+            db.conn()
+                .execute("DELETE FROM schema_version WHERE version > ?1", [from])?;
+            assert!(!rules_store_conditions(db.conn())?);
+            drop(db);
+
+            let proof = VerifiedSnapshot::create(
+                &path,
+                Some(&key),
+                &path.with_extension("bk-backup"),
+                SnapshotOverwrite::Refuse,
+            )?;
+            let migrated = Db::open_after_snapshot(proof, Some(&key))?;
+            assert_eq!(stored_schema(migrated.read())?, CURRENT_VERSION);
+            assert!(rules_store_conditions(migrated.conn())?);
+            assert_eq!(rule_triggers(migrated.conn())?, triggers_before);
+            let scope = Company::bind(migrated.read(), company.clone())?;
+            let listed = rules::list_rules(&scope)?;
+            let ids: Vec<_> = listed.iter().map(|rule| rule.id().clone()).collect();
+            assert!(ids.contains(active.id()) && ids.contains(amended.id()));
+            assert!(!ids.contains(deactivated.id()) && !ids.contains(original.id()));
+            let chained = listed
+                .iter()
+                .find(|rule| rule.id() == amended.id())
+                .ok_or_else(|| CliError::General("amended rule missing".into()))?;
+            assert_eq!(chained.supersedes(), Some(original.id()));
+            assert_eq!(i32::from(chained.priority()), 0);
+            // The deactivated row survives the copy, and its guards still hold.
+            let kept: i64 = migrated.conn().query_row(
+                "SELECT COUNT(*) FROM categorization_rules WHERE id = ?1",
+                [deactivated.id().to_string()],
+                |row| row.get(0),
+            )?;
+            assert_eq!(kept, 1);
+            assert!(
+                migrated
+                    .conn()
+                    .execute(
+                        "UPDATE categorization_rules SET priority = 9 WHERE id = ?1",
+                        [deactivated.id().to_string()],
+                    )
+                    .is_err()
+            );
+            crate::db::verification::VerifiedLedger::read(&migrated)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn v58_rebuild_rolls_back_on_failure_and_never_reruns_on_the_new_shape() -> Result<(), CliError>
+    {
+        use crate::db::{Actor, CreateAccountParams, Db, accounts, create_company, rules};
+        use crate::identity::Post;
+
+        let directory = tempfile::tempdir()?;
+        let db = Db::open(&directory.path().join("books.db"), None)?;
+        let local = Actor::new("fixture".parse()?);
+        let company: crate::db::companies::CompanySlug = "acme".parse()?;
+        Granted::<Admin>::with_db(&db, &local, |grant| {
+            create_company(grant, &company, &"Acme".parse()?, None)
+        })?;
+        Granted::<Admin>::with_db(&db, &local, |grant| {
+            accounts::create_account(
+                grant,
+                &CreateAccountParams {
+                    company_slug: &company,
+                    code: "5000",
+                    name: "Meals",
+                    account_type: beankeeper::types::AccountType::Expense,
+                    default_tax_category: None,
+                },
+            )
+        })?;
+        let conditioned = Granted::<Post>::with_db(&db, &local, |grant| {
+            rules::create_rule(
+                grant,
+                &company,
+                rules::RuleTerms::new(
+                    rules::RuleConditions::new(
+                        Some("cafe".parse()?),
+                        Some(rules::Flow::Outflow),
+                        None,
+                        None,
+                    )?,
+                    rules::RuleActions::new(code("5000")?, None, None),
+                    None,
+                ),
+            )
+        })?;
+        let conn = db.conn();
+        // Re-running the step on the new shape keeps every condition column.
+        conn.execute(
+            "DELETE FROM schema_version WHERE version >= ?1",
+            [RULE_CONDITIONS_SCHEMA_VERSION],
+        )?;
+        apply_rule_conditions_schema(conn)?;
+        let direction: Option<String> = conn.query_row(
+            "SELECT direction FROM categorization_rules WHERE id = ?1",
+            [conditioned.id().to_string()],
+            |row| row.get(0),
+        )?;
+        assert_eq!(direction.as_deref(), Some("outflow"));
+
+        // A failed rebuild leaves the legacy table, its rows and triggers intact.
+        conn.execute(
+            "DELETE FROM categorization_rules WHERE id = ?1",
+            [conditioned.id().to_string()],
+        )?;
+        Granted::<Post>::with_db(&db, &local, |grant| {
+            rules::create_rule(
+                grant,
+                &company,
+                ("tea".parse()?, code("5000")?, None).into(),
+            )
+        })?;
+        legacy_rules_table(conn)?;
+        conn.execute(
+            "DELETE FROM schema_version WHERE version >= ?1",
+            [RULE_CONDITIONS_SCHEMA_VERSION],
+        )?;
+        let triggers = rule_triggers(conn)?;
+        conn.execute_batch("CREATE TABLE categorization_rules_v58 (blocker INTEGER);")?;
+        assert!(apply_rule_conditions_schema(conn).is_err());
+        assert!(!rules_store_conditions(conn)?);
+        assert_eq!(rule_triggers(conn)?, triggers);
+        let rows: i64 = conn.query_row("SELECT COUNT(*) FROM categorization_rules", [], |row| {
+            row.get(0)
+        })?;
+        assert_eq!(rows, 1);
+        let recorded: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM schema_version WHERE version = ?1)",
+            [RULE_CONDITIONS_SCHEMA_VERSION],
+            |row| row.get(0),
+        )?;
+        assert!(!recorded);
+        conn.execute_batch("DROP TABLE categorization_rules_v58;")?;
+        apply_rule_conditions_schema(conn)?;
+        assert!(rules_store_conditions(conn)?);
+        assert_eq!(rule_triggers(conn)?, triggers);
+        Ok(())
+    }
+
+    #[test]
+    fn v58_keeps_description_rules_matching_and_requires_a_condition() -> Result<(), CliError> {
+        use super::super::{audit, companies::Company, rules};
+
+        let conn = v17_connection()?;
+        for migrate in [
+            apply_v18, apply_v19, apply_v20, apply_v21, apply_v22, apply_v23, apply_v24, apply_v25,
+            apply_v26, apply_v27, apply_v28,
+        ] {
+            migrate(&conn)?;
+        }
+        let id = rules::RuleId::generate();
+        conn.execute(
+            "INSERT INTO categorization_rules (id, company_slug, contains, account_code, priority)
+             VALUES (?1, 'legacy', 'sale', '4000', 3)",
+            [id.to_string()],
+        )?;
+        ensure_schema(&conn)?;
+        assert_eq!(stored_schema(ReadConn::physical(&conn))?, CURRENT_VERSION);
+
+        let scope = Company::bind(ReadConn::physical(&conn), "legacy".parse()?)?;
+        let active = rules::list_active_rules(&scope)?;
+        assert_eq!(active.len(), 1);
+        let rule = &active[0];
+        assert_eq!(rule.id(), &id);
+        assert_eq!(
+            rule.contains().map(ToString::to_string),
+            Some("sale".into())
+        );
+        assert_eq!(i32::from(rule.priority()), 3);
+        assert!(rule.direction().is_none() && rule.amount().is_none());
+        assert!(rule.counterparty().is_none() && rule.set_project().is_none());
+        // A migrated rule ignores direction and amount, as it did before.
+        let outflow = rules::LineFacts::bank_line(
+            "Retail SALE",
+            beankeeper::types::DebitOrCredit::Credit,
+            beankeeper::types::Money::from_minor(100, beankeeper::types::Currency::USD),
+        );
+        assert_eq!(
+            rules::matching_rule(&active, &outflow).map(rules::Rule::id),
+            Some(&id)
+        );
+        assert!(rules::matching_rule(&active, &rules::LineFacts::description("rent")).is_none());
+        assert!(
+            conn.execute(
+                "INSERT INTO categorization_rules (id, company_slug, account_code, priority)
+                 VALUES (?1, 'legacy', '4000', 0)",
+                [rules::RuleId::generate().to_string()],
+            )
+            .is_err()
+        );
+        assert!(
+            conn.execute(
+                "INSERT INTO categorization_rules
+                   (id, company_slug, account_code, priority, amount_currency)
+                 VALUES (?1, 'legacy', '4000', 0, 'USD')",
+                [rules::RuleId::generate().to_string()],
+            )
+            .is_err()
+        );
+        // Rebuilding the table keeps the guards on deactivated rules.
+        let guards: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'trigger' AND name IN (
+               'protect_deactivated_rule_insert', 'protect_deactivated_rule_update',
+               'protect_deactivated_rule_delete')",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(guards, 3);
+        audit::verify_hash_chain(ReadConn::physical(&conn))?;
+        Ok(())
+    }
+
     #[test]
     fn v29_through_current_preserve_setup_profiles_and_audit_chain() -> Result<(), CliError> {
         let conn = v17_connection()?;
@@ -3751,6 +4197,7 @@ mod tests {
                 MAINTENANCE_PROPOSALS_SCHEMA_VERSION,
                 SPLIT_RECATEGORIZATION_SCHEMA_VERSION,
                 BULK_CORRECTIONS_SCHEMA_VERSION,
+                RULE_CONDITIONS_SCHEMA_VERSION,
             ]
             .map(i64::from)
         );

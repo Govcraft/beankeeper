@@ -280,7 +280,13 @@ for example by date range, and run each part. Use `txn_bulk_associate` to link
 matched transactions to one customer or vendor. It skips transactions linked
 to another customer or vendor unless `replace_existing` is true, and reports
 the counts in `association`. Use `txn_bulk_attribute` to attribute each
-matched entry in full to one project. Under propose-only access each call
+matched entry in full to one project. It keeps entries attributed to another
+project unless `replace_existing` is true (with a later `date`), and reports
+the counts in `attribution`. The `selection_token` also covers each line's
+current link or attribution. If single-line guards refuse some lines, nothing
+is written and `details.blocked_lines` names each one with its transaction,
+entry, date and reason; tell the owner which lines block. A retry of a batch
+that was partly reversed reports `members_in_effect` and `members_reversed`. Under propose-only access each call
 returns one pending proposal that freezes the matched lines; approval applies
 exactly those lines or fails with `SELECTION_CHANGED` and `details.ineligible`.
 
@@ -748,10 +754,11 @@ older binaries. `verify` detects mismatched or missing cutoff state.
 | `bk counterparty archive` | Prevent new associations and retain party history |
 | `bk counterparty associate` | Associate a posting with a party and record the change |
 | `bk counterparty suggest` | Preview possible matches for legacy customer or vendor metadata |
-| `bk rule create` | Persist a company-scoped description-to-account mapping |
+| `bk rule create` | Persist a company-scoped rule matching description, direction, amount or counterparty |
 | `bk rule list` | List categorization rules in evaluation order |
 | `bk rule amend` | Supersede an active rule and retain both versions in the audit trail |
-| `bk rule match` | Preview which active rule matches a candidate description |
+| `bk rule match` | Preview which active rule matches a candidate bank line |
+| `bk rule apply` | Apply rules to posted lines on an account under one undoable receipt |
 | `bk rule undo` | Deactivate a newly created rule and return its linked undo receipt |
 | `bk bookkeeping-policy show/set` | Read or save sales-tax and processor-fee instructions |
 | `bk inform-preference show/set` | Read or save how often the owner hears about completed changes |
@@ -1046,6 +1053,57 @@ deactivated rule still references its original account.
 Use `rule_create`, `rule_list`, `rule_amend`, `rule_undo`, `rule_match` and
 `rule_delete` when calling MCP. Results match the CLI JSON data. Use
 `rule_match` for a read-only `match` or `no_match` result before posting.
+
+Besides `contains`, a rule can match `direction` (`inflow` or `outflow`),
+`amount_eq`, `amount_gt` or `amount_lt` in major units, and `counterparty`.
+Give at least one condition. A rule fires only when all of its conditions
+hold, so use `direction` to send a merchant's refunds somewhere other than its
+charges. A `counterparty` condition uses the transaction's link, or when it
+has none, the counterparty's name as whole words of the description, compared
+without case or accents. The name needs one word of three or more letters or
+digits, so a name like "AT&T" or "BP" matches only through a link; `rule_create`
+and `rule_amend` then return a `warnings` entry to relay to the owner.
+Optional `set_counterparty` and `set_project` link the counterparty and
+attribute the categorized line to a project when the rule fires. Writing a rule
+with either action needs the same access as `counterparty_associate` and
+`project_split`; without it `rule_create` and `rule_amend` return `FORBIDDEN`.
+CSV, OFX, bank-feed and `ledger_setup_statement_import` imports run these
+actions and name the firing rule in each line's `rule` field. The reviewed
+setup path (`ledger_setup_statement_preview` and
+`ledger_setup_statement_commit`) runs no actions and reports them skipped with
+reason `statement_batch`; after the commit, offer `rule_apply` on the rule's
+account to add them. An action that cannot run is reported in
+`skipped_actions` with a `reason` (`currency`, `permission`,
+`linked_elsewhere`, `attributed_elsewhere`, `proposed` or `statement_batch`)
+and the line is still categorized; tell the owner. `rule_list` marks a rule with an archived account,
+counterparty or project in `inactive`, and imports, bank-feed review and
+`rule_apply` return an `inactive_rules` notice when such a rule would have
+matched. Offer to restore the target or amend the rule.
+
+To categorize lines already posted, call `rule_apply` or `bk rule apply` with
+the source category or suspense `account`, an optional `from` and `to`, and an
+optional `rule`. Rules are not applied to asset or liability accounts: naming
+one returns `RULE_STATEMENT_ACCOUNT`, and lines sitting on such an account are
+moved with `txn_bulk_recategorize` instead. A `direction` condition holds only
+for a line on the opposite side of the transaction's single bank-side line.
+Call it first with `dry_run: true` and report the
+matched count, totals and sample lines, including which rule fired for each
+and what it would link or attribute (`effect`), any `actions_only` lines, the
+`blocked` lines with their reasons, and any `inactive_rules`. Then apply with
+the dry run's `selection_token`. When lines move, the batch returns one
+`receipt_id`, the first move's receipt; offer undo with `audit_undo`. When no
+line moves, the result has `no_batch_receipt: "actions_only"` and no batch
+receipt: each link or attribution has its own receipt on its line. Undo
+reverses the moved lines and their project attributions but never removes a
+counterparty link. It lists the links made on moved lines in
+`remaining_counterparty_links`; links and attributions made on actions-only
+lines are not part of the batch and are not listed. To change a link, call
+`counterparty_associate` with the right counterparty; to change an
+attribution, call `project_split`. Applying again after an undo needs no extra
+input: a move is dated on the day the line's earlier move was undone when that
+is later than the line's date, shown as `move_date` in its `effect`; tell the
+owner which date was used. Propose-only access returns one pending
+proposal that freezes each line's rule, destination and actions.
 
 ### Save standing instructions and the inform preference
 

@@ -28,6 +28,8 @@ mod forecast_links;
 mod group_reports;
 #[path = "mcp_stdio/projects.rs"]
 mod projects;
+#[path = "mcp_stdio/rule_apply.rs"]
+mod rule_apply;
 
 #[path = "support/legacy_schema.rs"]
 mod legacy_schema;
@@ -968,6 +970,7 @@ const LEDGER_TOOLS: &[&str] = &[
     "rule_match",
     "rule_create",
     "rule_amend",
+    "rule_apply",
     "rule_undo",
     "rule_delete",
     "bookkeeping_policy_show",
@@ -1790,6 +1793,7 @@ fn read_only_router_omits_writes_and_rejects_direct_write_calls() -> TestResult 
         "ledger_setup_statement_commit",
         "rule_create",
         "rule_amend",
+        "rule_apply",
         "rule_undo",
         "rule_delete",
         "bookkeeping_policy_set",
@@ -4472,6 +4476,28 @@ fn finish_setup_and_check_revocation(
     Ok(())
 }
 
+/// A categorizing rule with an action, for the reviewed statement batch to
+/// report as skipped instead of dropping it silently.
+fn statement_rule(local: &mut Client) -> Result<Value, Box<dyn Error>> {
+    let party = local.success(
+        "counterparty_create",
+        &json!({"company":"home","name":"Importer","role":"customer"}),
+    )?["party"]["id"]
+        .clone();
+    Ok(local.success(
+        "rule_create",
+        &json!({"company":"home","contains":"import","account":"4000","set_counterparty":party}),
+    )?[0]["id"]
+        .clone())
+}
+
+fn assert_statement_rule_skipped(row: &Value, rule: &Value) {
+    assert_eq!(&row["rule"], rule, "{row}");
+    assert_eq!(row["skipped_actions"][0]["action"], "set_counterparty");
+    assert_eq!(row["skipped_actions"][0]["reason"], "statement_batch");
+    assert!(row.get("counterparty_receipt_id").is_none(), "{row}");
+}
+
 fn assert_statement_import(
     setup: &mut Client,
     db: &beankeeper_cli::db::Db,
@@ -4499,6 +4525,7 @@ fn assert_statement_import(
             "credits":[{"account":"3000", "amount":"1.25"}]
         }),
     )?;
+    let rule = statement_rule(&mut local)?;
     let source = json!({
         "company":"home", "generation":generation, "reference":"may-statement",
         "bank":"1010", "suspense":"3000", "currency":"CAD", "format":"csv",
@@ -4521,6 +4548,8 @@ fn assert_statement_import(
     assert_eq!(setup_audit_count(db)?, audit + 1);
     assert_eq!(preview["rows"][0]["entries"][0]["amount_minor"], "1234");
     assert_eq!(preview["rows"][1]["existing_transaction"], existing["id"]);
+    assert_statement_rule_skipped(&preview["rows"][0], &rule);
+    assert!(preview["rows"][1].get("rule").is_none(), "{preview}");
     let mut changed = source.clone();
     changed["content"] = json!(
         "date,description,amount
@@ -4542,6 +4571,7 @@ fn assert_statement_import(
     );
     assert_eq!(receipt["created"].as_array().map(Vec::len), Some(1));
     assert_eq!(receipt["created"][0]["reference"], "may-bank-1");
+    assert_statement_rule_skipped(&receipt["created"][0], &rule);
     assert_eq!(receipt["reference"], "may-statement");
     assert_eq!(receipt["format"], "csv");
     assert_eq!(receipt["preview_sha256"], preview["preview_sha256"]);

@@ -20,9 +20,10 @@ use crate::db::{
         AuditAction, AuditChange, AuditEntity,
         grant::{Chart, OnboardingPostingGrant, sealed::GrantKind},
         record,
+        rule_actions::{self, ActionAuthority, ActionSkip, CategorizedLine, RuleEffects},
         savepoint::AuditedTx,
     },
-    companies::CompanySlug,
+    companies::{Company, CompanySlug},
     holds::{
         SettlementResult,
         matching::{self, BankMatch},
@@ -329,6 +330,9 @@ pub struct StatementImported {
     pub created: Vec<StatementTransaction>,
     /// Identical postings already in the ledger, excluded from undo.
     pub preexisting: Vec<StatementTransaction>,
+    /// Inactive rules that would have categorized rows first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", skip_deserializing)]
+    pub inactive_rules: Vec<crate::db::rules::InactiveRuleNotice>,
 }
 
 /// Result of submitting a statement in the signed write mode.
@@ -354,6 +358,9 @@ pub struct StatementProposed {
     pub proposals: Vec<StatementProposal>,
     /// Identical postings that were already in the book at submission.
     pub preexisting: Vec<StatementTransaction>,
+    /// Inactive rules that would have categorized rows first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", skip_deserializing)]
+    pub inactive_rules: Vec<crate::db::rules::InactiveRuleNotice>,
 }
 
 /// A statement row submitted as a transaction proposal.
@@ -367,6 +374,12 @@ pub struct StatementProposal {
     /// Original hold when approval would settle a pending authorization.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matched_hold_id: Option<TransactionId>,
+    /// The categorization rule that chose the row's contra account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<crate::db::rules::RuleId>,
+    /// The rule's actions, skipped until the posting is approved.
+    #[serde(flatten)]
+    pub rule_effects: RuleEffects,
 }
 
 pub(crate) fn import_statement(
@@ -427,16 +440,19 @@ fn post_statement(
                 None if row.existing_transaction.is_some() => {
                     return Ok(RowWrite::Unmatched);
                 }
-                None => StatementTransaction {
-                    reference: reference.to_owned(),
-                    transaction_id: transactions::post_onboarding(
-                        scope,
-                        company,
-                        &row.journal,
-                        reference,
-                    )?,
-                    settlement: None,
-                },
+                None => {
+                    let transaction_id =
+                        transactions::post_onboarding(scope, company, &row.journal, reference)?;
+                    receipts.push(scope.latest_receipt()?);
+                    let mut created =
+                        StatementTransaction::plain(reference.to_owned(), transaction_id, None);
+                    if let Some(rule) = &row.rule {
+                        created.rule = Some(rule.id().clone());
+                        created.rule_effects =
+                            Box::new(row_actions(scope, company, transaction_id, row, rule)?);
+                    }
+                    return Ok(RowWrite::Created(created));
+                }
             };
             receipts.push(scope.latest_receipt()?);
             Ok(RowWrite::Created(created))
@@ -446,6 +462,7 @@ fn post_statement(
         source_sha256: statement.content_hash,
         created,
         preexisting,
+        inactive_rules: statement.inactive_rules,
     };
     Ok((result, Some(OnboardingEffect::Statement { receipts })))
 }
@@ -478,10 +495,17 @@ fn propose_statement(
                     None,
                 ),
             };
+            let rule = row.rule.as_ref().filter(|_| matched_hold_id.is_none());
             Ok(RowWrite::Created(StatementProposal {
                 reference: reference.to_owned(),
                 proposal_id,
                 matched_hold_id,
+                rule: rule.map(|rule| rule.id().clone()),
+                rule_effects: rule
+                    .filter(|rule| rule.has_actions())
+                    .map_or_else(RuleEffects::default, |rule| {
+                        RuleEffects::skipped(rule, ActionSkip::Proposed)
+                    }),
             }))
         })?;
     Ok((
@@ -490,17 +514,42 @@ fn propose_statement(
             source_sha256: statement.content_hash,
             proposals,
             preexisting,
+            inactive_rules: statement.inactive_rules,
         },
         None,
     ))
 }
 
-fn settled(reference: &str, result: &SettlementResult) -> StatementTransaction {
-    StatementTransaction {
-        reference: reference.to_owned(),
-        transaction_id: result.transaction_id,
-        settlement: Some(result.settlement),
+/// Apply the actions of the rule that categorized a new statement row.
+fn row_actions(
+    scope: &OnboardingWrite<'_, crate::db::audit::grant::OnboardingPost>,
+    company: &CompanySlug,
+    transaction: TransactionId,
+    row: &PreparedRow,
+    rule: &crate::db::rules::Rule,
+) -> Result<RuleEffects, CliError> {
+    if !rule.has_actions() {
+        return Ok(RuleEffects::default());
     }
+    let tx = scope.tx;
+    let book = Company::bind(tx.read(), company.clone())?;
+    let line = CategorizedLine::find(
+        &book,
+        transaction,
+        transaction,
+        rule,
+        row.contra_direction(),
+    )?;
+    let authority = ActionAuthority::of(tx, scope.actor)?;
+    rule_actions::fire(tx, scope.actor, &book, line, rule, authority)
+}
+
+fn settled(reference: &str, result: &SettlementResult) -> StatementTransaction {
+    StatementTransaction::plain(
+        reference.to_owned(),
+        result.transaction_id,
+        Some(result.settlement),
+    )
 }
 
 enum RowWrite<T> {
@@ -526,11 +575,11 @@ fn write_statement_rows<T>(
                     CliError::Database("statement writer omitted a new row".into())
                 })?;
                 match_prepared(reader, company, &row, transaction_id)?;
-                preexisting.push(StatementTransaction {
-                    reference: row.reference.into(),
+                preexisting.push(StatementTransaction::plain(
+                    row.reference.into(),
                     transaction_id,
-                    settlement: None,
-                });
+                    None,
+                ));
             }
         }
     }

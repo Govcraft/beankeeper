@@ -8,6 +8,7 @@ use super::{
     AuditAction, AuditChange, AuditEntity,
     grant::{BankFeedAdmin, RefreshFeed, RefreshFeedProposed},
     record,
+    rule_actions::{self, RuleEffects},
     savepoint::AuditedTx,
     snapshot,
 };
@@ -315,12 +316,35 @@ pub(crate) fn link(
     })
 }
 
+/// A resolved feed item and what the suggesting rule's actions did.
+#[derive(serde::Serialize)]
+pub(crate) struct PostedItem {
+    #[serde(flatten)]
+    item: Item,
+    /// The rule whose suggested account the posting used.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rule: Option<crate::db::rules::RuleId>,
+    /// What the rule linked and attributed, and the actions it skipped.
+    #[serde(flatten)]
+    rule_effects: RuleEffects,
+}
+
+impl PostedItem {
+    fn plain(item: Item) -> Self {
+        Self {
+            item,
+            rule: None,
+            rule_effects: RuleEffects::default(),
+        }
+    }
+}
+
 pub(crate) fn post(
     db: &Db,
     actor: &Actor,
     company: &CompanySlug,
     args: &PostArgs,
-) -> Result<Item, CliError> {
+) -> Result<PostedItem, CliError> {
     PostingGrant::with_db(db, actor, |grant| match grant {
         PostingGrant::Direct(grant) => grant.mutate("sp_post_bank_feed", |tx, actor| {
             post_selected(tx, actor, company, args, PostingMode::Direct)
@@ -398,10 +422,10 @@ fn post_selected(
     company: &CompanySlug,
     args: &PostArgs,
     mode: PostingMode,
-) -> Result<Item, CliError> {
+) -> Result<PostedItem, CliError> {
     let (feed, item) = selected(tx, company, &args.selection)?;
     if item.transaction_id.is_some() && item.resolved_revision == Some(item.revision) {
-        return Ok(item);
+        return Ok(PostedItem::plain(item));
     }
     if let Some(proposal) = item.proposal_id.as_ref()
         && item.resolved_revision == Some(item.revision)
@@ -411,7 +435,7 @@ fn post_selected(
             params![proposal.to_string(), company], |row| row.get(0),
         )?;
         if still_open {
-            return Ok(item);
+            return Ok(PostedItem::plain(item));
         }
     }
     require_unresolved(tx, company, &item)?;
@@ -419,8 +443,13 @@ fn post_selected(
     if !args.confirm_new && !review.candidate_transactions.is_empty() {
         return Err(FeedError::ExistingCandidates.into());
     }
-    let resolution = post_feed_item(tx, (actor, company), &feed, &review, args, mode)?;
-    resolve(tx, actor, company, &feed, &review.item, resolution)
+    let (resolution, rule, rule_effects) =
+        post_feed_item(tx, (actor, company), &feed, &review, args, mode)?;
+    Ok(PostedItem {
+        item: resolve(tx, actor, company, &feed, &review.item, resolution)?,
+        rule,
+        rule_effects,
+    })
 }
 
 fn post_feed_item(
@@ -430,7 +459,7 @@ fn post_feed_item(
     review: &Review,
     args: &PostArgs,
     mode: PostingMode,
-) -> Result<Resolution, CliError> {
+) -> Result<(Resolution, Option<crate::db::rules::RuleId>, RuleEffects), CliError> {
     let item = &review.item;
     let reference: TransactionReference = item.id.to_string().parse()?;
     let metadata = json!({"bank_feed_item": item.id, "payee": item.description}).to_string();
@@ -463,14 +492,18 @@ fn post_feed_item(
         }
     };
     if let Some(resolution) = settlement {
-        return Ok(resolution);
+        return Ok((resolution, None, RuleEffects::default()));
     }
-    let entries = pair_entries(
-        &line,
-        args.contra
-            .as_deref()
-            .or(review.suggested_account.as_deref()),
-    )?;
+    let contra = args
+        .contra
+        .as_deref()
+        .or(review.suggested_account.as_deref());
+    // The rule applies when the posting uses the account it suggests.
+    let rule = review
+        .rule
+        .as_ref()
+        .filter(|rule| contra == Some(rule.account_code().as_str()));
+    let entries = pair_entries(&line, contra)?;
     let request = PostTransactionParams {
         company_slug: company,
         description: line.description,
@@ -483,18 +516,34 @@ fn post_feed_item(
         on_conflict: ConflictStrategy::Error,
         actor,
     };
+    let rule_id = rule.map(|rule| rule.id().clone());
     match mode {
         PostingMode::Direct => {
-            transactions::post_direct(tx, &request, PostingSource::Import).map(Into::into)
+            let result = transactions::post_direct(tx, &request, PostingSource::Import)?;
+            let effects = match (&result, rule) {
+                (PostResult::Created(posting), Some(rule)) => {
+                    let scope = Company::bind(tx.read(), company.clone())?;
+                    rule_actions::categorize_posting(tx, actor, &scope, *posting, &request, rule)?
+                }
+                _ => RuleEffects::default(),
+            };
+            Ok((result.into(), rule_id, effects))
         }
-        PostingMode::Propose => proposals::reserve_in_scope(
-            tx,
-            PostingPurpose::Posted,
-            actor,
-            &request,
-            PostingSource::Command,
-        )
-        .map(Into::into),
+        PostingMode::Propose => {
+            let effects = rule
+                .filter(|rule| rule.has_actions())
+                .map_or_else(RuleEffects::default, |rule| {
+                    RuleEffects::skipped(rule, rule_actions::ActionSkip::Proposed)
+                });
+            proposals::reserve_in_scope(
+                tx,
+                PostingPurpose::Posted,
+                actor,
+                &request,
+                PostingSource::Command,
+            )
+            .map(|created| (created.into(), rule_id, effects))
+        }
     }
 }
 
@@ -654,6 +703,134 @@ mod tests {
         bank_feed::item(db.read(), company, feed, &id)
     }
 
+    /// A vendor and a rule that routes its lines to 5000 and links it.
+    fn vendor_rule(
+        db: &Db,
+        company: &CompanySlug,
+        actor: &Actor,
+    ) -> Result<
+        (
+            crate::db::counterparties::CounterpartyId,
+            crate::db::rules::Rule,
+        ),
+        CliError,
+    > {
+        use crate::db::{
+            counterparties::{ContactDetails, CounterpartyRole},
+            rules::{RuleActions, RuleConditions, RuleTerms},
+        };
+        let party = Granted::<Admin>::with_db(db, actor, |grant| {
+            grant.mutate("sp_vendor", |tx, actor| {
+                let scope = Company::bind(tx.read(), company.clone())?;
+                let details = ContactDetails {
+                    name: "Grocer".parse()?,
+                    role: CounterpartyRole::Vendor,
+                    email: None,
+                    address: None,
+                    payment_terms: None,
+                };
+                if let super::super::counterparties::PartyMutationResult::Record { party, .. } =
+                    super::super::counterparties::create(tx, actor, &scope, details)?
+                {
+                    Ok(party.id().clone())
+                } else {
+                    Err(CliError::General("expected a counterparty record".into()))
+                }
+            })
+        })?;
+        let terms = RuleTerms::new(
+            RuleConditions::new(Some("groceries".parse()?), None, None, None)?,
+            RuleActions::new(
+                AccountCode::new("5000")
+                    .map_err(|error| CliError::Validation(error.to_string()))?,
+                Some(party.clone()),
+                None,
+            ),
+            None,
+        );
+        let rule = Granted::<crate::identity::Post>::with_db(db, actor, |grant| {
+            super::super::create_rule(grant, company, terms)
+        })?;
+        Ok((party, rule))
+    }
+
+    #[test]
+    fn posting_the_suggested_account_applies_the_rule_actions() -> Result<(), CliError> {
+        let db = Db::open_in_memory()?;
+        let actor = test_support::fixture_actor("tester");
+        let company = "acme".parse()?;
+        let initial = fixture(&db, &company, &actor)?;
+        let (party, rule) = vendor_rule(&db, &company, &actor)?;
+        let delta = SyncDelta {
+            rows: vec![provider_row("posted", false, -4123)?],
+            removed: vec![],
+        };
+        let active = commit_sync(&db, &actor, &company, &initial, &"first".parse()?, &delta)?;
+        let item = only_item(&db, &company, &active, "posted")?;
+
+        let review = bank_feed::review(db.read(), &company, &active, item)?;
+        let item = only_item(&db, &company, &active, "posted")?;
+        assert_eq!(review.suggested_account.as_deref(), Some("5000"));
+        assert_eq!(review.suggested_rule.as_ref(), Some(rule.id()));
+        assert_eq!(review.inactive_rules.len(), 0);
+
+        let args = PostArgs {
+            selection: ItemSelection {
+                feed: active.id.clone(),
+                item: item.id,
+                revision: item.revision,
+            },
+            contra: None,
+            confirm_new: false,
+        };
+        let posted = post(&db, &actor, &company, &args)?;
+        assert_eq!(posted.rule.as_ref(), Some(rule.id()));
+        assert_eq!(posted.rule_effects.set_counterparty.as_ref(), Some(&party));
+        assert!(posted.rule_effects.counterparty_receipt_id.is_some());
+        let linked: i64 = db.read().query_row(
+            "SELECT COUNT(*) FROM transaction_counterparties WHERE transaction_id = ?1",
+            params![posted.item.transaction_id],
+            |row| row.get(0),
+        )?;
+        assert_eq!(linked, 1);
+        VerifiedLedger::read(&db)?;
+        Ok(())
+    }
+
+    #[test]
+    fn review_reports_a_rule_left_inactive_by_an_archived_target() -> Result<(), CliError> {
+        let db = Db::open_in_memory()?;
+        let actor = test_support::fixture_actor("tester");
+        let company = "acme".parse()?;
+        let initial = fixture(&db, &company, &actor)?;
+        let (party, rule) = vendor_rule(&db, &company, &actor)?;
+        Granted::<Admin>::with_db(&db, &actor, |grant| {
+            grant.mutate("sp_archive", |tx, actor| {
+                let scope = Company::bind(tx.read(), company.clone())?;
+                super::super::counterparties::update(
+                    tx,
+                    actor,
+                    &scope,
+                    super::super::counterparties::PartyEdit::Archive(party),
+                )
+            })
+        })?;
+        let delta = SyncDelta {
+            rows: vec![provider_row("posted", false, -4123)?],
+            removed: vec![],
+        };
+        let active = commit_sync(&db, &actor, &company, &initial, &"first".parse()?, &delta)?;
+        let item = only_item(&db, &company, &active, "posted")?;
+        let review = bank_feed::review(db.read(), &company, &active, item)?;
+        assert_eq!(review.suggested_account, None);
+        assert_eq!(review.inactive_rules.len(), 1);
+        let notice = serde_json::to_value(&review.inactive_rules[0])
+            .map_err(|error| CliError::General(error.to_string()))?;
+        assert_eq!(notice["rule_id"], serde_json::json!(rule.id()));
+        assert_eq!(notice["lines"], 1);
+        Ok(())
+    }
+
     #[test]
     fn sync_discards_stale_workers_and_later_edits_leave_posting_intact() -> Result<(), CliError> {
         let db = Db::open_in_memory()?;
@@ -694,8 +871,8 @@ mod tests {
         };
         let applied = post(&db, &actor, &company, &args)?;
         assert_eq!(
-            applied.transaction_id,
-            post(&db, &actor, &company, &args)?.transaction_id
+            applied.item.transaction_id,
+            post(&db, &actor, &company, &args)?.item.transaction_id
         );
 
         let changed = SyncDelta {
@@ -705,7 +882,7 @@ mod tests {
         let active = commit_sync(&db, &actor, &company, &active, &"third".parse()?, &changed)?;
         let revised = only_item(&db, &company, &active, "posted")?;
         assert!(revised.correction_required);
-        assert_eq!(revised.transaction_id, applied.transaction_id);
+        assert_eq!(revised.transaction_id, applied.item.transaction_id);
         assert_eq!(revised.amount_minor, -5000);
         let (count, debit): (i64, i64) = db.read().query_row(
             "SELECT COUNT(*), SUM(amount) FROM entries WHERE account_code = '5000'",
@@ -886,9 +1063,10 @@ mod tests {
         };
         let pending = post(&db, &actor, &company, &args)?;
         let id = pending
+            .item
             .proposal_id
             .ok_or_else(|| CliError::General("expected a proposal".into()))?;
-        assert!(pending.transaction_id.is_none());
+        assert!(pending.item.transaction_id.is_none());
         commit_sync(
             &db,
             &owner,

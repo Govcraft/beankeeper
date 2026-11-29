@@ -282,6 +282,8 @@ pub(super) struct StatementPreview {
     pub(super) format: StatementFormat,
     pub(super) content_hash: Sha256Hex,
     pub(super) rows: Vec<PreparedRow>,
+    /// Inactive rules that would have categorized rows first.
+    pub(super) inactive_rules: Vec<rules::InactiveRuleNotice>,
 }
 
 pub(super) struct PreparedRow {
@@ -291,6 +293,18 @@ pub(super) struct PreparedRow {
     payee: Option<PayeeKey>,
     bank_direction: DebitOrCredit,
     bank_amount: PositiveMinorUnits,
+    /// The rule that chose the contra account.
+    pub(super) rule: Option<rules::Rule>,
+}
+
+impl PreparedRow {
+    /// The side of the contra line, opposite the bank line.
+    pub(super) const fn contra_direction(&self) -> DebitOrCredit {
+        match self.bank_direction {
+            DebitOrCredit::Debit => DebitOrCredit::Credit,
+            DebitOrCredit::Credit => DebitOrCredit::Debit,
+        }
+    }
 }
 
 impl PreparedRow {
@@ -339,7 +353,8 @@ pub(super) fn prepare(
         ));
     }
     let suspense = StatementAccount::load(&scope, suspense_code)?;
-    let rules = rules::list_active_rules(&scope)?;
+    let rules = rules::RuleBook::load(&scope)?;
+    let mut notices = rules::InactiveRuleNotices::default();
     let sources = request.source.decode(request)?;
     if sources.is_empty() {
         return Err(CliError::Validation(
@@ -365,8 +380,15 @@ pub(super) fn prepare(
                 source.reference
             )));
         }
-        let contra_code =
-            rules::contra_account(&rules, &source.description, bank_code, suspense_code)?;
+        let line = rules::LineFacts::bank_line(
+            &source.description,
+            source.bank_direction,
+            source.amount.money(),
+        );
+        let (categorized, firing) = rules.contra_account(&line, bank_code, suspense_code)?;
+        notices.note(&firing);
+        let contra_code = categorized.account;
+        let rule = categorized.rule.cloned();
         let contra = match contra_accounts.entry(contra_code) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
@@ -378,7 +400,9 @@ pub(super) fn prepare(
                 row.get(0)
             })
             .optional()?;
-        rows.push(prepare_row(&bank, contra, source, existing_transaction)?);
+        let mut row = prepare_row(&bank, contra, source, existing_transaction)?;
+        row.rule = rule;
+        rows.push(row);
     }
     if let Some(first_new_date) = rows
         .iter()
@@ -397,6 +421,7 @@ pub(super) fn prepare(
         format: request.source.format(),
         content_hash: request.source.content().hash.clone(),
         rows,
+        inactive_rules: notices.finish(),
     })
 }
 
@@ -450,5 +475,6 @@ fn prepare_row(
         payee: row.payee,
         bank_direction: row.bank_direction,
         bank_amount: row.amount.money().amount().try_into()?,
+        rule: None,
     })
 }

@@ -182,6 +182,8 @@ impl From<&CliError> for EnvelopeError {
             CliError::StatementFile(error) => Some(error.details()),
             CliError::BatchLimit(limit) => Some(limit.details()),
             CliError::SelectionChanged(changed) => Some(changed.details()),
+            CliError::LinesBlocked(blocked) => Some(blocked.details()),
+            CliError::RuleStatementAccount(account) => Some(account.details()),
             CliError::WriteDenied { ledger, reason } => Some(
                 serde_json::json!({"ledger_target": ledger.as_ref(), "reason": reason.as_ref()}),
             ),
@@ -957,16 +959,18 @@ pub fn render_import_result(
     meta: Meta,
 ) -> Result<String, CliError> {
     #[derive(Serialize)]
-    struct ImportResultJson {
+    struct ImportResultJson<'a> {
         dry_run: bool,
         imported: usize,
         skipped: usize,
         errors: usize,
-        transactions: Vec<ImportTransactionJson>,
+        transactions: Vec<ImportTransactionJson<'a>>,
+        #[serde(skip_serializing_if = "<[_]>::is_empty")]
+        inactive_rules: &'a [crate::db::rules::InactiveRuleNotice],
     }
 
     #[derive(Serialize)]
-    struct ImportTransactionJson {
+    struct ImportTransactionJson<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         id: Option<TransactionId>,
         date: String,
@@ -980,6 +984,10 @@ pub fn render_import_result(
         reason: Option<String>,
         #[serde(flatten, skip_serializing_if = "Option::is_none")]
         settlement: Option<super::ImportSettlement>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        rule: Option<crate::db::rules::RuleId>,
+        #[serde(flatten)]
+        rule_effects: Option<&'a crate::db::audit::rule_actions::RuleEffects>,
     }
 
     let mut transactions = Vec::new();
@@ -1004,6 +1012,8 @@ pub fn render_import_result(
                     )
                 })
             }),
+            rule: t.rule.clone(),
+            rule_effects: Some(&t.rule_effects),
         });
     }
     for t in &result.skipped {
@@ -1016,6 +1026,8 @@ pub fn render_import_result(
             status: "skipped".to_string(),
             reason: Some("duplicate".to_string()),
             settlement: None,
+            rule: None,
+            rule_effects: None,
         });
     }
     for t in &result.errors {
@@ -1028,6 +1040,8 @@ pub fn render_import_result(
             status: "error".to_string(),
             reason: Some(t.error.clone()),
             settlement: None,
+            rule: None,
+            rule_effects: None,
         });
     }
 
@@ -1039,6 +1053,7 @@ pub fn render_import_result(
             skipped: result.skipped.len(),
             errors: result.errors.len(),
             transactions,
+            inactive_rules: &result.inactive_rules,
         },
     )
 }
