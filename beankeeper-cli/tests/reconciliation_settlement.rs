@@ -663,3 +663,90 @@ fn typed_settlement_exposes_charge_and_payment_money() -> Result<(), Box<dyn std
     assert_eq!(cli["applied_settlements"][0]["amount_display"], "90.00");
     Ok(())
 }
+
+impl Ledger {
+    /// Record `txn link PAYMENT CHARGE --kind payment`.
+    fn link_payment(&self, payment: i64, charge: i64) {
+        self.ok(&[
+            "txn",
+            "link",
+            &payment.to_string(),
+            &charge.to_string(),
+            "--kind",
+            "payment",
+        ]);
+    }
+}
+
+#[test]
+fn typed_payment_links_settle_charges_and_win_over_disagreeing_metadata() {
+    for payable in [false, true] {
+        let l = Ledger::new(payable);
+        let p1 = l.post("P1", "100", false, "", "2026-10-01");
+        let p2 = l.post("P2", "50", false, "", "2026-10-02");
+        // Only a typed link: no missing_link reason.
+        let pay = l.post("PAY", "100", true, "", "2026-10-20");
+        l.link_payment(pay, p1);
+        // The metadata names P1 but the typed link names P2.
+        let other = l.post("PAY2", "50", true, r#"{"applies_to":"P1"}"#, "2026-10-21");
+        l.link_payment(other, p2);
+        for (reference, amount) in [("P1", "100"), ("P2", "50")] {
+            l.clear(reference, amount, "S1", "2026-10-31");
+        }
+        let d = l.report("150", &[]);
+        assert_eq!(d["uncleared_count"], 0, "{d}");
+        let applied = d["applied_settlements"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(applied.len(), 2, "{d}");
+        assert_eq!(
+            applied[0]["charge_transaction_ids"],
+            serde_json::json!([p1])
+        );
+        assert_eq!(applied[0]["reasons"], serde_json::json!([]));
+        let link = &applied[0]["links"][0];
+        assert_eq!(link["source"], "payment_link");
+        assert_eq!(link["link"], format!("txn:{p1}"));
+        assert_eq!(link["resolved"]["resolved_by"], "payment_link");
+        assert!(link["reason"].is_null());
+
+        assert_eq!(
+            applied[1]["charge_transaction_ids"],
+            serde_json::json!([p2])
+        );
+        assert_eq!(
+            applied[1]["reasons"],
+            serde_json::json!(["disagrees_with_payment_link"])
+        );
+        let links = applied[1]["links"].as_array().cloned().unwrap_or_default();
+        assert_eq!(links[0]["source"], "metadata");
+        assert_eq!(links[0]["link"], "P1");
+        assert_eq!(links[0]["reason"], "disagrees_with_payment_link");
+        assert_eq!(links[1]["source"], "payment_link");
+        assert!(links[1]["reason"].is_null());
+    }
+}
+
+#[test]
+fn a_typed_payment_link_to_a_non_charge_keeps_the_settlement_unmatched() {
+    let l = Ledger::new(false);
+    l.post("P1", "100", false, "", "2026-10-01");
+    let earlier = l.post("PAY0", "5", true, "", "2026-10-05");
+    let pay = l.post("PAY", "10", true, "", "2026-10-20");
+    l.link_payment(pay, earlier);
+    l.clear("PAY", "10", "S1", "2026-10-31");
+    let d = l.report("10", &[]);
+    let unmatched = d["unmatched_settlements"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let row = unmatched
+        .iter()
+        .find(|s| s["reference"] == "PAY")
+        .unwrap_or_else(|| panic!("PAY unmatched: {d}"));
+    assert_eq!(row["reasons"], serde_json::json!(["not_a_charge"]));
+    assert_eq!(row["links"][0]["source"], "payment_link");
+    assert_eq!(row["links"][0]["reason"], "not_a_charge");
+    assert_eq!(row["charge_transaction_ids"], serde_json::json!([]));
+}

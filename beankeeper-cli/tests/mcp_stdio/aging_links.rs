@@ -242,6 +242,103 @@ fn assert_report_matches_cli(
 }
 
 #[test]
+fn default_aging_honours_payment_links_and_summarises_matching_over_both_transports() -> TestResult
+{
+    let dir = tempdir()?;
+    let path = dir.path().join("default.db");
+    seed(&path)?;
+    let mut client = open_client(&path)?;
+    client.success(
+        "account_create",
+        &json!({"company":"acme", "code":"1200", "name":"Receivables", "account_type":"asset"}),
+    )?;
+    let old = id(&client.success("txn_post", &charge("INV-1", "400.00", "2026-01-05"))?)?;
+    let recent = id(&client.success("txn_post", &charge("INV-2", "300.00", "2026-03-01"))?)?;
+    // A typed payment link, a metadata link that disagrees with its typed
+    // link, and an unlinked payment.
+    let unlinked_payment = |reference: &str, amount: &str, date: &str| {
+        let mut posting = payment(reference, amount, date, "");
+        posting.as_object_mut().map(|fields| fields.remove("meta"));
+        posting
+    };
+    let typed = id(&client.success("txn_post", &unlinked_payment("P-1", "100.00", "2026-03-10"))?)?;
+    let disagree =
+        id(&client.success("txn_post", &payment("P-2", "50.00", "2026-03-11", "INV-1"))?)?;
+    let unlinked = client.success("txn_post", &unlinked_payment("P-3", "25.00", "2026-03-12"))?;
+    for settlement in [typed, disagree] {
+        client.success(
+            "txn_link",
+            &json!({"company":"acme", "source_id":settlement, "target_id":recent,
+                "kind":"payment"}),
+        )?;
+    }
+
+    let report = client.success(
+        "report",
+        &json!({"company":"acme", "kind":"aging", "account":["1200"], "as_of":"2026-03-31"}),
+    )?;
+    assert_eq!(report["method"], "specific");
+    assert_eq!(report["matching"]["linked"]["settlements"], 2);
+    assert_eq!(report["matching"]["linked"]["amount"], 15000);
+    assert_eq!(report["matching"]["fifo"]["settlements"], 1);
+    assert_eq!(report["matching"]["fifo"]["amount"], 2500);
+    let items = report["groups"][0]["open_items"]
+        .as_array()
+        .ok_or("open items")?;
+    assert_eq!(items[0]["transaction_id"], old);
+    assert_eq!(items[0]["open_amount"], 37500);
+    assert_eq!(
+        items[0]["applied"][0]["settlement_transaction_id"],
+        unlinked["id"]
+    );
+    assert_eq!(items[0]["applied"][0]["by"], "fifo");
+    assert_eq!(items[1]["open_amount"], 15000);
+    assert_eq!(items[1]["applied"][0]["by"], "link");
+    // The disagreeing metadata link is reported; its payment link was used.
+    let u = &report["unmatched_links"][0];
+    assert_eq!(u["settlement_transaction_id"], disagree);
+    assert_eq!(u["source"], "metadata");
+    assert_eq!(u["reason"], "disagrees_with_payment_link");
+    assert_eq!(u["fallback"], "payment_link");
+
+    // CLI parity for the default and for --method fifo.
+    let cli = cli_json(
+        &path,
+        &[
+            "report",
+            "aging",
+            "--account",
+            "1200",
+            "--as-of",
+            "2026-03-31",
+        ],
+    )?;
+    assert_eq!(cli["data"], report);
+    let fifo = client.success(
+        "report",
+        &json!({"company":"acme", "kind":"aging", "account":["1200"], "as_of":"2026-03-31",
+            "method":"fifo"}),
+    )?;
+    assert_eq!(fifo["matching"]["linked"]["settlements"], 0);
+    assert_eq!(fifo["matching"]["fifo"]["amount"], 17500);
+    let cli_fifo = cli_json(
+        &path,
+        &[
+            "report",
+            "aging",
+            "--account",
+            "1200",
+            "--as-of",
+            "2026-03-31",
+            "--method",
+            "fifo",
+        ],
+    )?;
+    assert_eq!(cli_fifo["data"], fifo);
+    Ok(())
+}
+
+#[test]
 fn import_reports_links_resolved_after_the_whole_batch() -> TestResult {
     let dir = tempdir()?;
     let path = dir.path().join("import.db");

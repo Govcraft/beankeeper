@@ -1154,6 +1154,8 @@ pub(crate) struct AgingInput {
     #[serde(default, deserialize_with = "deserialize_optional_currency")]
     #[schemars(with = "Option<Text<Currency>>")]
     pub currency: Option<Currency>,
+    /// `specific` (default): linked settlements first, then FIFO; `fifo`
+    /// ignores links.
     pub method: Option<AgingMethodArg>,
     pub link_key: Option<String>,
     #[serde(default)]
