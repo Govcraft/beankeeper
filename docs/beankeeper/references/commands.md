@@ -301,7 +301,7 @@ rejected. See the [HTTP client example](../../../README.md#streamable-http) and
 | `account_create` | `company`, `code`, `name`, `account_type`, optional `default_tax_category` |
 | `account_rename` | `company`, existing account `code`, and the new display `name` |
 | `account_classify` | `company`, existing account `code`, and `cash_class` (`non_cash`, `cash`, or `cash_equivalent`) |
-| `txn_link` | `company`, `source_id`, `target_id`, `kind` |
+| `txn_link` | `company`, `source_id`, `target_id`, `kind`. For kind `payment`, the source is the payment and the target the charge it paid; use `document_allocate` for typed invoices and bills |
 | `txn_import` | Import balanced JSON journals into one company. Pass `transactions` and optionally `currency`, `on_conflict`, or `dry_run`. Requires Direct posting authority. |
 | `txn_post` | `company`, `description`, `debits`, `credits`; optional `status`, `date`, `currency`, `reference`, `on_conflict`, `metadata`, `meta`, `tax`, `correlate` |
 | `txn_settle_hold` | `company`, `hold` as `{"id":42}` or `{"reference":"hold-1"}`, positive decimal `amount`, posting `date`, posted `reference` |
@@ -947,7 +947,12 @@ in the selected company. Unknown transactions return `NOT_FOUND`. Empty keys,
 keys containing a double quote or NUL, and duplicate keys are rejected.
 Reserved keys are `correlate`, `proposal_id`, `reverses`, `reversed_by`,
 `applies_to`, and `beankeeper_source`. Set custom settlement `--link-key` values
-at post time and treat them as relationships too.
+at post time and treat them as relationships too. `applies_to` is written when
+a payment is posted and points from the payment to the charge it paid (the
+charge's reference or `txn:<id>`); a tag shared by payment and invoice links
+nothing. To link a payment that is already posted, allocate it with
+`document allocate` for typed invoices and bills, otherwise use
+`txn link PAYMENT CHARGE --kind payment`.
 
 Each changed batch writes one `metadata_set` or `metadata_unset` audit row with
 whole-object `before`/`after` snapshots and the resolved actor, atomically with
@@ -1591,8 +1596,8 @@ bk --company acme report aging --account 2000 --as-of 2026-03-31
 bk --company acme report aging --account 1100 --buckets 15,45
 bk --company acme report aging --account 1100 --group-by-metadata customer
 bk --company acme report aging --account 1100 --group-by customer --detail
-bk --company acme report aging --account 1100 --method specific
-bk --company acme report aging --account 1100 --method specific --link-key invoice
+bk --company acme report aging --account 1100 --method fifo
+bk --company acme report aging --account 1100 --link-key invoice
 bk --company acme report aging --account 1100 --currency EUR
 bk --company acme report aging --account 1110 --account 1120
 bk --company acme report aging --account 1100 --include-children --group-by customer
@@ -1606,8 +1611,8 @@ bk --company acme report aging --account 1100 --filter-metadata status=disputed
 - `--as-of DATE`: include transactions dated on or before this date (default: today). Charges and settlements dated later are ignored, so rerunning for a past period end gives the same answer after later-dated payments are posted (back-dated postings on or before the date do change it).
 - `--buckets N,N,...`: strictly ascending positive day bounds (default `30,60,90`, giving `Current`, `1-30`, `31-60`, `61-90`, `90+`)
 - `--group-by-metadata KEY` (alias `--group-by KEY`): group by a key of the transaction metadata. Metadata is parsed leniently: if it is a JSON object holding a non-empty string or a number under `KEY`, that value is the counterparty; anything else (missing key, non-JSON text, JSON that is not an object, other value types) goes to `(unassigned)`.
-- `--method fifo|specific` (default `fifo`): how settlements are matched to charges (see below).
-- `--link-key KEY` (default `applies_to`): metadata key holding a settlement's link to its charge. Only valid with `--method specific` (exit 3 otherwise).
+- `--method specific|fifo` (default `specific`): how settlements are matched to charges (see below).
+- `--link-key KEY` (default `applies_to`): metadata key on a settlement that points at the charge it paid. Not valid with `--method fifo` (exit 3).
 - `--detail`: list the open charges under each counterparty in table and CSV output (JSON always includes `open_items`).
 - `--currency CODE`: currency to report. Defaults to the company's single transaction currency; if the company has several, `--currency` is required (exit 3); with no transactions, USD.
 - `--group-across-accounts` (requires `--group-by`): with several accounts, show one row per counterparty combined across accounts (followed by account subtotals) instead of counterparty rows within each account. Matching is unchanged; JSON always has both views.
@@ -1617,13 +1622,13 @@ bk --company acme report aging --account 1100 --filter-metadata status=disputed
 
 **Metadata filter.** Settlements are matched against every charge first; only then are the open items restricted to charges whose metadata matches. A filtered charge therefore keeps its original age and shows what is still open after the payments applied to it, whether they matched the filter or not (typically payments carry no `status`). This lets a disputed receivable stay in the AR account tagged `{"status":"disputed"}` instead of moving to another account, which would reset its age. Unapplied credit cannot be attributed to a charge, so it is not shown under a filter (`unapplied_credit` is 0), and the totals no longer tie to the account balance: the table shows the unfiltered balance separately, and JSON still has the real `account_balance`.
 
-**How it works.** This account report measures age from transaction dates. Use `bk document aging` or MCP `document_aging` for open invoices and bills grouped by due date. Entries on the account are netted per transaction; a net increase is a *charge* and a net decrease is a *settlement*. For an asset account (receivables) charges are debits and settlements credits; for a liability account (payables) charges are credits and settlements debits -- the same command serves AR and AP. Transactions are processed by date (charges before settlements on the same date, then by id), per counterparty when grouping. Settlements beyond the open charges are reported as an *unapplied credit*, which later charges consume first. Each charge's remaining open amount is bucketed by age in days (`as_of - transaction date`; age 0 is `Current`). The report always reconciles: total open - unapplied credit = account balance as of the date.
+**How it works.** This account report measures age from transaction dates. Use `bk document aging` or MCP `document_aging` for open invoices and bills grouped by due date, and `document allocate` (MCP `document_allocate`) to record that a payment paid them. Entries on the account are netted per transaction; a net increase is a *charge* and a net decrease is a *settlement*. For an asset account (receivables) charges are debits and settlements credits; for a liability account (payables) charges are credits and settlements debits -- the same command serves AR and AP. Transactions are processed by date (charges before settlements on the same date, then by id), per counterparty when grouping. Settlements beyond the open charges are reported as an *unapplied credit*, which later charges consume first. Each charge's remaining open amount is bucketed by age in days (`as_of - transaction date`; age 0 is `Current`). The report always reconciles: total open - unapplied credit = account balance as of the date.
 
 **Matching methods.**
-- `fifo`: every settlement is applied to the oldest open charges.
-- `specific`: a settlement whose metadata links to a charge is applied to that charge first (up to its open amount); any excess, and settlements without a link, fall back to FIFO. Links are ignored on charges.
+- `specific` (default): a settlement whose metadata links to a charge is applied to that charge first (up to its open amount); any excess, and settlements without a link, fall back to FIFO. Links are ignored on charges. Books without links age exactly as under `fifo`.
+- `fifo`: every settlement is applied to the oldest open charges, ignoring links.
 
-**Links.** References are unique per company, so a payment cannot share its invoice's reference; instead the settlement's JSON metadata names the charge under the link key (default `applies_to`). Each target resolves against every posted transaction in the company:
+**Links.** References are unique per company, so a payment cannot share its invoice's reference; instead the settlement's JSON metadata names the charge under the link key (default `applies_to`). The link is a pointer from the payment to its charge, not a tag both carry. Each target resolves against every posted transaction in the company:
 - `"txn:42"` names transaction id 42. The `txn:` prefix matches in any case and must be followed by a positive integer without sign, spaces or leading zeros; any other `txn:` string is `invalid`, never a reference. Prefer this form whenever you link by id, including through `--meta` and MCP `meta`, which carry only strings.
 - a positive JSON integer (`42`) also names a transaction id.
 - any other string is the charge's `reference` (as posted with `txn post -r`), including `#`-prefixed strings: `"#42"` is the reference `#42` and nothing else.
@@ -2357,6 +2362,12 @@ be submitted again. Approval retries return the first approval result.
 `report aging` remains the general-ledger view using posting dates. Choose the
 typed report for document due dates. The two views overlap on postings created
 by invoices and bills, so their totals should not be combined.
+
+To record that a payment paid an invoice or bill, ask which documents it covers
+and allocate it with `document allocate` (MCP `document_allocate`): one call
+applies one payment to several documents. Journal-only charges that have no
+document take an `applies_to` link in the payment's metadata instead; see
+[`bk report aging`](#bk-report-aging).
 
 ## Cash basis and cash forecast
 

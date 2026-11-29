@@ -13,6 +13,7 @@ releases use `beankeeper-cli-vX.Y.Z`; library releases have independent versions
 ### Changed
 
 - Aging and settlement reconciliation name the transaction each link resolved to and how (`reference`, `explicit_id` or `integer_fallback`). A digits-only link now matches a reference anywhere in the company before falling back to a transaction ID. ([#387](https://github.com/Govcraft/beankeeper/issues/387))
+- MCP tool descriptions, the `report` aging and reconciliation schemas and the server instructions explain aging `method` and `link_key` and say which tool records an invoice payment: `document_allocate` for typed invoices and bills, an `applies_to` link on the payment for journal-only charges. ([#388](https://github.com/Govcraft/beankeeper/issues/388))
 
 ### Fixed
 

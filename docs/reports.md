@@ -18,10 +18,12 @@ or MCP `txn_list` with `{"company":"personal","meta":["beankeeper_source=demo"]}
 
 ## Payment links in aging and settlement reports
 
-`bk report aging --method specific`, settlement-mode reconciliation and the
-summary's aged-balance attention items match a payment to the charge named in
-its `applies_to` metadata. Each target resolves against every posted
-transaction in the company:
+`bk report aging` (method `specific`, the default), settlement-mode
+reconciliation and the summary's aged-balance attention items match a payment
+to the charge named in its `applies_to` metadata. The link points from the
+payment to its charge; a tag shared by both links nothing. `--method fifo`
+ignores links and applies every payment to the oldest charges. Each target
+resolves against every posted transaction in the company:
 
 - `"txn:57"` names transaction 57. Use this form to link by ID, since `--meta`
   and MCP `meta` values are strings. A malformed `txn:` value is invalid.
@@ -38,3 +40,12 @@ Every unmatched link names the transaction it resolved to in `resolved`, with
 shows what the value resolves to when it is written and warns about a link that
 matches nothing or falls back to an ID. The write still succeeds, because a
 payment may be recorded before its charge.
+
+Choose the link by how the invoice was recorded:
+
+- A typed invoice or bill (`document draft` and `document issue`): allocate the
+  payment with `document allocate` or MCP `document_allocate`, which applies it
+  to several documents in one call. `document aging` ages these by due date.
+- A journal-only charge: post the payment with `applies_to` in its metadata.
+  `applies_to` is reserved, so `txn meta set` cannot add it later; link an
+  already posted payment with `txn link PAYMENT CHARGE --kind payment`.
