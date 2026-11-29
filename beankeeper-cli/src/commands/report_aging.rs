@@ -1147,8 +1147,8 @@ impl<'a> Matcher<'a> {
             MatchLinks::Metadata(_) | MatchLinks::Payment { .. } => {}
         }
         for target in links.targets() {
-            let resolved = resolver.resolve(target);
-            let found = resolved.map_or(Err(UnmatchedReason::NotFound), |r| index.check(r, m));
+            let named = resolver.resolve(target);
+            let found = named.map_or(Err(UnmatchedReason::NotFound), |r| index.check(r, m));
             let reason = match found {
                 Err(reason) => Some(reason),
                 Ok(t) => {
@@ -1180,7 +1180,7 @@ impl<'a> Matcher<'a> {
                     amount,
                     target.to_json(),
                     Some(target.clone()),
-                    resolved,
+                    named,
                     reason,
                 ));
             }
@@ -5103,7 +5103,7 @@ mod tests {
             applied_of(&r.open_items[1]),
             vec![(3, 100, AppliedBy::Link)]
         );
-        assert!(r.unmatched_links.is_empty());
+        assert_eq!(r.unmatched_links, Vec::new());
         assert_eq!(r.matching.linked.amount, 100);
         Ok(())
     }
@@ -5122,7 +5122,7 @@ mod tests {
             )?,
         ]);
         assert_eq!(open_of(&r), vec![(1, 400), (2, 200)]);
-        assert!(r.unmatched_links.is_empty());
+        assert_eq!(r.unmatched_links, Vec::new());
         Ok(())
     }
 

@@ -2153,10 +2153,9 @@ fn payment_links_in_grouped_and_multi_account_runs_tie_out() {
                     .unwrap_or_default()
             })
             .find(|i| i["reference"] == reference)
-            .map(|i| int(&i["transaction_id"]))
-            .unwrap_or_else(|| panic!("no {reference}"))
+            .map_or_else(|| panic!("no {reference}"), |i| int(&i["transaction_id"]))
     };
-    let (inv_w2, inv_e1) = (id_of("INV-W2"), id_of("INV-E1"));
+    let (west_charge, east_charge) = (id_of("INV-W2"), id_of("INV-E1"));
     let west_pay = l.post_id(
         "2026-06-26",
         "1000",
@@ -2164,7 +2163,7 @@ fn payment_links_in_grouped_and_multi_account_runs_tie_out() {
         "20",
         Ref("PAY-W2", Some(GLOBEX)),
     );
-    l.link_payment(west_pay, inv_w2);
+    l.link_payment(west_pay, west_charge);
     // A typed link to a charge on another selected account is not honoured.
     let stray = l.post_id(
         "2026-06-27",
@@ -2173,7 +2172,7 @@ fn payment_links_in_grouped_and_multi_account_runs_tie_out() {
         "5",
         Ref("PAY-STRAY", Some(GLOBEX)),
     );
-    l.link_payment(stray, inv_e1);
+    l.link_payment(stray, east_charge);
 
     let mut args = account_args(&SUB_LEDGERS);
     args.extend(["--group-by", "customer"]);

@@ -611,6 +611,20 @@ fn match_settlement(
             reason,
         });
     }
+    let excess = allocate(&found, amount, linked, charges, &mut result)?;
+    result.excess = money(excess, currency);
+    Ok(result)
+}
+
+/// Fill the usable linked charges in link order, recording each on `result`;
+/// the excess stays on the last one and is returned.
+fn allocate(
+    found: &[report_aging::ResolvedCharge],
+    amount: i64,
+    linked: &mut BTreeMap<TransactionId, i64>,
+    charges: &BTreeMap<TransactionId, Charge>,
+    result: &mut Settlement,
+) -> Result<i64, CliError> {
     let mut excess = amount;
     for (pos, &charge) in found.iter().enumerate() {
         let already = linked.get(&charge.transaction_id).copied().unwrap_or(0);
@@ -634,8 +648,7 @@ fn match_settlement(
             excess = take.checked_sub(room).ok_or_else(super::overflow)?;
         }
     }
-    result.excess = money(excess, currency);
-    Ok(result)
+    Ok(excess)
 }
 
 impl SettlementDetails {
