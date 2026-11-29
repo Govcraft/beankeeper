@@ -305,9 +305,13 @@ the single form. Each receipt's payload also carries a `batch` object with a
 shared key, the line's position, and the batch size. The first receipt also
 stores the bulk request, which an exact retry by reference must match.
 
-An undo of any receipt in the batch reverses every line in one write. Each
-line's reversal links back to that line's receipt through `undo_of`, so a
-retry returns the recorded outcome and a partial undo cannot be recorded.
+An undo of any receipt in the batch reverses every line still in effect in
+one write. Each line's reversal links back to that line's receipt through
+`undo_of`, so a retry returns the recorded outcome. A line already reversed
+another way, for example with `txn reverse`, is skipped and listed in
+`already_reversed`, so a batch can be partly reversed. An exact retry of the
+bulk request reads each member's state and reports `members_in_effect` and
+`members_reversed`, and `batch_undone` only once no move is still in effect.
 Schema v57 adds no tables. It stops older binaries, which would undo only one
 line, from opening a ledger that may hold batch receipts or bulk proposals.
 
@@ -326,6 +330,18 @@ records `rule_supersede`, and rule audit snapshots carry the new fields.
 `rule apply` reuses the v57 batch format with the request kind `apply_rules`.
 Each moved line gets an ordinary `recategorize` receipt. A rule's counterparty
 link and project attribution record their own `counterparty` and `project`
-receipts in the same write. Undoing the batch reverses every moved line and
+receipts in the same write. Each move's `batch` tag also records the rule
+version and the actions it planned and skipped, so an exact retry reports the
+same rule effects and receipts. Undoing the batch reverses every moved line and
 mirrors their project attributions onto the reversals. Counterparty links have
-no undo and stay in place; a rule never replaces an existing link.
+no undo and stay in place; the undo result lists them in
+`remaining_counterparty_links`. A rule never replaces an existing link. Lines
+already on the rule's account get only their missing actions; those
+`counterparty` and `project` receipts are not members of the batch.
+
+A bulk proposal stores its frozen lines with each line's previewed effect: the
+linked counterparty for an association, the current project attribution for an
+attribution, and the rule version, destination and actions for `rule apply`.
+Approval re-plans each line and applies it only if the effect is unchanged;
+otherwise the whole approval fails with `SELECTION_CHANGED`. A stored proposal
+without a frozen selection still decodes and is refused on approval.

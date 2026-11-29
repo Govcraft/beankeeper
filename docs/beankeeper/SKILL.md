@@ -246,7 +246,13 @@ for example by date range, and run each part. Use `txn_bulk_associate` to link
 matched transactions to one customer or vendor. It skips transactions linked
 to another customer or vendor unless `replace_existing` is true, and reports
 the counts in `association`. Use `txn_bulk_attribute` to attribute each
-matched entry in full to one project. Under propose-only access each call
+matched entry in full to one project. It keeps entries attributed to another
+project unless `replace_existing` is true (with a later `date`), and reports
+the counts in `attribution`. The `selection_token` also covers each line's
+current link or attribution. If single-line guards refuse some lines, nothing
+is written and `details.blocked_lines` names each one with its transaction,
+entry, date and reason; tell the owner which lines block. A retry of a batch
+that was partly reversed reports `members_in_effect` and `members_reversed`. Under propose-only access each call
 returns one pending proposal that freezes the matched lines; approval applies
 exactly those lines or fails with `SELECTION_CHANGED` and `details.ineligible`.
 
@@ -1019,16 +1025,28 @@ Besides `contains`, a rule can match `direction` (`inflow` or `outflow`),
 Give at least one condition. A rule fires only when all of its conditions
 hold, so use `direction` to send a merchant's refunds somewhere other than its
 charges. Optional `set_counterparty` and `set_project` link the counterparty and
-attribute the categorized line to a project when the rule fires. Import results
-name the firing rule in each line's `rule` field.
+attribute the categorized line to a project when the rule fires. CSV, OFX,
+bank-feed and setup statement imports run these actions and name the firing
+rule in each line's `rule` field. An action that cannot run is reported in
+`skipped_actions` with a `reason` (`currency`, `permission`,
+`linked_elsewhere`, `attributed_elsewhere` or `proposed`) and the line is still
+categorized; tell the owner. `rule_list` marks a rule with an archived account,
+counterparty or project in `inactive`, and imports, bank-feed review and
+`rule_apply` return an `inactive_rules` notice when such a rule would have
+matched. Offer to restore the target or amend the rule.
 
 To categorize lines already posted, call `rule_apply` or `bk rule apply` with
-the source `account` (usually suspense), an optional `from` and `to`, and an
-optional `rule`. Call it first with `dry_run: true` and report the matched
-count, totals and sample lines, including which rule fired for each. The
-applied batch returns one `receipt_id`; offer undo with `audit_undo`. Undo
-reverses the moved lines and their project attributions but keeps counterparty
-links. Propose-only access returns one pending proposal for the batch.
+the source category or suspense `account`, an optional `from` and `to`, and an
+optional `rule`. Never name the bank or card account: that returns
+`RULE_STATEMENT_ACCOUNT`. Call it first with `dry_run: true` and report the
+matched count, totals and sample lines, including which rule fired for each
+and what it would link or attribute (`effect`), any `actions_only` lines, the
+`blocked` lines with their reasons, and any `inactive_rules`. Then apply with
+the dry run's `selection_token`. The applied batch returns one `receipt_id`;
+offer undo with `audit_undo`. Undo reverses the moved lines and their project
+attributions but keeps counterparty links, which it lists in
+`remaining_counterparty_links`. Propose-only access returns one pending
+proposal that freezes each line's rule, destination and actions.
 
 ### Save standing instructions and the inform preference
 

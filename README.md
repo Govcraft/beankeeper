@@ -789,7 +789,9 @@ moves each line as `txn_recategorize` would, applies atomically up to 500
 lines, and returns one `receipt_id` that `audit_undo` reverses as a unit.
 `txn_bulk_associate` and `txn_bulk_attribute` use the same filters to link a
 counterparty or attribute a project. Association skips transactions linked to
-another counterparty unless `replace_existing` is true.
+another counterparty, and attribution skips entries attributed to another
+project, unless `replace_existing` is true. If single-line guards refuse some
+lines, nothing is written and the error lists each blocking line.
 
 See the [MCP command reference](docs/beankeeper/references/commands.md#mcp) for
 tool arguments and the [intentional CLI-only mutations](docs/beankeeper/references/commands.md#intentional-cli-only-mutations)
@@ -1410,8 +1412,14 @@ to different accounts. A counterparty condition uses the transaction's linked
 counterparty when there is one; otherwise the counterparty's name must appear
 in the description. When a rule fires, `--set-counterparty ID` links the
 transaction to a counterparty if none is linked yet, and `--set-project ID`
-attributes the categorized income or expense line to a project. Import results
-name the rule that categorized each line in `rule`. Rules created before these
+attributes the categorized income or expense line to a project in the same
+currency. CSV, OFX, bank-feed and setup statement imports run these actions.
+Import results name the rule that categorized each line in `rule` and list any
+action they could not run in `skipped_actions`, for example a project in
+another currency; the line is still categorized. `rule list` marks a rule whose
+account, counterparty or project is archived as `inactive`, and imports and
+`rule apply` report such a rule in `inactive_rules` when it would have
+matched. Rules created before these
 conditions keep matching on description alone.
 
 Apply rules to lines already posted, such as an old suspense backlog:
@@ -1421,12 +1429,18 @@ bk --company personal rule apply --account 9000 --from 2026-01-01 --to 2026-03-3
 bk --company personal rule apply --account 9000 --from 2026-01-01 --to 2026-03-31 --posting-reference RULES-Q1
 ```
 
-`rule apply` checks every line on the account in the date range against one
-`--rule` or all active rules in priority order. Each line a rule fires for
+`rule apply` checks every line on a category or suspense account in the date
+range against one `--rule` or all active rules in priority order. It refuses
+the bank or card account with `RULE_STATEMENT_ACCOUNT` and reads each line's
+direction from the transaction's bank-side line. Each line a rule fires for
 moves to the rule's account through the audited recategorize path, then gets
-the rule's counterparty and project. The batch is atomic, holds up to 500
-selected lines and returns one receipt. Undoing it reverses every moved line
-and nets out their project attributions. Counterparty links stay in place.
+the rule's counterparty and project; a line already on the rule's account gets
+only the missing actions. Reconciled, closed-period and other blocked lines
+are left out and listed in `blocked`. Pass the dry run's `--selection-token`
+to apply exactly what it showed. The batch is atomic, holds up to 500 selected
+lines and returns one receipt. Undoing it reverses every moved line and nets
+out their project attributions. Counterparty links stay in place and the undo
+lists them.
 
 Use `bk --company COMPANY rule undo RULE_ID` or MCP `rule_undo` with a signed
 `ledger/admin` credential to undo a creation in one step. The rule stops

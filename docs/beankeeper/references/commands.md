@@ -322,7 +322,7 @@ rejected. See the [HTTP client example](../../../README.md#streamable-http) and
 | `txn_list`, `txn_show` | `company`; list accepts optional CLI filters in snake_case, including `direction`, `limit` (0 to 4294967295 rows or `-1` for every match; default 50), `offset`, `count`, `include_reversed`, `include_recategorized`, and repeated `meta` filters; show accepts `id` |
 | `txn_bulk_recategorize` | `company`, source `account`, `to_account`; selector filters `from`, `to`, `description`, `amount_gt`, `amount_lt`, `amount_eq`, `currency`, `reference`, `metadata`, `meta`, `tax_category`, `direction`; optional `dry_run`, `selection_token`, `date`, `to_tax_category`, `posting_description`, `posting_reference`, `on_conflict` |
 | `txn_bulk_associate` | `company`, `counterparty`; optional `account`, the same selector filters, `dry_run`, `selection_token` and `replace_existing` |
-| `txn_bulk_attribute` | `company`, revenue or expense `account`, `project`; the same selector filters; optional `dry_run`, `selection_token`, `date`, `billable` |
+| `txn_bulk_attribute` | `company`, revenue or expense `account`, `project`; the same selector filters; optional `dry_run`, `selection_token`, `date`, `billable`, `replace_existing` |
 | `payroll_preview` | Preview aggregate payroll and return a reviewed import digest |
 | `payroll_import` | Post or propose the exact reviewed aggregate payroll journal |
 | `payroll_show` | Read the payroll liabilities and their reconciled withdrawals |
@@ -369,7 +369,7 @@ rejected. See the [HTTP client example](../../../README.md#streamable-http) and
 | `rule_list` | `company`. Return active rules in evaluation order |
 | `rule_match` | `company` and `description`, optional `direction`, `amount`, `currency`, `counterparty`. Preview the winning rule |
 | `rule_create`, `rule_amend` | `company`, `account` and at least one of `contains`, `direction`, `amount_eq`, `amount_gt`, `amount_lt`, `counterparty`; optional `currency`, `set_counterparty`, `set_project`, `priority`. Amend also takes the active `id` |
-| `rule_apply` | `company`, source `account`; optional `from`, `to`, `rule`, `dry_run`, `posting_reference`, `on_conflict` |
+| `rule_apply` | `company`, source category or suspense `account`; optional `from`, `to`, `rule`, `dry_run`, `selection_token`, `posting_reference`, `on_conflict` |
 | `rule_undo` | `company` and created rule `id`. Deactivate the rule and return its undo receipt. Requires signed `ledger/admin` |
 | `rule_delete` | `company` and active `id`. Record the last rule version in the audit trail |
 | `bookkeeping_policy_show`, `bookkeeping_policy_set` | `company`. Set also takes a `policy` object with `kind` and `value` |
@@ -429,11 +429,22 @@ up to 10 sample lines and writes nothing. An applied recategorization also
 returns `receipt_id` and `desktop_path`, and each line carries its
 `posting_id` and `receipt_id`. An exact retry by `posting_reference` with
 `on_conflict: "skip"` returns the recorded batch with `skipped: true` in every
-mode, including dry runs and propose-only calls, and adds
-`batch_undone: true` when that batch was undone. `txn_bulk_associate` adds
+mode, including dry runs and propose-only calls. It adds `members_in_effect`
+and `members_reversed`, and `batch_undone: true` once no move is still in
+effect; the summary says how many moves are still in effect when part of the
+batch was reversed. `txn_bulk_associate` adds
 `association` with `newly_linked`, `already_linked`, `replaced` and
 `skipped_linked_elsewhere`, each line carries `linked_counterparty` when it is
-already linked, and applied lines carry `link`. `audit_undo` on a batch
+already linked, and applied lines carry `link`. `txn_bulk_attribute` adds
+`attribution` with `newly_attributed`, `already_attributed`, `replaced` and
+`skipped_attributed_elsewhere`, and applied lines carry `attribution`. The
+`selection_token` and a proposal's frozen lines also cover each line's
+current counterparty link (associate) or project attribution (attribute), so
+a change to either since the dry run returns `SELECTION_CHANGED`. When
+single-line guards refuse some lines, the call writes nothing and returns the
+first refused line's error code with `details.blocked_count`,
+`details.blocked_lines` (at most 10, each with `transaction_id`, `entry_id`,
+`date`, `code` and `reason`) and `details.blocked_truncated`. `audit_undo` on a batch
 receipt returns `kind: "batch_reversed"` with `reversals` for the moves it
 reversed and `already_reversed` (`transaction`, `reversal`, `receipt`,
 `reversal_receipt`) for moves reversed another way first. When every move was
@@ -1150,7 +1161,7 @@ nothing.
 unambiguous in each transaction. Lines already moved by an active
 recategorization do not match. Each line is moved exactly as
 `bk txn recategorize` would move it, and any blocked line rolls back the whole
-batch. The batch returns one receipt. `bk audit undo` on that receipt, or on
+batch; the error names every blocked line. The batch returns one receipt. `bk audit undo` on that receipt, or on
 any line's receipt, reverses every line. With `--posting-reference`, the first
 posting uses the reference and later postings use `REFERENCE:ENTRY_ID`.
 Retrying with the same request and `--on-conflict skip` returns the recorded
@@ -1166,7 +1177,9 @@ linked to another customer or vendor unless `--replace-existing` is given. The
 result counts `newly_linked`, `already_linked`, `replaced` and
 `skipped_linked_elsewhere`. `attribute` requires a revenue or expense
 `--account` and attributes each matched entry in full to one project, skipping
-entries already attributed in full to it. Both select the live lines of
+entries already attributed in full to it. Entries attributed to another
+project are kept and counted unless `--replace-existing` is given; a
+replacement needs a `--date` later than the current attribution. Both select the live lines of
 standing recategorizations, including a split line kept on the source
 account. Neither can be undone by receipt, matching their single forms.
 
@@ -2120,7 +2133,10 @@ bk --company acme rule delete "$RULE_ID" --force
   `counterparty`, `set_counterparty` and `set_project` only when set.
 - `list`: returns rules in evaluation order, highest priority first, then
   ascending rule ID. JSON `data` is an array of `{id, company_slug, contains,
-  account_code, priority}` objects. `create` and `amend` return a one-element
+  account_code, priority}` objects. A rule that cannot fire because its
+  account, counterparty or project is archived adds `inactive`, a list of
+  `{target, id}` with `target` `account`, `set_counterparty` or `set_project`;
+  tables show it in the `inactive` column. `create` and `amend` return a one-element
   array. Amended rules also carry `supersedes` with the prior rule ID.
 - `amend ID --account CODE [conditions] [actions] [--priority INTEGER]`
   supersedes an active rule with the full replacement terms, including the
@@ -2130,18 +2146,36 @@ bk --company acme rule delete "$RULE_ID" --force
   on a fact you leave out does not hold. JSON returns
   `{"outcome":"match","rule":{...}}` or `{"outcome":"no_match"}`.
 - `apply --account CODE [--from DATE] [--to DATE] [--rule ID] [--dry-run]
-  [--posting-reference REF [--on-conflict skip]]` checks every line on the
-  account in the date range against one rule or every active rule. Each line a
-  rule fires for moves to the rule's account through the audited recategorize
-  path, then gets the rule's actions. Lines no rule fires for, and lines whose
-  rule selects their current account, are left out. A rule selecting an
-  account already elsewhere on the transaction is a `VALIDATION` error. The
-  batch is atomic, selects at most 500 lines and returns one `receipt_id`. The
-  result has the shape of `txn bulk recategorize`, with `action` `apply_rules`
-  and each line's `rule`, `counterparty_receipt_id` and `project_receipt_id`.
-  Undoing the receipt reverses every moved line and their project
-  attributions; counterparty links stay. Propose-only access queues one
-  proposal.
+  [--selection-token TOKEN] [--posting-reference REF [--on-conflict skip]]`
+  checks every line on a category or suspense account in the date range
+  against one rule or every active rule. An asset or liability account, the
+  bank or card side that rules never move, returns `RULE_STATEMENT_ACCOUNT`
+  (exit 3) with `details.account` and `details.account_type`. A line's
+  direction comes from the transaction's bank-side line; without exactly one,
+  a direction condition does not hold. Each line a rule fires for moves to the
+  rule's account through the audited recategorize path, then gets the rule's
+  actions. A line already on the rule's account gets only the actions it is
+  missing (`change: "actions_only"`). Lines a single-line guard refuses, such
+  as reconciled or closed-period lines or a rule account already on the
+  transaction, are left out and listed in `blocked` (`count`, at most 10
+  `lines` with `transaction_id`, `entry_id`, `date`, `code`, `reason`, and
+  `truncated`) in both the dry run and the apply. The result has the shape of
+  `txn bulk recategorize`, with `action` `apply_rules`, `moves`,
+  `actions_only`, `not_matched`, `unchanged`, `blocked`, `inactive_rules`, and
+  each line's `rule`, `change`, `effect` (the planned destination, link and
+  project), `set_counterparty`, `set_project`, `counterparty_receipt_id`,
+  `project_receipt_id` and `skipped_actions`. The `selection_token` covers each
+  changed line's rule version, destination and actions. The batch is atomic,
+  selects at most 500 lines and returns one `receipt_id`; an exact retry
+  returns the original lines and rule effects. Undoing the receipt reverses
+  every moved line and their project attributions; counterparty links stay and
+  are listed in `remaining_counterparty_links` (`transaction`, `counterparty`,
+  `receipt`). Receipts of actions-only lines are not part of the batch. A rule
+  with actions is refused with `FORBIDDEN` for a credential that cannot link
+  counterparties or attribute projects. Propose-only access queues one
+  proposal that freezes each line's rule version, destination and actions; an
+  approver other than the proposer applies exactly those, and approval fails
+  whole with `SELECTION_CHANGED` if any changed.
 - `delete ID [--force]`: removes only this company's rule. Prompts on interactive
   stdin unless forced. JSON `data` is `{deleted: ID}`. Unknown or inactive IDs
   return `NOT_FOUND` (exit 5).
@@ -2156,7 +2190,19 @@ validation error (CSV rolls back the batch; OFX records a per-row error).
 Account tax defaults are inherited by the actual selected entries.
 
 Rules apply to dry runs. CSV and OFX results name the firing rule in each
-line's `rule` field. JSON journal batches remain explicit and ignore rules.
+line's `rule` field and report what its actions did: `set_counterparty`,
+`set_project`, `counterparty_receipt_id`, `project_receipt_id` (applied runs
+only) and `skipped_actions`, each `{action, reason, message}` with `reason`
+`currency` (the project uses another currency), `permission` (the credential
+cannot link counterparties or attribute projects), `linked_elsewhere`,
+`attributed_elsewhere` or `proposed` (the posting awaits approval). A skipped
+action never fails the import; the line is still categorized. Bank-feed
+posting and setup statement imports run the same actions, and bank-feed review
+names the suggesting rule in `suggested_rule`. A result adds `inactive_rules`
+when a rule that would have matched first cannot fire because its account,
+counterparty or project is archived: each notice has `rule_id`,
+`account_code`, `reasons` (`{target, id}`), `lines` and `message`. JSON
+journal batches remain explicit and ignore rules.
 Generated CSV references are computed before categorization, so adding or
 removing rules does not duplicate existing transactions. Previously posted
 transactions remain unchanged. Updates are atomic with audit snapshots
@@ -2171,7 +2217,7 @@ account reference are retained. See the [JSON response](json-api.md#rule-undo).
 | `rule_create` | `company`, `account`, at least one of `contains`, `direction`, `amount_eq`, `amount_gt`, `amount_lt`, `counterparty`; optional `currency`, `set_counterparty`, `set_project`, integer `priority` |
 | `rule_amend` | `company`, `id`, then the `rule_create` terms |
 | `rule_match` | `company`, `description`, optional `direction`, `amount`, `currency`, `counterparty` |
-| `rule_apply` | `company`, `account`, optional `from`, `to`, `rule`, `dry_run`, `posting_reference`, `on_conflict` |
+| `rule_apply` | `company`, `account`, optional `from`, `to`, `rule`, `dry_run`, `selection_token`, `posting_reference`, `on_conflict` |
 | `rule_undo` | `company`, created rule `id` |
 | `rule_delete` | `company`, `id` |
 

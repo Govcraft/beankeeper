@@ -63,8 +63,16 @@ The `companies` array contains the exported companies with their accounts and tr
 | `UNDO_INELIGIBLE` | Current ledger state blocks the receipt's undo (exit 3) |
 | `UNAUTHORIZED` | Missing required, invalid, expired, revoked or untrusted agent token (exit 6) |
 | `FORBIDDEN` | Verified token lacks the required capability (exit 7) |
+
+A bulk correction or `rule apply` approval that single-line guards refuse for
+some lines writes nothing and returns the first refused line's code (such as
+`RECATEGORIZE_BLOCKED` or `VALIDATION`) with `error.details.blocked_count`,
+`error.details.blocked_lines` (at most 10, each with `transaction_id`,
+`entry_id`, `date`, `code` and `reason`) and `error.details.blocked_truncated`.
+
 | `BATCH_LIMIT_EXCEEDED` | A bulk correction matched more lines than one batch allows (exit 3). `error.details` has `limit` and `matched`. |
-| `SELECTION_CHANGED` | A bulk correction's lines differ from its dry run or frozen proposal, so nothing was written (exit 3). `error.details` has `previewed` and `current`, and `ineligible` lines for a proposal. |
+| `SELECTION_CHANGED` | A bulk correction's lines, or a line's previewed effect (its counterparty link, project attribution, or rule version, destination and actions), differ from its dry run or frozen proposal, so nothing was written (exit 3). `error.details` has `previewed` and `current`, and `ineligible` lines for a proposal. |
+| `RULE_STATEMENT_ACCOUNT` | `rule apply` named an asset or liability account, the bank or card side that rules never move (exit 3). `error.details` has `account` and `account_type`. Name the category or suspense account instead. |
 | `STATEMENT_FILE` | A named statement file cannot be used (exit 3). `error.details.reason` is `unavailable`, `folder_unavailable`, `missing`, `not_regular`, `too_large` or `unreadable`. Details may include `file`, `folder` and `max_bytes`, never file contents. |
 | `GENERAL` | Other error |
 | `IO` | File I/O error |
