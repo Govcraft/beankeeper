@@ -297,24 +297,25 @@ rejected. See the [HTTP client example](../../../README.md#streamable-http) and
 | `document_draft`, `document_amend`, `document_issue`, `document_allocate`, `document_credit`, `document_revoke`, `document_approve`, `document_reject` | Draft, issue, settle and review invoices and bills |
 | `project_list`, `project_show`, `project_time`, `project_unbilled`, `project_report` | Read project history, budgets, profitability and unbilled work |
 | `project_create`, `project_archive`, `project_record`, `project_approve`, `project_split`, `project_budget`, `project_draft_invoice`, `project_cancel_invoice` | Set up projects, record and approve work, split journal entries, and prepare invoices |
+| `project_split` | `company`, `date`, and the line as `transaction_id` or `reference` plus `account`, or as `entry`. Add `entry` when the account repeats (`AMBIGUOUS_ENTRY` lists the candidates). Pass `project` (optional `billable`) for the full line amount, or `splits` with decimal `amount` strings in major units. `amount_minor` is deprecated but accepted |
 | `account_list`, `account_show` | `company`; list accepts `account_type` and `name`. Set `with_balances: true` for balances, with optional `from`, `to`, and `currency`; show accepts `code` |
 | `account_create` | `company`, `code`, `name`, `account_type`, optional `default_tax_category` |
 | `account_rename` | `company`, existing account `code`, and the new display `name` |
 | `account_classify` | `company`, existing account `code`, and `cash_class` (`non_cash`, `cash`, or `cash_equivalent`) |
 | `txn_link` | `company`, `source_id`, `target_id`, `kind` |
-| `txn_import` | Import balanced JSON journals into one company. Pass `transactions` and optionally `currency`, `on_conflict`, or `dry_run`. Requires Direct posting authority. |
-| `txn_post` | `company`, `description`, `debits`, `credits`; optional `status`, `date`, `currency`, `reference`, `on_conflict`, `metadata`, `meta`, `tax`, `correlate` |
+| `txn_import` | Import balanced JSON journals into one company. Pass `transactions` and optionally `currency`, `on_conflict`, or `dry_run`. An entry may set `project` (and `billable`) to split its full amount in the same batch. Results list each new transaction's entry IDs. A skipped duplicate records no split and returns `existing_id`, its `entries`, and `project_attribution` with each requested line's `state` and `entry`. Requires Direct posting authority. |
+| `txn_post` | `company`, `description`, `debits`, `credits`; optional `status`, `date`, `currency`, `reference`, `on_conflict`, `metadata`, `meta`, `tax`, `correlate`. Posted results include `entries` with each line's `id`, `account_code` and `direction` |
 | `txn_settle_hold` | `company`, `hold` as `{"id":42}` or `{"reference":"hold-1"}`, positive decimal `amount`, posting `date`, posted `reference` |
 | `txn_propose` | Same posting arguments as `txn_post`; requires a verified proposer, reserves the reference and waits for approval without posting |
 | `txn_proposals` | `company`, optional `include_rejected` (includes all resolved statuses); visibility follows identity and grants |
 | `txn_approve`, `txn_reject` | `company`, proposal `id`; reject accepts optional `reason`; approval applies a posting or rename atomically, rejection also serves proposer withdrawal |
 | `txn_meta_set`, `txn_meta_unset` | `company`, exactly one of `id` or `reference`; set takes `values: {"status":"pending"}` and accepts legacy `["status=pending"]`; unset takes `keys: ["status"]`. Both return `receipt` and `desktop_path` on changes. |
 | `txn_reverse` | `company`, original transaction `id`; optional `date`, `description`, `reference` |
-| `txn_recategorize` | `company`, exactly one of the original transaction's `id` or `reference`, and `to_account`; optional `from_account`, `entry_id`, `date`, `tax_category`, `description`, `posting_reference`, `on_conflict` |
+| `txn_recategorize` | `company`, exactly one of the original transaction's `id` or `reference`, and exactly one of `to_account` or `split` (2 to 100 lines of `account`, signed decimal `amount`, optional `tax_category` and `memo`); optional `from_account`, `entry_id`, `date`, `tax_category` (with `to_account` only), `description`, `posting_reference`, `on_conflict` |
+| `txn_list`, `txn_show` | `company`; list accepts optional CLI filters in snake_case, including `direction`, `limit` (0 to 4294967295 rows or `-1` for every match; default 50), `offset`, `count`, `include_reversed`, `include_recategorized`, and repeated `meta` filters; show accepts `id` |
 | `txn_bulk_recategorize` | `company`, source `account`, `to_account`; selector filters `from`, `to`, `description`, `amount_gt`, `amount_lt`, `amount_eq`, `currency`, `reference`, `metadata`, `meta`, `tax_category`, `direction`; optional `dry_run`, `date`, `to_tax_category`, `posting_description`, `posting_reference`, `on_conflict` |
 | `txn_bulk_associate` | `company`, `counterparty`; optional `account` and the same selector filters and `dry_run` |
 | `txn_bulk_attribute` | `company`, revenue or expense `account`, `project`; the same selector filters; optional `dry_run`, `date`, `billable` |
-| `txn_list`, `txn_show` | `company`; list accepts optional CLI filters in snake_case, including `direction`, `limit` (0 to 4294967295 rows or `-1` for every match; default 50), `offset`, `count`, `include_reversed`, and repeated `meta` filters; show accepts `id` |
 | `payroll_preview` | Preview aggregate payroll and return a reviewed import digest |
 | `payroll_import` | Post or propose the exact reviewed aggregate payroll journal |
 | `payroll_show` | Read the payroll liabilities and their reconciled withdrawals |
@@ -402,7 +403,9 @@ new transaction `id`, `original_id`, `receipt_id`, structured movement data,
 a plain-language summary, and a Desktop receipt path. An exact retry with the
 same `posting_reference` and `on_conflict: "skip"` returns the same IDs with
 `skipped: true`. Use `audit_undo` with `receipt_id` as its `receipt`.
-Propose-only bookkeepers use the existing proposal flow.
+Propose-only bookkeepers use the existing proposal flow. A split result
+replaces `to_account` with `split`, one entry per posted line with its
+`account`, `direction`, minor-unit `amount`, and any `tax_category` or `memo`.
 
 The `txn_bulk_*` tools return `action`, `dry_run`, `matched`, `changed`,
 `totals` (one row per currency with `amount` and `amount_display`), `skipped`,
@@ -449,6 +452,20 @@ defaults to “Opening balances.”
 The optional `csv` field describes CSV headers and amount direction. Both
 write modes identify identical `preexisting` matches. Direct imports also
 return the `created` postings and Direct openings return a `transaction_id`.
+
+Instead of `content`, a local connection accepts `file`: the plain name of a
+statement the owner saved in the `imports` folder beside the ledger file, for
+example `~/books/imports/january.csv` for `~/books/beankeeper.db`. Supply
+exactly one of `content` and `file`. `ledger_setup_statement_preview` accepts
+the same choice. A file must be a regular file, not a link, within the same
+1 MiB bound and UTF-8 check as `content`, and both sources produce the same
+`source_sha256`. Paths, traversal and links are refused. A missing, oversized
+or unreadable file returns `STATEMENT_FILE` with `details.reason` and never
+echoes its contents. Stdio `bk mcp serve` and a loopback `--http` bind read
+files. A remote bind and a host-embedded server return `STATEMENT_FILE` with
+reason `unavailable`, so send `content` there. The preview includes
+`row_count` and `source_sha256` to confirm the file matches the owner's
+export. The CLI reads any local path: `bk setup statement-import home january.csv ...`.
 
 In propose-only mode, an opening returns `proposal_id` and an import returns
 `proposals` with a `reference` and `proposal_id` for each new row. The import
@@ -942,6 +959,8 @@ bk --company acme txn list --count   # Count only, no rows
 - `--direction {debit|credit}`: Filter entry direction
 - `--limit N` (default: 50), `--offset N` (default: 0): Pagination. JSON includes `meta.pagination` with filtered totals and `has_more`; table output signals truncation on stderr unless quiet.
 - `--include-reversed`: Include both sides of reversed pairs in matching rows, counts, and pagination totals. MCP uses `"include_reversed": true`. Both sides are hidden by default.
+- `--include-recategorized`: Let `--account`, `--tax-category`, `--direction` and amount filters match lines that an active recategorization moved away, and the correction's offsetting lines. By default, whenever one of those entry filters is given, those lines are hidden, so an account listing shows only what the account holds now and a fully drained account lists nothing. Without an entry filter nothing is hidden. A split line kept on the source account is not hidden. While lines are hidden, a correction also matches `--description`, `--reference`, `--metadata` and `--filter-metadata` through the transaction it corrects. With `--from` or `--to`, a move is hidden only when the original and the correction both fall in the window; a move that crosses the window lists both lines as stored, matching `report balance` for the same dates. Counts and pagination totals follow the same rule. MCP uses `"include_recategorized": true`.
+- A recategorization correction in the results carries `recategorizes` with the ID of the transaction it corrects, and the table prints a "Transaction N recategorizes transaction M." line below the rows.
 - `--count`: Return count only
 
 ### `bk txn meta set/unset`
@@ -1023,13 +1042,49 @@ the destination. Use `--tax-category` to override the destination tax
 category. The date defaults to the original transaction date. To correct a
 line again after an undo, choose an open date on or after that undo.
 
+To divide one line across several accounts, repeat
+`--split ACCOUNT:AMOUNT[:MEMO]` instead of `--to-account`, and set tax
+categories with `--tax ACCOUNT=CATEGORY`, the same forms `bk txn post` uses:
+
+```bash
+bk --company acme txn recategorize --reference PAYOUT-0301 \
+  --split 4000:100.00 --split '6100:-2.90:Processor fees: March' \
+  --split '6150:-12.10:Chargeback' --tax 4000=sched-c:1 \
+  --tax 6100=sched-c:10 --posting-reference SPLIT-0301
+```
+
+Everything after the second colon of `--split` is the memo and everything
+after the first `=` of `--tax` is the category, so both keep any colons
+exactly. A `--tax` value tags every split line on its account. Naming an
+account twice, or an account without a `--split` line, is refused. To give
+two lines on the same account different categories, use the MCP `split`
+lines, which carry `tax_category` per line.
+
+Decimal amounts are on the source line's side. A negative amount posts on
+the opposite side, so a net deposit can be grossed up into revenue less fees
+and chargebacks. The amounts must total the source line exactly, and a split
+needs 2 to 100 lines. Each line takes its own tax category, or the account's
+default, and its own memo, or the source line's memo. A line on the source
+account without a category keeps the source line's category, so the part left
+in place stays in the same tax bucket. `--tax-category` does
+not apply to a split. The split posts one journal that offsets the source
+line and adds every split line, returns one receipt, and undoes as a unit.
+A line on the source account is allowed, which leaves that part in place.
+
 The command refuses reconciled originals, reversals, pending holds,
 settlements, and investment trades. Use the returned receipt with
 `bk --company acme audit undo RECEIPT` to reverse the new posting in one step.
-Transaction lists show the original and the active adjustment. After undo,
-they hide the adjustment and its mirror by default and continue to show the
-original. Use `--include-reversed` or MCP `"include_reversed": true` to see the
-undone pair.
+Transaction lists show the original and the active adjustment. Filtered by
+the source account, they hide the original while the move stands, along with
+the adjustment's offsetting line; filtered by the destination, they show the
+adjustment. Use `--include-recategorized` or MCP `"include_recategorized": true`
+to list every stored line. `txn show` on the original lists each active move
+in `recategorized` with `entry_id`, `from_account`, `to_accounts` (every
+destination account, including the source account when a split keeps part
+of the line there), `split`, `correction_id`, `receipt_id` and `date`. After undo, lists hide the
+adjustment and its mirror by default and show the original under its source
+account again. Use `--include-reversed` or MCP `"include_reversed": true` to
+see the undone pair.
 
 ### `bk txn bulk`
 
@@ -1173,8 +1228,42 @@ JSON input is a bulk journal array, independent of the full-database export:
 
 Transaction `date` (`YYYY-MM-DD`), `description`, and `entries` are required.
 `currency`, `reference`, and object `metadata` are optional. Entries require
-`account_code`, `direction` (`debit`/`credit`), and positive `amount`; `memo` and
-`tax_category` are optional. Account tax defaults apply when a category is
+`account_code`, `direction` (`debit`/`credit`), and positive `amount`; `memo`,
+`tax_category`, `project` and `billable` are optional. A `project` on a revenue
+or expense entry records a split of that line's full amount in the same atomic
+batch, effective on the journal date. `billable` (`internal` or `billable`)
+needs a `project`. Projects do not change derived references, so a journal
+that differs from a posted one only by its projects is also a duplicate. The
+JSON result lists each new transaction's `entries` with `id`, `account_code`,
+`direction` and any `project_split` receipt.
+
+A replay skipped as a duplicate never writes and records no split, even when
+it now names a project. Its row reports `existing_id` and the existing
+transaction's `entries` (`id`, `account_code`, `direction`). If the replay
+named projects, `project_attribution` has one item per such line:
+
+```json
+{"status":"skipped","reference":"JOB-2","existing_id":42,
+ "entries":[{"id":101,"account_code":"5000","direction":"debit"},
+            {"id":102,"account_code":"1000","direction":"credit"}],
+ "project_attribution":[{"line":1,"account_code":"5000","project":"project_…",
+   "billable":"billable","state":"unattributed","transaction_id":42,"entry":101}]}
+```
+
+`line` is the entry's position in the submitted journal, starting at 1.
+`entry` is the stored line with the same account, direction and amount, and is
+omitted when there is none. `state` is one of these values:
+
+| `state` | Meaning |
+|---------|---------|
+| `attributed` | The stored line already gives its full amount to the project with the requested `billable` state |
+| `unattributed` | The stored line has no project split. Attribute it with `project_split` using `transaction_id`, `account_code` as `account`, and `entry` |
+| `different` | The stored line has another distribution, such as other projects, a partial share or another `billable` state. Review it before changing it |
+| `unmatched` | No stored line has this account, direction and amount |
+
+Table output prints the same facts after the summary, with the `bk project
+split` command for each `unattributed` line. With `--on-conflict error`, a
+replay fails the whole batch instead. Account tax defaults apply when a category is
 omitted. All entries share the transaction currency and must balance through
 the same journal validation as `txn post`. JSON decimal amounts must be
 strings; integer numbers are accepted as whole **major units**. Fractional
@@ -1471,6 +1560,13 @@ bk --company acme report balance --account 1000 --from 2026-01-01 --to 2026-03-3
 bk --company acme report balance --account 1000 --currency MXN
 ```
 
+`debit_total` and `credit_total` are gross activity. `net_debit_total` and
+`net_credit_total` remove reversed pairs and active recategorization moves
+whose lines all fall in the period, so a drained suspense account shows zero
+net activity. A correction with one side outside the period stays counted, and
+the net balance always equals the gross balance. The table prints the net
+totals below the balance.
+
 ### `bk group-report income-statement` and `bk group-report balance-sheet`
 
 Use this report to review companies together when they share a ledger and
@@ -1627,6 +1723,12 @@ bk --company acme --format csv report ledger --account 1000
   statement stays consistent; the table prints the active filter and JSON lists
   it in `metadata_filters`. Without `--account`, only accounts with matching
   activity are listed.
+
+JSON adds `net_total_debits` and `net_total_credits` beside `total_debits` and
+`total_credits` for each account, and the table adds a "Net of corrections"
+row. Net totals remove reversed pairs and active recategorization moves whose
+lines on the account all appear in the statement, so they never change the
+closing balance. CSV output is unchanged.
 
 **CSV:** one flat row per statement line. Columns: `account_code`,
 `account_name`, `account_type`, `currency`, `row_type`, `date`,
@@ -2470,18 +2572,33 @@ Each `link_sources` string uses the same syntax as `--link-source`.
 
 ## Project accounting
 
-Projects belong to a company and an active customer. Report all amounts in
-integer minor units, and pass the same currency as the posting when allocating
-a line. The split amount belongs to one journal entry, so different lines on
-one transaction can have different allocations. Any remaining amount stays in
-the report's unallocated row.
+Projects belong to a company and an active customer. Reports, rates and
+budgets use integer minor units. Split amounts are decimal strings in the
+posting currency's major units. The project currency must match the posting.
+The split amount belongs to one journal entry, so different lines on one
+transaction can have different allocations. Any remaining amount stays in the
+report's unallocated row.
+
+Select the line with `--transaction-id` or `--reference` plus `--account`. If
+the account occurs on more than one line of that transaction, the command fails
+with `AMBIGUOUS_ENTRY`. The error's `details.entry_ids` lists the candidates.
+Repeat the command with one of them as the positional entry ID. An entry ID on
+its own still selects the line. Pass `--project` to attribute the full line
+amount, with optional `--billable billable`, or pass `--splits` for exact
+shares. A split amount with more decimal places than the currency allows is
+rejected rather than rounded. The deprecated `amount_minor` field is still
+accepted in place of `amount`.
 
 ```bash
 bk --company acme project create --terms '{
   "code":"oak","name":"Oak installation","customer":"party_…","currency":"USD"
 }'
-bk --company acme project split 42 --date 2026-01-14 --splits '[
-  {"project":"project_…","amount_minor":4200,"billable":"billable"}
+bk --company acme project split --reference INV-1042 --account 5000 \
+  --date 2026-01-14 --project project_… --billable billable
+bk --company acme project split 42 --transaction-id 17 --account 5000 \
+  --date 2026-01-14 --splits '[
+  {"project":"project_…","amount":"42.00","billable":"billable"},
+  {"project":"project_…","amount":"8.50"}
 ]'
 bk --company acme project record --work '{
   "project":"project_…","date":"2026-01-14","description":"Installation",

@@ -10,9 +10,12 @@ use crate::error::CliError;
 const INITIAL_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(1);
 const RESTORE_VERSION_NUMBER: i64 = 38;
 const STATEMENT_CORRECTIONS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(53);
-const LATEST_VERSION: i64 = 56;
+const LATEST_VERSION: i64 = 57;
 const MAINTENANCE_PROPOSALS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(55);
-const BULK_CORRECTIONS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(56);
+/// Split recategorization receipts and proposals that older readers cannot decode.
+const SPLIT_RECATEGORIZATION_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(56);
+/// Batch receipts and frozen bulk proposals that older readers cannot undo or decode.
+const BULK_CORRECTIONS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(57);
 pub(super) const STRIPE_AGENT_EVIDENCE_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(54);
 const BOOKKEEPING_PROPOSALS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(52);
 pub(super) const PROJECT_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(48);
@@ -465,6 +468,13 @@ fn apply_subledger_migrations(conn: &Connection, version: SchemaVersion) -> Resu
             Ok(())
         })?;
     }
+    if version < SPLIT_RECATEGORIZATION_SCHEMA_VERSION {
+        migrate_with_writer(
+            conn,
+            SPLIT_RECATEGORIZATION_SCHEMA_VERSION,
+            apply_split_recategorization_schema,
+        )?;
+    }
     if version < BULK_CORRECTIONS_SCHEMA_VERSION {
         migrate_with_writer(
             conn,
@@ -472,6 +482,20 @@ fn apply_subledger_migrations(conn: &Connection, version: SchemaVersion) -> Resu
             apply_bulk_corrections_schema,
         )?;
     }
+    Ok(())
+}
+
+/// Mark the ledger as able to hold split recategorization receipts.
+///
+/// A split receipt or proposal records `split` lines in place of `to_account`.
+/// Readers built before splits fail to decode it and lose their receipt
+/// listing, so the version step makes them refuse the book instead. The step
+/// changes no tables, so it can be renumbered freely when branches merge.
+fn apply_split_recategorization_schema(conn: &Connection) -> Result<(), CliError> {
+    conn.execute(
+        "INSERT INTO schema_version (version) VALUES (?1)",
+        [SPLIT_RECATEGORIZATION_SCHEMA_VERSION],
+    )?;
     Ok(())
 }
 
@@ -3682,6 +3706,7 @@ mod tests {
                 STATEMENT_CORRECTIONS_SCHEMA_VERSION,
                 STRIPE_AGENT_EVIDENCE_SCHEMA_VERSION,
                 MAINTENANCE_PROPOSALS_SCHEMA_VERSION,
+                SPLIT_RECATEGORIZATION_SCHEMA_VERSION,
                 BULK_CORRECTIONS_SCHEMA_VERSION,
             ]
             .map(i64::from)

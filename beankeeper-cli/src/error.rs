@@ -6,8 +6,10 @@ use crate::db::audit::{
     receipts::ReceiptUndoError,
 };
 use crate::db::connection::WriteDenied;
+use crate::db::projects::LineSelectionError;
 use crate::db::{SchemaVersion, periods::ClosedPostingPeriod, statement::StatementDiscrepancy};
 use crate::ledger_target::LedgerTarget;
+use crate::mcp::StatementFileError;
 use crate::output::json::EnvelopeError;
 
 /// A foreign-currency posting or account configuration could not be applied.
@@ -143,10 +145,14 @@ pub enum CliError {
     ReversalBlocked(ReversalBlock),
     /// A posting line cannot be recategorized.
     RecategorizeBlocked(RecategorizeBlock),
+    /// A request did not identify exactly one posted line.
+    LineSelection(LineSelectionError),
     /// A bulk correction selector matched more lines than one batch may change.
     BatchLimit(crate::db::audit::bulk::BatchLimit),
     /// Cleared entries do not match the statement ending balance.
     StatementDiscrepancy(StatementDiscrepancy),
+    /// A named statement file cannot be read from the import folder.
+    StatementFile(StatementFileError),
     /// Database error (I/O, corruption). Exit code 4.
     Database(String),
     /// The ledger's supported schema is older than the one required by this open.
@@ -191,10 +197,14 @@ pub enum ErrorCode {
     DuplicateAccountName,
     /// A recategorization was refused by a ledger invariant.
     RecategorizeBlocked,
+    /// An account occurs on several lines of the selected transaction.
+    AmbiguousEntry,
     /// A bulk correction selector matched more than the batch limit.
     BatchLimitExceeded,
     /// Cleared entries do not match the statement ending balance.
     StatementDiscrepancy,
+    /// A named statement file is unavailable, missing, oversized, or unreadable.
+    StatementFile,
     /// The receipt's change has no undo operation.
     UndoUnsupported,
     /// This structural correction requires owner authority.
@@ -229,8 +239,10 @@ impl ErrorCode {
             Self::FxRateMissing => "FX_RATE_MISSING",
             Self::DuplicateAccountName => "DUPLICATE_ACCOUNT_NAME",
             Self::RecategorizeBlocked => "RECATEGORIZE_BLOCKED",
+            Self::AmbiguousEntry => "AMBIGUOUS_ENTRY",
             Self::BatchLimitExceeded => "BATCH_LIMIT_EXCEEDED",
             Self::StatementDiscrepancy => "STATEMENT_DISCREPANCY",
+            Self::StatementFile => "STATEMENT_FILE",
             Self::UndoUnsupported => "UNDO_UNSUPPORTED",
             Self::UndoOwnerOnly => "UNDO_OWNER_ONLY",
             Self::UndoIneligible => "UNDO_INELIGIBLE",
@@ -251,8 +263,10 @@ impl ErrorCode {
             | Self::FxRateMissing
             | Self::DuplicateAccountName
             | Self::RecategorizeBlocked
+            | Self::AmbiguousEntry
             | Self::BatchLimitExceeded
             | Self::StatementDiscrepancy
+            | Self::StatementFile
             | Self::UndoOwnerOnly
             | Self::UndoUnsupported
             | Self::UndoIneligible => 3,
@@ -292,15 +306,21 @@ impl CliError {
             Self::Validation(_)
             | Self::Bean(_)
             | Self::PeriodLocked(_)
-            | Self::ReversalBlocked(_) => ErrorCode::Validation,
+            | Self::ReversalBlocked(_)
+            | Self::LineSelection(LineSelectionError::Selector) => ErrorCode::Validation,
             Self::DuplicateAccountName(_) => ErrorCode::DuplicateAccountName,
             Self::StatementDiscrepancy(_) => ErrorCode::StatementDiscrepancy,
+            Self::StatementFile(_) => ErrorCode::StatementFile,
             Self::RecategorizeBlocked(
                 RecategorizeBlock::TransactionMissing
                 | RecategorizeBlock::EntryMissing
                 | RecategorizeBlock::DestinationMissing(_),
+            )
+            | Self::LineSelection(
+                LineSelectionError::TransactionMissing | LineSelectionError::EntryMissing,
             ) => ErrorCode::NotFound,
             Self::RecategorizeBlocked(_) => ErrorCode::RecategorizeBlocked,
+            Self::LineSelection(LineSelectionError::Ambiguous { .. }) => ErrorCode::AmbiguousEntry,
             Self::BatchLimit(_) => ErrorCode::BatchLimitExceeded,
             Self::ReceiptUndo(ReceiptUndoError::OwnerOnly { .. }) => ErrorCode::UndoOwnerOnly,
             Self::ReceiptUndo(ReceiptUndoError::Unsupported(_)) => ErrorCode::UndoUnsupported,
@@ -374,8 +394,10 @@ impl fmt::Display for CliError {
             Self::PeriodLocked(e) => write!(f, "{e}"),
             Self::ReversalBlocked(e) => write!(f, "{e}"),
             Self::RecategorizeBlocked(e) => write!(f, "{e}"),
+            Self::LineSelection(e) => write!(f, "{e}"),
             Self::BatchLimit(e) => write!(f, "{e}"),
             Self::StatementDiscrepancy(e) => write!(f, "{e}"),
+            Self::StatementFile(e) => write!(f, "{e}"),
             Self::SchemaMismatch { stored, expected } => write!(
                 f,
                 "ledger schema version {stored} must be upgraded to at least {expected} using a verified backup"
@@ -396,8 +418,10 @@ impl std::error::Error for CliError {
             Self::PeriodLocked(e) => Some(e),
             Self::ReversalBlocked(e) => Some(e),
             Self::RecategorizeBlocked(e) => Some(e),
+            Self::LineSelection(e) => Some(e),
             Self::BatchLimit(e) => Some(e),
             Self::StatementDiscrepancy(e) => Some(e),
+            Self::StatementFile(e) => Some(e),
             Self::WriteDenied { reason, .. } => Some(reason),
             Self::Sqlite(e) => Some(e),
             Self::Io(e) => Some(e),
@@ -411,6 +435,18 @@ impl std::error::Error for CliError {
             | Self::General(_)
             | Self::Unimplemented(_) => None,
         }
+    }
+}
+
+impl From<LineSelectionError> for CliError {
+    fn from(error: LineSelectionError) -> Self {
+        Self::LineSelection(error)
+    }
+}
+
+impl From<StatementFileError> for CliError {
+    fn from(error: StatementFileError) -> Self {
+        Self::StatementFile(error)
     }
 }
 

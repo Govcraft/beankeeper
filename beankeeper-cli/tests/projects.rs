@@ -1,9 +1,16 @@
 //! Project distributions, reporting and concurrent source claims through the executable.
 
-use std::{error::Error, path::PathBuf, process::Command};
+use std::{
+    error::Error,
+    path::PathBuf,
+    process::{Command, Output},
+};
 
 use assert_cmd::prelude::*;
 use serde_json::{Value, json};
+
+#[path = "projects/attribution.rs"]
+mod attribution;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -127,6 +134,16 @@ impl Books {
             "--through",
             cutoff,
         ])
+    }
+
+    fn failure(&self, args: &[&str]) -> Result<(i32, Value), Box<dyn Error>> {
+        let output = self.command()?.args(args).output()?;
+        assert!(!output.status.success(), "{args:?} unexpectedly succeeded");
+        let envelope: Value = serde_json::from_slice(&output.stderr)?;
+        Ok((
+            output.status.code().unwrap_or_default(),
+            envelope["error"].clone(),
+        ))
     }
 
     fn credit(&self, document: &str, number: &str, amount: u32, date: &str) -> TestResult {
@@ -409,6 +426,255 @@ fn project_vat_credit_releases_only_after_the_full_gross_amount() -> TestResult 
         9000
     );
     assert_eq!(row(&books.report()?, &project)?["revenue_minor"], 0);
+    books.data(&["verify"])?;
+    Ok(())
+}
+
+fn entry_ids(posted: &Value, account: &str) -> Result<Vec<String>, Box<dyn Error>> {
+    Ok(posted["entries"]
+        .as_array()
+        .ok_or("posting without entries")?
+        .iter()
+        .filter(|entry| entry["account_code"] == account)
+        .map(|entry| entry["id"].to_string())
+        .collect())
+}
+
+#[test]
+fn split_selects_lines_by_transaction_and_account_in_major_units() -> TestResult {
+    let books = Books::new()?;
+    let oak = books.project("oak")?;
+    let pine = books.project("pine")?;
+    let single = books.data(&[
+        "txn",
+        "post",
+        "--date",
+        "2026-01-03",
+        "-d",
+        "Paper",
+        "--reference",
+        "PAPER-1",
+        "--debit",
+        "5000:100",
+        "--credit",
+        "1000:100",
+    ])?;
+    assert_eq!(entry_ids(&single, "5000")?.len(), 1);
+    let whole = books.data(&[
+        "project",
+        "split",
+        "--reference",
+        "PAPER-1",
+        "--account",
+        "5000",
+        "--date",
+        "2026-01-03",
+        "--project",
+        &oak,
+        "--billable",
+        "billable",
+    ])?;
+    assert_eq!(whole["distribution"]["splits"][0]["amount_minor"], 10_000);
+    assert_eq!(whole["distribution"]["splits"][0]["billable"], "billable");
+    assert_eq!(whole["distribution"]["unallocated_minor"], 0);
+
+    let repeated = books.data(&[
+        "txn",
+        "post",
+        "--date",
+        "2026-01-04",
+        "-d",
+        "Ink",
+        "--debit",
+        "5000:60.25",
+        "--debit",
+        "5000:39.75",
+        "--credit",
+        "1000:100",
+    ])?;
+    let transaction = repeated["id"].to_string();
+    let lines = entry_ids(&repeated, "5000")?;
+    assert_eq!(lines.len(), 2);
+    let shares = json!([{"project":pine,"amount":"10.50"}]).to_string();
+    let by_account = [
+        "project",
+        "split",
+        "--transaction-id",
+        &transaction,
+        "--account",
+        "5000",
+        "--date",
+        "2026-01-04",
+        "--splits",
+        &shares,
+    ];
+    let (code, error) = books.failure(&by_account)?;
+    assert_eq!(code, 3);
+    assert_eq!(error["code"], "AMBIGUOUS_ENTRY", "{error}");
+    assert_eq!(error["details"]["transaction_id"], repeated["id"]);
+    assert_eq!(error["details"]["account"], "5000");
+    let candidates = error["details"]["entry_ids"]
+        .as_array()
+        .ok_or("missing candidates")?
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    assert_eq!(candidates, lines);
+    let mut chosen = vec![lines[1].as_str()];
+    chosen.extend(&by_account[2..]);
+    let split = books.data(&[&["project", "split"], chosen.as_slice()].concat())?;
+    assert_eq!(split["distribution"]["entry_id"].to_string(), lines[1]);
+    assert_eq!(split["distribution"]["splits"][0]["amount_minor"], 1050);
+    assert_eq!(split["distribution"]["unallocated_minor"], 2925);
+    assert_split_rejections(&books, &transaction, &lines[0], &oak, &pine)?;
+
+    let report = books.report()?;
+    assert_eq!(row(&report, &oak)?["expense_minor"], 10_000);
+    assert_eq!(row(&report, &oak)?["unbilled_expense_minor"], 10_000);
+    assert_eq!(row(&report, &pine)?["expense_minor"], 1050);
+    books.data(&["verify"])?;
+    Ok(())
+}
+
+fn assert_split_rejections(
+    books: &Books,
+    transaction: &str,
+    entry: &str,
+    oak: &str,
+    pine: &str,
+) -> TestResult {
+    for (shares, message) in [
+        (
+            json!([{"project":pine,"amount":"1.005"}]),
+            "too many decimal places",
+        ),
+        (
+            json!([{"project":pine,"amount":"1.00","amount_minor":100}]),
+            "not both",
+        ),
+        (json!([{"project":pine,"amount":"60.26"}]), "may not exceed"),
+    ] {
+        let (code, error) = books.failure(&[
+            "project",
+            "split",
+            entry,
+            "--date",
+            "2026-01-04",
+            "--splits",
+            &shares.to_string(),
+        ])?;
+        assert_eq!((code, &error["code"]), (3, &json!("VALIDATION")), "{error}");
+        assert!(
+            error["message"]
+                .as_str()
+                .is_some_and(|text| text.contains(message)),
+            "{error}"
+        );
+    }
+    let (code, error) = books.failure(&[
+        "project",
+        "split",
+        "--transaction-id",
+        transaction,
+        "--account",
+        "4000",
+        "--date",
+        "2026-01-04",
+        "--project",
+        oak,
+    ])?;
+    assert_eq!((code, &error["code"]), (5, &json!("NOT_FOUND")), "{error}");
+    let (code, error) = books.failure(&[
+        "project",
+        "split",
+        "--account",
+        "5000",
+        "--date",
+        "2026-01-04",
+        "--project",
+        oak,
+    ])?;
+    assert_eq!((code, &error["code"]), (3, &json!("VALIDATION")), "{error}");
+    Ok(())
+}
+
+fn import(books: &Books, journals: &Value, dry_run: bool) -> Result<Output, Box<dyn Error>> {
+    let file = books.directory.path().join("journals.json");
+    std::fs::write(&file, journals.to_string())?;
+    let mut command = books.command()?;
+    command
+        .args(["txn", "import", "--input-format", "json", "--file"])
+        .arg(&file);
+    if dry_run {
+        command.arg("--dry-run");
+    }
+    Ok(command.output()?)
+}
+
+fn journals(oak: &str, last_line_account: &str) -> Value {
+    json!([
+        {"date":"2026-01-05","description":"Job deposit","reference":"JOB-1","entries":[
+            {"account_code":"1000","direction":"debit","amount":"250.00"},
+            {"account_code":"4000","direction":"credit","amount":"250.00","project":oak},
+        ]},
+        {"date":"2026-01-06","description":"Job supplies","reference":"JOB-2","entries":[
+            {"account_code":"5000","direction":"debit","amount":"40.00","project":oak,"billable":"billable"},
+            {"account_code":"1000","direction":"credit","amount":"40.00","project":
+                if last_line_account == "1000" { json!(oak) } else { Value::Null }},
+        ]},
+    ])
+}
+
+#[test]
+fn journal_import_records_project_splits_in_the_same_atomic_batch() -> TestResult {
+    let books = Books::new()?;
+    let oak = books.project("oak")?;
+
+    let rejected = import(&books, &journals(&oak, "1000"), false)?;
+    assert_eq!(rejected.status.code(), Some(3), "{rejected:?}");
+    let message: Value = serde_json::from_slice(&rejected.stderr)?;
+    assert!(
+        message["error"]["message"]
+            .as_str()
+            .is_some_and(|text| text.contains("import transaction 2")),
+        "{message}"
+    );
+    assert_eq!(books.data(&["txn", "list", "--count"])?["count"], 0);
+    let preview = import(&books, &journals(&oak, "5000"), true)?;
+    assert!(preview.status.success(), "{preview:?}");
+    let preview: Value = serde_json::from_slice(&preview.stdout)?;
+    assert_eq!(preview["data"]["imported"], 2);
+    assert!(preview["data"]["transactions"][0].get("entries").is_none());
+    assert_eq!(books.data(&["txn", "list", "--count"])?["count"], 0);
+
+    let imported = import(&books, &journals(&oak, "5000"), false)?;
+    assert!(imported.status.success(), "{imported:?}");
+    let imported: Value = serde_json::from_slice(&imported.stdout)?;
+    let rows = &imported["data"]["transactions"];
+    let revenue = &rows[0]["entries"][1];
+    assert_eq!(revenue["account_code"], "4000");
+    assert!(revenue["id"].as_i64().is_some(), "{revenue}");
+    assert!(rows[0]["entries"][0].get("project_split").is_none());
+    let split = &revenue["project_split"];
+    assert!(split["receipt_id"].as_i64().is_some(), "{split}");
+    assert_eq!(split["distribution"]["entry_id"], revenue["id"]);
+    assert_eq!(split["distribution"]["splits"][0]["project"], json!(oak));
+    assert_eq!(split["distribution"]["splits"][0]["amount_minor"], 25_000);
+    let expense = &rows[1]["entries"][0]["project_split"]["distribution"]["splits"][0];
+    assert_eq!(expense["billable"], "billable");
+    let report = books.report()?;
+    assert_eq!(row(&report, &oak)?["revenue_minor"], 25_000);
+    assert_eq!(row(&report, &oak)?["expense_minor"], 4000);
+    assert_eq!(row(&report, &oak)?["unbilled_expense_minor"], 4000);
+
+    let replay = import(&books, &journals(&oak, "5000"), false)?;
+    let replay: Value = serde_json::from_slice(&replay.stdout)?;
+    assert_eq!(replay["data"]["skipped"], 2, "{replay}");
+    assert_eq!(row(&books.report()?, &oak)?["revenue_minor"], 25_000);
+
+    let revenue_posting = rows[0]["id"].to_string();
+    books.data(&["txn", "reverse", &revenue_posting, "--date", "2026-01-07"])?;
+    assert_eq!(row(&books.report()?, &oak)?["revenue_minor"], 0);
     books.data(&["verify"])?;
     Ok(())
 }

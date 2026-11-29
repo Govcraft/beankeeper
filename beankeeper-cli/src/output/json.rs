@@ -179,6 +179,7 @@ impl From<&CliError> for EnvelopeError {
     fn from(error: &CliError) -> Self {
         let details = match error {
             CliError::StatementDiscrepancy(discrepancy) => Some(discrepancy.details()),
+            CliError::StatementFile(error) => Some(error.details()),
             CliError::BatchLimit(limit) => Some(limit.details()),
             CliError::WriteDenied { ledger, reason } => Some(
                 serde_json::json!({"ledger_target": ledger.as_ref(), "reason": reason.as_ref()}),
@@ -186,6 +187,7 @@ impl From<&CliError> for EnvelopeError {
             CliError::SchemaMismatch { stored, expected } => {
                 Some(serde_json::json!({"stored": stored, "expected": expected}))
             }
+            CliError::LineSelection(selection) => selection.details(),
             _ => None,
         };
         Self {

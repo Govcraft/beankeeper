@@ -1,6 +1,6 @@
 //! Shared command and MCP requests for project accounting.
 
-use beankeeper::types::Currency;
+use beankeeper::types::{AccountCode, Currency};
 use clap::{Args, Subcommand};
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -14,10 +14,11 @@ use crate::{
         },
         companies::{Company, CompanySlug},
         documents::DocumentId,
-        ids::{EntryId, ReceiptId},
+        ids::{EntryId, ReceiptId, TransactionId},
         projects::{
-            self, AvailableSource, Project, ProjectBudgetInput, ProjectId, ProjectMonth,
-            ProjectReport, ProjectTerms, SplitInput, TimeEntry, TimeEntryId, WorkInput,
+            self, Attribution, AvailableSource, BillableState, LineFields, Project,
+            ProjectBudgetInput, ProjectId, ProjectMonth, ProjectReport, ProjectTerms, SplitRequest,
+            TimeEntry, TimeEntryId, WorkInput,
         },
     },
     error::CliError,
@@ -25,6 +26,8 @@ use crate::{
     output::json,
     request::CalendarDateArg,
 };
+
+use super::reference::TransactionReference;
 
 /// Company-scoped project accounting.
 #[derive(Debug, Args)]
@@ -70,12 +73,12 @@ pub enum ProjectCommand {
     Time { id: ProjectId },
     /// Attribute exact portions of a posted revenue or expense entry.
     Split {
-        entry: EntryId,
+        #[command(flatten)]
+        line: SplitLine,
         #[arg(long)]
         date: CalendarDateArg,
-        /// JSON list of project, `amount_minor` and optional billable state.
-        #[arg(long, value_parser = parse_splits)]
-        splits: Splits,
+        #[command(flatten)]
+        allocation: SplitAllocation,
     },
     /// Set the project expense target for a calendar month.
     Budget {
@@ -112,7 +115,60 @@ pub enum ProjectCommand {
 }
 
 #[derive(Debug, Clone)]
-pub struct Splits(pub(crate) Vec<SplitInput>);
+pub struct Splits(pub(crate) Vec<SplitRequest>);
+
+/// The posted line to attribute: an entry ID, or a transaction plus account.
+#[derive(Debug, Clone, Default, Args)]
+pub struct SplitLine {
+    /// Journal entry ID. With --account, it chooses among repeated lines.
+    pub(crate) entry: Option<EntryId>,
+    /// Transaction containing the line. Use with --account.
+    #[arg(long, conflicts_with = "reference")]
+    pub(crate) transaction_id: Option<TransactionId>,
+    /// Reference of the transaction containing the line. Use with --account.
+    #[arg(long)]
+    pub(crate) reference: Option<TransactionReference>,
+    /// Account of the line. If it occurs more than once, also pass the entry ID.
+    #[arg(long)]
+    pub(crate) account: Option<AccountCode>,
+}
+
+/// One project for the whole line, or explicit shares.
+#[derive(Debug, Clone, Default, Args)]
+pub struct SplitAllocation {
+    /// Attribute the full line amount to this project.
+    #[arg(long, conflicts_with = "splits")]
+    pub(crate) project: Option<ProjectId>,
+    /// Billable state of the --project share.
+    #[arg(long, value_enum, requires = "project")]
+    pub(crate) billable: Option<BillableState>,
+    /// JSON list of project, decimal `amount` in major units and optional billable state.
+    /// The deprecated `amount_minor` is still accepted in place of `amount`.
+    #[arg(long, value_parser = parse_splits)]
+    pub(crate) splits: Option<Splits>,
+}
+
+impl TryFrom<(SplitLine, SplitAllocation)> for Attribution {
+    type Error = CliError;
+
+    fn try_from((line, allocation): (SplitLine, SplitAllocation)) -> Result<Self, Self::Error> {
+        Ok(Self {
+            line: LineFields {
+                entry: line.entry,
+                transaction_id: line.transaction_id,
+                reference: line.reference,
+                account: line.account,
+            }
+            .try_into()?,
+            allocation: (
+                allocation.project,
+                allocation.billable,
+                allocation.splits.map(|splits| splits.0),
+            )
+                .try_into()?,
+        })
+    }
+}
 
 fn parse_json<T: DeserializeOwned>(raw: &str) -> Result<T, serde_json::Error> {
     serde_json::from_str(raw)
@@ -188,14 +244,19 @@ impl ProjectRequest {
             Cmd::Record { work } => Edit::Record(work),
             Cmd::Approve { id, date } => Edit::Approve(id, date.into()),
             Cmd::Split {
-                entry,
+                line,
                 date,
-                splits,
+                allocation,
             } => {
+                let attribution = Attribution::try_from((line, allocation))?;
+                let (entry, splits) = projects::resolve_attribution(
+                    &Company::bind(db.read(), company.clone())?,
+                    attribution,
+                )?;
                 return ProjectWrite::Split {
                     entry,
                     date: date.into(),
-                    splits: splits.0,
+                    splits,
                 }
                 .submit(db, actor, company)
                 .map(Response::Bookkeeping)
