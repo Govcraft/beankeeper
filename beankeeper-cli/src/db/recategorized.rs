@@ -177,6 +177,18 @@ fn move_pair_lines(reader: ReadConn<'_>, window: DateWindow<'_>) -> String {
     )
 }
 
+/// Entry IDs superseded by an active move, whatever their dates: each moved
+/// original line and the correction line that offsets it.
+///
+/// Replacement lines, including a split line kept on the source account, are
+/// live and not listed. The caller binds the company slug as `?1`.
+pub(super) fn superseded_entries(reader: ReadConn<'_>) -> String {
+    format!(
+        "SELECT entry_id FROM ({})",
+        move_pair_lines(reader, DateWindow::default())
+    )
+}
+
 /// Lines of active move pairs and reversed pairs, one row per entry.
 ///
 /// Columns: `entry_id` and `pair`, a key shared by the lines that cancel each

@@ -122,6 +122,8 @@ pub enum UndoIneligibility {
     AnnotationsNotCurrent(TransactionId),
     /// The newly created book still has active accounts or posted activity.
     BookInUse,
+    /// Every move of the bulk batch was already reversed another way.
+    BatchAlreadyReversed,
 }
 
 impl fmt::Display for UndoIneligibility {
@@ -151,6 +153,9 @@ impl fmt::Display for UndoIneligibility {
                 write!(formatter, "transaction {id} has newer metadata changes")
             }
             Self::BookInUse => formatter.write_str("book has active accounts or posted activity"),
+            Self::BatchAlreadyReversed => formatter.write_str(
+                "every recategorization in this batch was already reversed, so nothing is left to undo",
+            ),
         }
     }
 }
@@ -212,15 +217,30 @@ pub enum UndoOutcome {
         name: String,
         undo_receipt: ReceiptId,
     },
-    /// Every move of a bulk recategorization was reversed in one write.
+    /// Every move of a bulk recategorization still in effect was reversed in one write.
     BatchReversed {
         /// The receipt that identifies the batch.
         batch_receipt: ReceiptId,
-        /// One reversal per recategorized line, in posting order.
+        /// Moves this undo reversed, in posting order.
         reversals: Vec<BatchReversal>,
-        /// The undo receipt of the batch's first move.
+        /// Moves that were already reversed another way, in posting order.
+        already_reversed: Vec<BatchMemberReversed>,
+        /// The undo receipt of the first move this undo reversed.
         undo_receipt: ReceiptId,
     },
+}
+
+/// A move of a bulk recategorization that was reversed before the batch undo.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BatchMemberReversed {
+    /// The recategorization posting.
+    pub transaction: TransactionId,
+    /// The posting that reversed it.
+    pub reversal: TransactionId,
+    /// The receipt of the move.
+    pub receipt: ReceiptId,
+    /// The receipt that recorded the earlier reversal.
+    pub reversal_receipt: ReceiptId,
 }
 
 /// The reversal of one move in a bulk recategorization.
@@ -344,7 +364,97 @@ struct BatchUndo {
     members: Vec<(ReceiptId, TransactionId)>,
 }
 
+/// Where one move of a batch stands when the batch is undone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MemberState {
+    /// The move is still in effect.
+    InEffect,
+    /// An undo of the move's receipt reversed it.
+    Undone(BatchReversal),
+    /// Something else reversed the move first, such as `txn_reverse`.
+    ReversedElsewhere(BatchMemberReversed),
+}
+
+impl MemberState {
+    fn load(
+        reader: ReadConn<'_>,
+        company: &CompanySlug,
+        receipt: ReceiptId,
+        posting: TransactionId,
+    ) -> Result<Self, CliError> {
+        let latest: Option<(ReceiptId, Option<TransactionId>, Option<ReceiptId>)> = reader
+            .query_row(
+                &format!(
+                    "SELECT id, related_posting, undo_of FROM {audit}
+                     WHERE company_slug = ?1 AND entity = 'transaction' AND action = 'reverse'
+                       AND entity_id = CAST(?2 AS TEXT)
+                     ORDER BY id DESC LIMIT 1",
+                    audit = reader.bookkeeping_audit()
+                ),
+                params![company, posting],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let Some((event, reversal, undo_of)) = latest else {
+            return Ok(Self::InEffect);
+        };
+        let reversal = reversal.ok_or_else(|| invalid_stored_target("missing reversal"))?;
+        Ok(if undo_of == Some(receipt) {
+            Self::Undone(BatchReversal {
+                transaction: posting,
+                reversal,
+                receipt,
+                undo_receipt: event,
+            })
+        } else {
+            Self::ReversedElsewhere(BatchMemberReversed {
+                transaction: posting,
+                reversal,
+                receipt,
+                reversal_receipt: event,
+            })
+        })
+    }
+}
+
+/// Where every move of a batch stands, in posting order.
+struct BatchState(Vec<MemberState>);
+
+impl BatchState {
+    /// The batch undo outcome, once no move is still in effect and at least
+    /// one was reversed by this batch's undo.
+    fn outcome(self, batch_receipt: ReceiptId) -> Option<UndoOutcome> {
+        let mut reversals = Vec::new();
+        let mut already_reversed = Vec::new();
+        for state in self.0 {
+            match state {
+                MemberState::InEffect => return None,
+                MemberState::Undone(reversal) => reversals.push(reversal),
+                MemberState::ReversedElsewhere(reversed) => already_reversed.push(reversed),
+            }
+        }
+        let undo_receipt = reversals.first()?.undo_receipt;
+        Some(UndoOutcome::BatchReversed {
+            batch_receipt,
+            reversals,
+            already_reversed,
+            undo_receipt,
+        })
+    }
+}
+
 impl BatchUndo {
+    fn state(&self, reader: ReadConn<'_>, company: &CompanySlug) -> Result<BatchState, CliError> {
+        self.members
+            .iter()
+            .map(|&(receipt, posting)| MemberState::load(reader, company, receipt, posting))
+            .collect::<Result<_, _>>()
+            .map(BatchState)
+    }
+
+    /// Reverse every move still in effect and treat reversed moves as done.
+    ///
+    /// Fails only when no move is left to undo.
     fn reverse(
         &self,
         tx: &AuditedTx<'_>,
@@ -352,11 +462,22 @@ impl BatchUndo {
         company: &CompanySlug,
         authority: UndoAuthority,
     ) -> Result<(), CliError> {
-        for &(receipt, posting) in &self.members {
-            let member = UndoTarget::Agent(AgentUndoTarget::Posting(posting));
-            if recorded_outcome(tx.read(), company, receipt, &member)?.is_none() {
-                reverse_posting(tx, actor, company, receipt, posting, authority)?;
-            }
+        let state = self.state(tx.read(), company)?;
+        let pending: Vec<_> = self
+            .members
+            .iter()
+            .zip(&state.0)
+            .filter(|(_, state)| **state == MemberState::InEffect)
+            .map(|(member, _)| *member)
+            .collect();
+        if pending.is_empty() {
+            return Err(ineligible(
+                self.lead,
+                UndoIneligibility::BatchAlreadyReversed,
+            ));
+        }
+        for (receipt, posting) in pending {
+            reverse_posting(tx, actor, company, receipt, posting, authority)?;
         }
         Ok(())
     }
@@ -366,32 +487,7 @@ impl BatchUndo {
         reader: ReadConn<'_>,
         company: &CompanySlug,
     ) -> Result<Option<UndoOutcome>, CliError> {
-        let mut reversals = Vec::with_capacity(self.members.len());
-        for &(receipt, posting) in &self.members {
-            let member = UndoTarget::Agent(AgentUndoTarget::Posting(posting));
-            let Some(UndoOutcome::Reversed {
-                transaction,
-                reversal,
-                undo_receipt,
-            }) = recorded_outcome(reader, company, receipt, &member)?
-            else {
-                return Ok(None);
-            };
-            reversals.push(BatchReversal {
-                transaction,
-                reversal,
-                receipt,
-                undo_receipt,
-            });
-        }
-        let Some(undo_receipt) = reversals.first().map(|reversal| reversal.undo_receipt) else {
-            return Ok(None);
-        };
-        Ok(Some(UndoOutcome::BatchReversed {
-            batch_receipt: self.lead,
-            reversals,
-            undo_receipt,
-        }))
+        Ok(self.state(reader, company)?.outcome(self.lead))
     }
 }
 

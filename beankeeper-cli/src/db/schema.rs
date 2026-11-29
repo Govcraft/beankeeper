@@ -3011,6 +3011,49 @@ mod tests {
     }
 
     #[test]
+    fn bulk_corrections_gate_upgrades_v55_and_v56_books() -> Result<(), CliError> {
+        use crate::db::{Actor, Db, create_company};
+
+        assert_eq!(i64::from(BULK_CORRECTIONS_SCHEMA_VERSION), 57);
+        assert_eq!(CURRENT_VERSION, BULK_CORRECTIONS_SCHEMA_VERSION);
+        for from in [
+            MAINTENANCE_PROPOSALS_SCHEMA_VERSION,
+            SPLIT_RECATEGORIZATION_SCHEMA_VERSION,
+        ] {
+            let directory = tempfile::tempdir()?;
+            let path = directory.path().join("books.db");
+            let db = Db::open(&path, None)?;
+            Granted::<Admin>::with_db(&db, &Actor::new("fixture".parse()?), |grant| {
+                create_company(grant, &"acme".parse()?, &"Acme".parse()?, None)
+            })?;
+            db.conn()
+                .execute("DELETE FROM schema_version WHERE version > ?1", [from])?;
+            assert_eq!(stored_schema(db.read())?, from);
+            drop(db);
+
+            let migrated = upgrade_plaintext_fixture(&path)?;
+            assert_eq!(stored_schema(migrated.read())?, CURRENT_VERSION);
+            let mut added = migrated
+                .conn()
+                .prepare("SELECT version FROM schema_version WHERE version > ?1 ORDER BY rowid")?;
+            let added = added
+                .query_map([from], |row| row.get(0))?
+                .collect::<Result<Vec<i64>, _>>()?;
+            let expected: Vec<i64> = [
+                SPLIT_RECATEGORIZATION_SCHEMA_VERSION,
+                BULK_CORRECTIONS_SCHEMA_VERSION,
+            ]
+            .into_iter()
+            .filter(|version| *version > from)
+            .map(i64::from)
+            .collect();
+            assert_eq!(added, expected);
+            crate::db::verification::VerifiedLedger::read(&migrated)?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn summary_reads_a_v22_snapshot_without_migration() -> Result<(), CliError> {
         use crate::commands::setup::{StatementImportSummary, statement_import_summary};
         use crate::db::{Actor, Db, create_company};

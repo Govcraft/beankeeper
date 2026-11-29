@@ -2429,9 +2429,12 @@ pub struct TxnBulkFilterArgs {
     /// Filter entries by direction.
     #[arg(long, value_parser = direction_parser())]
     pub direction: Option<DebitOrCredit>,
-    /// Validate the batch and report the matched count, totals and a sample without writing.
+    /// Validate the batch and report the matched count, totals, sample and selection token without writing.
     #[arg(long)]
     pub dry_run: bool,
+    /// Selection token from the dry run. The batch is refused unchanged if the filters now match other lines.
+    #[arg(long)]
+    pub selection_token: Option<crate::db::audit::bulk::SelectionToken>,
 }
 
 /// Arguments accepted by `bk txn bulk recategorize`.
@@ -2471,6 +2474,9 @@ pub struct TxnBulkAssociateArgs {
     /// Optional entry account that matched transactions must use.
     #[arg(long)]
     pub account: Option<AccountCode>,
+    /// Replace links to other customers or vendors instead of skipping those transactions.
+    #[arg(long)]
+    pub replace_existing: bool,
     #[command(flatten)]
     pub filter: TxnBulkFilterArgs,
 }

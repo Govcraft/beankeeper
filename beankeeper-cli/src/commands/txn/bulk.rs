@@ -14,7 +14,7 @@ use crate::cli::{
 use crate::db::{
     Actor, Db,
     audit::{
-        bulk::{BulkChange, BulkRequest, LineSelector},
+        bulk::{BulkChange, BulkRequest, LineSelector, SelectionToken},
         corrections::{self, BulkSubmission},
     },
     companies::CompanySlug,
@@ -66,6 +66,7 @@ pub struct BulkTxnRequest {
     reference: Option<TransactionReference>,
     conflict: Option<ConflictStrategy>,
     dry_run: bool,
+    selection_token: Option<SelectionToken>,
 }
 
 impl BulkTxnRequest {
@@ -84,7 +85,8 @@ impl BulkTxnRequest {
         company: &CompanySlug,
     ) -> Result<TxnData, CliError> {
         let selector = self.selector.resolve(db, company)?;
-        let request = BulkRequest::new(selector, self.change, self.reference, self.conflict)?;
+        let request = BulkRequest::new(selector, self.change, self.reference, self.conflict)?
+            .expect_selection(self.selection_token);
         Ok(
             match corrections::bulk(db, actor, company, &request, self.dry_run)? {
                 BulkSubmission::Applied(outcome) => TxnData::Bulk(outcome),
@@ -145,6 +147,7 @@ impl TryFrom<&TxnBulkRecategorizeArgs> for BulkTxnRequest {
             reference: args.posting_reference.clone(),
             conflict: args.on_conflict.map(Into::into),
             dry_run: args.filter.dry_run,
+            selection_token: args.filter.selection_token,
         })
     }
 }
@@ -157,10 +160,12 @@ impl TryFrom<&TxnBulkAssociateArgs> for BulkTxnRequest {
             selector: cli_selector(args.account.clone(), &args.filter)?,
             change: BulkChange::Associate {
                 counterparty: args.counterparty.clone(),
+                replace_existing: args.replace_existing,
             },
             reference: None,
             conflict: None,
             dry_run: args.filter.dry_run,
+            selection_token: args.filter.selection_token,
         })
     }
 }
@@ -179,6 +184,7 @@ impl TryFrom<&TxnBulkAttributeArgs> for BulkTxnRequest {
             reference: None,
             conflict: None,
             dry_run: args.filter.dry_run,
+            selection_token: args.filter.selection_token,
         })
     }
 }
@@ -219,6 +225,7 @@ impl TryFrom<inputs::TxnBulkRecategorize> for TxnRequest {
             reference: input.posting_reference.map(Text::into_inner),
             conflict: input.on_conflict.map(Into::into),
             dry_run: input.dry_run,
+            selection_token: input.selection_token.map(Text::into_inner),
             selector: mcp_selector!(input, Some(input.account.into_inner())),
         };
         Ok(Self::Bulk(company, request))
@@ -233,10 +240,12 @@ impl TryFrom<inputs::TxnBulkAssociate> for TxnRequest {
         let request = BulkTxnRequest {
             change: BulkChange::Associate {
                 counterparty: input.counterparty,
+                replace_existing: input.replace_existing,
             },
             reference: None,
             conflict: None,
             dry_run: input.dry_run,
+            selection_token: input.selection_token.map(Text::into_inner),
             selector: mcp_selector!(input, input.account.map(Text::into_inner)),
         };
         Ok(Self::Bulk(company, request))
@@ -257,6 +266,7 @@ impl TryFrom<inputs::TxnBulkAttribute> for TxnRequest {
             reference: None,
             conflict: None,
             dry_run: input.dry_run,
+            selection_token: input.selection_token.map(Text::into_inner),
             selector: mcp_selector!(input, Some(input.account.into_inner())),
         };
         Ok(Self::Bulk(company, request))

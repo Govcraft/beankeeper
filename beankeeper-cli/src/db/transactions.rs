@@ -739,7 +739,7 @@ impl TransactionValueFilter {
         }))
     }
 
-    fn has_bounds(&self) -> bool {
+    pub(in crate::db) const fn has_bounds(&self) -> bool {
         self.gt.is_some() || self.lt.is_some() || self.eq.is_some()
     }
 }
@@ -837,7 +837,7 @@ impl Default for ListTransactionParams<'_> {
 
 impl ListTransactionParams<'_> {
     /// Returns `true` if any filter requires joining the entries table.
-    fn needs_entries_join(&self) -> bool {
+    pub(in crate::db) fn needs_entries_join(&self) -> bool {
         self.account_filter.is_some()
             || self
                 .value_filter
@@ -959,6 +959,21 @@ pub(in crate::db) fn build_list_query(
     (sql, param_values, param_idx)
 }
 
+/// Escape a substring filter for `LIKE ... ESCAPE '\\'` so it matches literally.
+///
+/// `%` and `_` would otherwise act as wildcards, so `100%` would match every
+/// description containing `100`.
+fn like_literal(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        if matches!(character, '\\' | '%' | '_') {
+            escaped.push('\\');
+        }
+        escaped.push(character);
+    }
+    escaped
+}
+
 /// Transaction-level text filters for one transaction alias, as SQL with
 /// numbered placeholders and their values.
 struct TextFilters {
@@ -979,14 +994,24 @@ impl TextFilters {
             values: Vec::new(),
             next_param: first,
         };
+        // Substring filters match literally: `%`, `_` and the escape
+        // character in the value are escaped rather than treated as wildcards.
         let text = [
             (
-                params.description_like,
+                params.description_like.map(like_literal),
                 "description LIKE '%' || ",
-                " || '%'",
+                " || '%' ESCAPE '\\'",
             ),
-            (params.reference_filter, "reference = ", ""),
-            (params.metadata_like, "metadata LIKE '%' || ", " || '%'"),
+            (
+                params.reference_filter.map(str::to_owned),
+                "reference = ",
+                "",
+            ),
+            (
+                params.metadata_like.map(like_literal),
+                "metadata LIKE '%' || ",
+                " || '%' ESCAPE '\\'",
+            ),
         ];
         for (value, prefix, suffix) in text {
             if let Some(value) = value {
@@ -994,7 +1019,7 @@ impl TextFilters {
                 filters
                     .predicates
                     .push(format!("{alias}.{prefix}?{index}{suffix}"));
-                filters.values.push(Box::new(value.to_owned()));
+                filters.values.push(Box::new(value));
                 filters.next_param += 1;
             }
         }
@@ -1805,6 +1830,44 @@ mod tests {
         let list = list_transactions(&Company::bind(db.read(), "acme".parse()?)?, &lp)?;
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].description, "AWS monthly bill");
+        Ok(())
+    }
+
+    #[test]
+    fn substring_filters_treat_like_wildcards_literally() -> TestResult {
+        assert_eq!(like_literal(r"100%_a\b"), r"100\%\_a\\b");
+        let db = setup()?;
+        let entries = sample_entries()?;
+        for (index, description) in ["Fee 100% refund", "Fee 1000 units", "A_B", "AXB", r"C:\fee"]
+            .into_iter()
+            .enumerate()
+        {
+            let metadata = format!(r#"{{"note":"{}"}}"#, description.replace('\\', r"\\"));
+            let date = format!("2024-01-0{}", index + 1);
+            let params = make_params(&entries, description, Some(&metadata), &date)?;
+            post_fixture(&db, &params)?;
+        }
+        let company = Company::bind(db.read(), "acme".parse()?)?;
+        let matches = |description: Option<&str>, metadata: Option<&str>| {
+            let params = ListTransactionParams {
+                description_like: description,
+                metadata_like: metadata,
+                limit: 100,
+                ..Default::default()
+            };
+            list_transactions(&company, &params).map(|rows| {
+                rows.into_iter()
+                    .map(|row| row.description)
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(matches(Some("100%"), None)?, ["Fee 100% refund"]);
+        assert_eq!(matches(Some("A_B"), None)?, ["A_B"]);
+        assert_eq!(matches(Some(r"C:\f"), None)?, [r"C:\fee"]);
+        assert_eq!(matches(None, Some("A_B"))?, ["A_B"]);
+        assert_eq!(matches(None, Some("0%"))?, ["Fee 100% refund"]);
+        // Matching stays case-insensitive.
+        assert_eq!(matches(Some("fee 100"), None)?.len(), 2);
         Ok(())
     }
 

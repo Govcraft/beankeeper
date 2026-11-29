@@ -181,6 +181,7 @@ impl From<&CliError> for EnvelopeError {
             CliError::StatementDiscrepancy(discrepancy) => Some(discrepancy.details()),
             CliError::StatementFile(error) => Some(error.details()),
             CliError::BatchLimit(limit) => Some(limit.details()),
+            CliError::SelectionChanged(changed) => Some(changed.details()),
             CliError::WriteDenied { ledger, reason } => Some(
                 serde_json::json!({"ledger_target": ledger.as_ref(), "reason": reason.as_ref()}),
             ),

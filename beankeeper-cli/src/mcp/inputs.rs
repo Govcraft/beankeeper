@@ -410,9 +410,11 @@ pub(crate) struct TxnBulkRecategorize {
     #[serde(default)]
     #[schemars(schema_with = "optional_direction_schema")]
     pub direction: Option<DebitOrCredit>,
-    /// Validate the batch and return the matched count, totals and a sample without writing.
+    /// Validate the batch and return the matched count, totals, a sample and a `selection_token` without writing.
     #[serde(default)]
     pub dry_run: bool,
+    /// The `selection_token` from a dry run. If the filters now match other lines, nothing is written and `SELECTION_CHANGED` is returned.
+    pub selection_token: Option<Text<crate::db::audit::bulk::SelectionToken>>,
     /// YYYY-MM-DD posting date. Defaults to each source transaction's date.
     pub date: Option<Date>,
     /// Tax category for each destination line. Defaults to each source line's category.
@@ -430,6 +432,9 @@ pub(crate) struct TxnBulkAssociate {
     pub company: Company,
     /// Active customer or vendor to link to each matched transaction.
     pub counterparty: crate::db::counterparties::CounterpartyId,
+    /// Replace links to other customers or vendors. By default those transactions are skipped and counted.
+    #[serde(default)]
+    pub replace_existing: bool,
     /// Optional entry account that matched transactions must use.
     pub account: Option<Account>,
     /// First transaction date to match (inclusive).
@@ -460,9 +465,11 @@ pub(crate) struct TxnBulkAssociate {
     #[serde(default)]
     #[schemars(schema_with = "optional_direction_schema")]
     pub direction: Option<DebitOrCredit>,
-    /// Validate the batch and return the matched count, totals and a sample without writing.
+    /// Validate the batch and return the matched count, totals, a sample and a `selection_token` without writing.
     #[serde(default)]
     pub dry_run: bool,
+    /// The `selection_token` from a dry run. If the filters now match other lines, nothing is written and `SELECTION_CHANGED` is returned.
+    pub selection_token: Option<Text<crate::db::audit::bulk::SelectionToken>>,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -501,9 +508,11 @@ pub(crate) struct TxnBulkAttribute {
     #[serde(default)]
     #[schemars(schema_with = "optional_direction_schema")]
     pub direction: Option<DebitOrCredit>,
-    /// Validate the batch and return the matched count, totals and a sample without writing.
+    /// Validate the batch and return the matched count, totals, a sample and a `selection_token` without writing.
     #[serde(default)]
     pub dry_run: bool,
+    /// The `selection_token` from a dry run. If the filters now match other lines, nothing is written and `SELECTION_CHANGED` is returned.
+    pub selection_token: Option<Text<crate::db::audit::bulk::SelectionToken>>,
     /// YYYY-MM-DD effective date. Defaults to each entry's transaction date.
     pub date: Option<Date>,
     /// Whether each split may be billed to the project's customer. Defaults to internal.

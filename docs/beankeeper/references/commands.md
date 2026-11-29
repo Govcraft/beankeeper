@@ -313,9 +313,9 @@ rejected. See the [HTTP client example](../../../README.md#streamable-http) and
 | `txn_reverse` | `company`, original transaction `id`; optional `date`, `description`, `reference` |
 | `txn_recategorize` | `company`, exactly one of the original transaction's `id` or `reference`, and exactly one of `to_account` or `split` (2 to 100 lines of `account`, signed decimal `amount`, optional `tax_category` and `memo`); optional `from_account`, `entry_id`, `date`, `tax_category` (with `to_account` only), `description`, `posting_reference`, `on_conflict` |
 | `txn_list`, `txn_show` | `company`; list accepts optional CLI filters in snake_case, including `direction`, `limit` (0 to 4294967295 rows or `-1` for every match; default 50), `offset`, `count`, `include_reversed`, `include_recategorized`, and repeated `meta` filters; show accepts `id` |
-| `txn_bulk_recategorize` | `company`, source `account`, `to_account`; selector filters `from`, `to`, `description`, `amount_gt`, `amount_lt`, `amount_eq`, `currency`, `reference`, `metadata`, `meta`, `tax_category`, `direction`; optional `dry_run`, `date`, `to_tax_category`, `posting_description`, `posting_reference`, `on_conflict` |
-| `txn_bulk_associate` | `company`, `counterparty`; optional `account` and the same selector filters and `dry_run` |
-| `txn_bulk_attribute` | `company`, revenue or expense `account`, `project`; the same selector filters; optional `dry_run`, `date`, `billable` |
+| `txn_bulk_recategorize` | `company`, source `account`, `to_account`; selector filters `from`, `to`, `description`, `amount_gt`, `amount_lt`, `amount_eq`, `currency`, `reference`, `metadata`, `meta`, `tax_category`, `direction`; optional `dry_run`, `selection_token`, `date`, `to_tax_category`, `posting_description`, `posting_reference`, `on_conflict` |
+| `txn_bulk_associate` | `company`, `counterparty`; optional `account`, the same selector filters, `dry_run`, `selection_token` and `replace_existing` |
+| `txn_bulk_attribute` | `company`, revenue or expense `account`, `project`; the same selector filters; optional `dry_run`, `selection_token`, `date`, `billable` |
 | `payroll_preview` | Preview aggregate payroll and return a reviewed import digest |
 | `payroll_import` | Post or propose the exact reviewed aggregate payroll journal |
 | `payroll_show` | Read the payroll liabilities and their reconciled withdrawals |
@@ -408,14 +408,35 @@ replaces `to_account` with `split`, one entry per posted line with its
 `account`, `direction`, minor-unit `amount`, and any `tax_category` or `memo`.
 
 The `txn_bulk_*` tools return `action`, `dry_run`, `matched`, `changed`,
-`totals` (one row per currency with `amount` and `amount_display`), `skipped`,
-`lines`, `lines_truncated`, and `summary`. A dry run lists up to 10 sample
-lines and writes nothing. An applied recategorization also returns
-`receipt_id` and `desktop_path`, and each line carries its `posting_id` and
-`receipt_id`. `audit_undo` on any of those receipts returns
-`kind: "batch_reversed"` with one entry per reversed line. More than 500
-matches return `BATCH_LIMIT_EXCEEDED` with `details.limit` and
-`details.matched`.
+`totals`, `selection_token`, `excluded`, `skipped`, `lines`,
+`lines_truncated`, and `summary`. Each `totals` row has `currency` and minor
+units `amount`, `debit`, `credit` and `net` (debits less credits), each with a
+`_display` companion. `excluded` lists listed lines the call leaves out, each
+with `reason` (`pending_hold`, `recategorized` or `correction_posting`),
+`count` and `message`. `selection_token` reads `COUNT-SHA256` over the ordered
+matched lines. Pass it back as `selection_token` to apply exactly the
+previewed lines; otherwise the call returns `SELECTION_CHANGED` with
+`details.previewed` and `details.current` and writes nothing. A dry run lists
+up to 10 sample lines and writes nothing. An applied recategorization also
+returns `receipt_id` and `desktop_path`, and each line carries its
+`posting_id` and `receipt_id`. An exact retry by `posting_reference` with
+`on_conflict: "skip"` returns the recorded batch with `skipped: true` in every
+mode, including dry runs and propose-only calls, and adds
+`batch_undone: true` when that batch was undone. `txn_bulk_associate` adds
+`association` with `newly_linked`, `already_linked`, `replaced` and
+`skipped_linked_elsewhere`, each line carries `linked_counterparty` when it is
+already linked, and applied lines carry `link`. `audit_undo` on a batch
+receipt returns `kind: "batch_reversed"` with `reversals` for the moves it
+reversed and `already_reversed` (`transaction`, `reversal`, `receipt`,
+`reversal_receipt`) for moves reversed another way first. When every move was
+already reversed, it returns `UNDO_INELIGIBLE`. More than 500 matches return
+`BATCH_LIMIT_EXCEEDED` with `details.limit` and `details.matched`. Every bulk
+call needs a narrowing filter, and empty `description`, `metadata` or
+`tax_category` filters return `VALIDATION`. A propose-only call stores the
+matched lines with their count and totals in the proposal's `selection`.
+Approval applies exactly those lines, never new matches, and fails whole with
+`SELECTION_CHANGED` and `details.ineligible` if any is no longer eligible. The
+proposer cannot approve its own bulk proposal.
 
 MCP monetary results include the same `_display` companions as CLI JSON.
 `txn_list` and `audit_log` expose pagination in the tool result’s `_meta.pagination`
@@ -1102,10 +1123,20 @@ bk --company acme txn bulk attribute --account 4000 --project project_01... \
 
 Every subcommand accepts `--from`, `--to`, `-d/--description`,
 `--amount-gt/lt/eq`, `--currency`, `--reference`, `--metadata`,
-`--filter-metadata KEY=VALUE`, `--tax-category`, `--direction`, and
-`--dry-run`. Reversed pairs, pending holds, and recategorization postings
-never match. A batch changes at most 500 lines. A larger match fails with
+`--filter-metadata KEY=VALUE`, `--tax-category`, `--direction`, `--dry-run`
+and `--selection-token`. At least one filter other than `--direction` and
+`--currency` is required, and empty text filters are refused. The selection
+matches what `bk txn list` shows for the same filters. Reversed pairs never
+match. Pending holds, lines superseded by an active recategorization, and for
+`recategorize` the lines of correction postings are left out and counted in
+`excluded`. A batch changes at most 500 lines. A larger match fails with
 `BATCH_LIMIT_EXCEEDED` and changes nothing.
+
+Run `--dry-run` first. It prints the matched count, debit, credit and net
+totals per currency, a sample and a `selection_token`. Pass that value as
+`--selection-token` to apply exactly the previewed lines. If the filters now
+match other lines, the command fails with `SELECTION_CHANGED` and changes
+nothing.
 
 `recategorize` requires `--account`, the source account, so the moved line is
 unambiguous in each transaction. Lines already moved by an active
@@ -1115,17 +1146,27 @@ batch. The batch returns one receipt. `bk audit undo` on that receipt, or on
 any line's receipt, reverses every line. With `--posting-reference`, the first
 posting uses the reference and later postings use `REFERENCE:ENTRY_ID`.
 Retrying with the same request and `--on-conflict skip` returns the recorded
-batch.
+batch as skipped, including with `--dry-run`, under propose-only access, after
+the batch was undone, and when new lines match. If any derived reference is
+already in use, the batch fails with `RECATEGORIZE_BLOCKED` and changes
+nothing. Undoing the batch reverses every move still in effect and reports
+moves already reversed another way as `already_reversed`.
 
-`associate` links each matched transaction to one customer or vendor and skips
-transactions already linked to it. `attribute` requires a revenue or expense
+`associate` links each matched transaction to one customer or vendor. It
+leaves transactions already linked to it unchanged and skips transactions
+linked to another customer or vendor unless `--replace-existing` is given. The
+result counts `newly_linked`, `already_linked`, `replaced` and
+`skipped_linked_elsewhere`. `attribute` requires a revenue or expense
 `--account` and attributes each matched entry in full to one project, skipping
-entries already attributed in full to it. Neither can be undone by receipt,
-matching their single forms.
+entries already attributed in full to it. Both select the live lines of
+standing recategorizations, including a split line kept on the source
+account. Neither can be undone by receipt, matching their single forms.
 
 Direct credentials apply the batch immediately. Propose-only credentials
-receive one pending proposal for the whole batch, which an approver applies
-with `bk txn approve`.
+receive one pending proposal that freezes the matched lines with their count
+and totals. An approver other than the proposer applies exactly those lines
+with `bk txn approve`, or the approval fails with `SELECTION_CHANGED` if any
+line is no longer eligible.
 
 ### `bk txn reverse ID`
 
