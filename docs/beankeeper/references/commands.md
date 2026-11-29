@@ -315,7 +315,7 @@ rejected. See the [HTTP client example](../../../README.md#streamable-http) and
 | `txn_meta_set`, `txn_meta_unset` | `company`, exactly one of `id` or `reference`; set takes `values: {"status":"pending"}` and accepts legacy `["status=pending"]`; unset takes `keys: ["status"]`. Both return `receipt` and `desktop_path` on changes. |
 | `txn_reverse` | `company`, original transaction `id`; optional `date`, `description`, `reference` |
 | `txn_recategorize` | `company`, exactly one of the original transaction's `id` or `reference`, and `to_account`; optional `from_account`, `entry_id`, `date`, `tax_category`, `description`, `posting_reference`, `on_conflict` |
-| `txn_list`, `txn_show` | `company`; list accepts CLI filters in snake_case, including `limit`, `offset`, `count`, `include_reversed`, and repeated `meta` filters; show accepts `id` |
+| `txn_list`, `txn_show` | `company`; list accepts optional CLI filters in snake_case, including `direction`, `limit` (0 to 4294967295 rows or `-1` for every match; default 50), `offset`, `count`, `include_reversed`, and repeated `meta` filters; show accepts `id` |
 | `payroll_preview` | Preview aggregate payroll and return a reviewed import digest |
 | `payroll_import` | Post or propose the exact reviewed aggregate payroll journal |
 | `payroll_show` | Read the payroll liabilities and their reconciled withdrawals |
@@ -358,7 +358,7 @@ rejected. See the [HTTP client example](../../../README.md#streamable-http) and
 | `fx_revalue` | Revalue one or all foreign accounts as of a date and return an undo receipt for each adjustment |
 | `ledger_setup_status` | Read ledger readiness, including company, account, and transaction counts and whether the approval key is configured. Takes no arguments. |
 | `ledger_setup_book_show` | `company`; returns the current profile and chart of accounts |
-| `report` | `company`, `kind`, and that report's CLI options in snake_case; reconciliation accepts `mode` (`bank` default or `settlement`), `statement`, and settlement `link_key` (default `applies_to`) |
+| `report` | `company`, required top-level `kind` (one of the report kinds below), and that report's CLI options in snake_case; reconciliation accepts `mode` (`bank` default or `settlement`), `statement`, and settlement `link_key` (default `applies_to`) |
 | `rule_list` | `company`. Return active rules in evaluation order |
 | `rule_match` | `company` and `description`. Preview the winning rule |
 | `rule_create`, `rule_amend` | `company`, `contains`, `account`, optional `priority`. Amend also takes the active `id` |
@@ -367,7 +367,7 @@ rejected. See the [HTTP client example](../../../README.md#streamable-http) and
 | `bookkeeping_policy_show`, `bookkeeping_policy_set` | `company`. Set also takes a `policy` object with `kind` and `value` |
 | `inform_preference_show`, `inform_preference_set` | `company`. Set also takes a `preference` |
 | `budget_list`, `budget_set`, `budget_delete` | `company` and CLI budget options; deletion is confirmed by the call |
-| `txn_clear` | `company`, `transaction_id` + `entry`, or `reference` + `account`, or `batch` + `account`; optional `amount`, `date`, `statement`, `status` |
+| `txn_clear` | `company`, `target` (`entry`, `reference`, or `batch`; inferred from the fields when omitted), `transaction_id` + `entry`, or `reference` + `account`, or `batch` + `account`; optional `amount`, `date`, `statement`, `status` |
 | `txn_reconcile` | Check for orphaned intercompany links with `ledger/read` or `ledger/reconcile`. Takes no arguments. |
 | `verify` | No arguments; verifies ledger integrity |
 | `security_create` | `company`, `symbol`, `name`, optional `currency` (default USD) |
