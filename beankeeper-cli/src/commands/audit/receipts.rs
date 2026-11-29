@@ -284,7 +284,7 @@ fn undo_message(outcome: &ReceiptUndoOutcome) -> String {
                     .join("; ");
                 let _ = write!(
                     message,
-                    " {count} counterparty link{} the rules made {} still in place: {listed}. Undo each link's receipt to remove it.",
+                    " {count} counterparty link{} the rules made on moved lines {} still in place: {listed}. Undo does not remove counterparty links; to change one, associate the transaction with the right counterparty (counterparty_associate). Links and attributions on lines the rules did not move are not part of this batch and are not listed.",
                     if count == 1 { "" } else { "s" },
                     if count == 1 { "is" } else { "are" }
                 );

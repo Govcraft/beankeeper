@@ -2911,6 +2911,9 @@ fn write_rule(
         let scope = Company::bind(tx.read(), company.clone())?;
         let previous = supersedes.map(|id| get_rule(&scope, id)).transpose()?;
         let rule = Rule::new(&scope, terms, supersedes.cloned())?;
+        if rule.has_actions() {
+            rule_actions::require_for_rule(tx, actor)?;
+        }
         let id = rule.id().to_string();
         insert_rule(&scope, conn, &rule)?;
         if let Some(previous) = previous {

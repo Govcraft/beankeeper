@@ -621,11 +621,21 @@ fn rule_output_formats_escape_values_and_respect_quiet() -> TestResult {
             let mut reader = csv::Reader::from_reader(normal.stdout.as_slice());
             assert_eq!(
                 reader.headers()?.iter().collect::<Vec<_>>(),
-                ["id", "contains", "account_code", "priority", "inactive"]
+                [
+                    "id",
+                    "contains",
+                    "account_code",
+                    "priority",
+                    "conditions",
+                    "actions",
+                    "inactive"
+                ]
             );
             let rows = reader.records().collect::<Result<Vec<_>, _>>()?;
             assert_eq!(&rows[0][1], "coffee, shop");
-            assert_eq!(&rows[0][4], "");
+            assert_eq!(&rows[0][4], "contains \"coffee, shop\"");
+            assert_eq!(&rows[0][5], "");
+            assert_eq!(&rows[0][6], "");
         } else {
             assert!(String::from_utf8_lossy(&normal.stdout).contains("coffee, shop"));
         }
@@ -1006,7 +1016,23 @@ fn rule_apply_refuses_the_bank_side_and_reads_direction_from_it() -> TestResult 
         refused["details"],
         json!({"account":"1000","account_type":"asset"})
     );
-    assert!(texts(&refused["message"]).contains("suspense"), "{refused}");
+    let message = texts(&refused["message"]);
+    assert!(
+        message.contains("Rules are not applied to asset or liability accounts"),
+        "{refused}"
+    );
+    assert!(message.contains("txn_bulk_recategorize"), "{refused}");
+    assert!(!message.contains("suspense account your imports use"));
+    assert_eq!(ledger.count("transactions")?, transactions);
+
+    // A card (liability) account is refused the same way.
+    ledger.run(&["account", "create", "2100", "Card", "--type", "liability"])?;
+    let card = ledger.failure(&["rule", "apply", "--account", "2100"])?;
+    assert_eq!(card["code"], "RULE_STATEMENT_ACCOUNT", "{card}");
+    assert_eq!(
+        card["details"],
+        json!({"account":"2100","account_type":"liability"})
+    );
     assert_eq!(ledger.count("transactions")?, transactions);
 
     // On suspense, the inflow rule moves the refund and leaves the order alone.
@@ -1022,6 +1048,27 @@ fn rule_apply_refuses_the_bank_side_and_reads_direction_from_it() -> TestResult 
     let again = ledger.run(&["rule", "apply", "--account", "9000", "--dry-run"])?;
     assert_eq!(again["matched"], 0);
     assert_eq!(again["not_matched"], 1);
+
+    // Dr Bank 985, Dr Suspense 15, Cr Suspense 1000: only the credit line is
+    // the bank line's counterpart, so only it is an inflow.
+    ledger.run(&[
+        "txn",
+        "post",
+        "-d",
+        "AMAZON refund less fee",
+        "--date",
+        "2026-03-20",
+        "--debit",
+        "1000:985",
+        "--debit",
+        "9000:15",
+        "--credit",
+        "9000:1000",
+    ])?;
+    let fee = ledger.run(&["rule", "apply", "--account", "9000", "--dry-run"])?;
+    assert_eq!(fee["matched"], 1, "{fee}");
+    assert_eq!(fee["not_matched"], 2, "{fee}");
+    assert_eq!(fee["lines"][0]["direction"], "credit", "{fee}");
     Ok(())
 }
 
@@ -1162,6 +1209,14 @@ fn rule_apply_adds_missing_actions_to_lines_already_on_the_rule_account() -> Tes
     assert_eq!(applied["actions_only"], 1, "{applied}");
     assert!(applied["lines"][0]["counterparty_receipt_id"].is_number());
     assert_eq!(applied["lines"][0]["set_counterparty"], json!(party));
+    // With no move there is no batch receipt, and the result says why.
+    assert!(applied.get("receipt_id").is_none(), "{applied}");
+    assert_eq!(applied["no_batch_receipt"], "actions_only", "{applied}");
+    assert!(
+        texts(&applied["summary"]).contains("There is no batch receipt because no line was moved"),
+        "{applied}"
+    );
+    assert!(preview.get("no_batch_receipt").is_none(), "{preview}");
     // Nothing moved, but the link was made.
     assert_eq!(ledger.count("transactions")?, transactions);
     assert_eq!(ledger.count("transaction_counterparties")?, 1);
@@ -1457,5 +1512,266 @@ fn usd_and_mxn_books_categorize_and_apply_rules_end_to_end() -> TestResult {
     assert_eq!(ledger.count("transaction_counterparties")?, 2);
     let db = Db::open_existing(&ledger.path, None)?;
     audit::verify_hash_chain(db.read())?;
+    Ok(())
+}
+
+impl Ledger {
+    /// Run a command with human output and return its stdout and stderr.
+    fn human(&self, args: &[&str]) -> Result<(String, String), Box<dyn Error>> {
+        let output = Command::cargo_bin("bk")?
+            .arg("--db")
+            .arg(&self.path)
+            .args(["--company", "acme", "--actor", "rules-test"])
+            .args(args)
+            .env_remove("BEANKEEPER_PASSPHRASE_CMD")
+            .env_remove("BEANKEEPER_CURRENCY")
+            .env_remove("BK_AGENT_TOKEN")
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok((
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        ))
+    }
+}
+
+#[test]
+fn a_mixed_rule_batch_takes_its_receipt_from_the_moved_line() -> TestResult {
+    let ledger = Ledger::new()?;
+    let party = ledger.party("Clearwater")?;
+    let invoices = ledger.rule_id(&["--contains", "clearwater", "--account", "4000"])?;
+    let coffee = ledger.rule_id(&["--contains", "coffee", "--account", "4000"])?;
+    // Both rows land on 4000; the actions-only row comes first.
+    data(&ledger.import(
+        "acme",
+        "bank.csv",
+        "date,description,amount\n2026-03-10,Clearwater invoice,250\n2026-03-12,Coffee beans,-4\n",
+        BANK,
+    )?)?;
+    ledger.run(&[
+        "rule",
+        "amend",
+        &invoices,
+        "--contains",
+        "clearwater",
+        "--account",
+        "4000",
+        "--set-counterparty",
+        &party,
+    ])?;
+    ledger.run(&[
+        "rule",
+        "amend",
+        &coffee,
+        "--contains",
+        "coffee",
+        "--account",
+        "5000",
+    ])?;
+
+    let applied = ledger.run(&["rule", "apply", "--account", "4000"])?;
+    assert_eq!(applied["moves"], 1, "{applied}");
+    assert_eq!(applied["actions_only"], 1, "{applied}");
+    let lines = applied["lines"].as_array().ok_or("missing lines")?;
+    assert_eq!(lines[0]["change"], "actions_only", "{applied}");
+    assert!(lines[0].get("receipt_id").is_none(), "{applied}");
+    assert_eq!(lines[1]["change"], "move", "{applied}");
+    assert!(lines[1]["receipt_id"].is_number(), "{applied}");
+    assert_eq!(applied["receipt_id"], lines[1]["receipt_id"], "{applied}");
+    assert!(applied.get("no_batch_receipt").is_none(), "{applied}");
+    let summary = texts(&applied["summary"]);
+    assert!(
+        summary.contains("That undo reverses the moves only"),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("not those on lines given actions only"),
+        "{summary}"
+    );
+    assert_eq!(ledger.count("transaction_counterparties")?, 1);
+    Ok(())
+}
+
+#[test]
+fn counterparty_names_fall_back_without_case_or_accents_and_warn_when_they_cannot() -> TestResult {
+    let ledger = Ledger::new()?;
+    let cafe = ledger.party("Café Ñandú")?;
+    let carrier = ledger.party("AT&T")?;
+    let created = ledger.run(&[
+        "rule",
+        "create",
+        "--counterparty",
+        &cafe,
+        "--account",
+        "5000",
+    ])?;
+    assert!(created[0].get("warnings").is_none(), "{created}");
+    let short = ledger.run(&[
+        "rule",
+        "create",
+        "--counterparty",
+        &carrier,
+        "--account",
+        "4000",
+    ])?;
+    let warning = texts(&short[0]["warnings"][0]);
+    assert!(warning.contains("never matches it by name"), "{short}");
+    assert!(warning.contains("AT&T"), "{short}");
+    let rule = short[0]["id"].as_str().ok_or("missing rule")?.to_owned();
+    let amended = ledger.run(&[
+        "rule",
+        "amend",
+        &rule,
+        "--counterparty",
+        &carrier,
+        "--account",
+        "4000",
+        "--priority",
+        "5",
+    ])?;
+    assert!(texts(&amended[0]["warnings"][0]).contains("never matches it by name"));
+    // Human output prints the warning on stderr.
+    let (_, stderr) = ledger.human(&[
+        "rule",
+        "create",
+        "--counterparty",
+        &carrier,
+        "--account",
+        "4000",
+    ])?;
+    assert!(stderr.contains("warning: counterparty name"), "{stderr}");
+
+    let imported = data(&ledger.import(
+        "acme",
+        "bank.csv",
+        "date,description,amount\n2026-03-10,CAFE NANDU MERIDA,-12\n2026-03-11,LOOK AT T-SHIRTS,-30\n",
+        BANK,
+    )?)?;
+    assert_eq!(imported["imported"], 2);
+    assert_eq!(ledger.contra("CAFE NANDU MERIDA")?, "5000");
+    assert_eq!(ledger.contra("LOOK AT T-SHIRTS")?, "9000");
+    Ok(())
+}
+
+#[test]
+fn dry_runs_with_action_rules_leave_no_link_or_attribution() -> TestResult {
+    let ledger = Ledger::new()?;
+    let party = ledger.party("Customer")?;
+    let project = ledger.project("oak", &party, "USD")?;
+    ledger.rule_id(&[
+        "--contains",
+        "deposit",
+        "--account",
+        "4000",
+        "--set-counterparty",
+        &party,
+        "--set-project",
+        &project,
+    ])?;
+    let counts = || -> Result<[i64; 4], Box<dyn Error>> {
+        Ok([
+            ledger.count("transactions")?,
+            ledger.count("transaction_counterparties")?,
+            ledger.count("project_splits")?,
+            ledger.count("audit_log")?,
+        ])
+    };
+    let before = counts()?;
+    let dry = ["--account", "1000", "--suspense", "9000", "--dry-run"];
+    let csv = data(&ledger.import(
+        "acme",
+        "bank.csv",
+        "date,description,amount\n2026-03-10,Client deposit,20\n",
+        &dry,
+    )?)?;
+    let ofx = data(&ledger.import("acme", "bank.ofx", ofx(), &dry)?)?;
+    for (format, line) in [
+        ("csv", &csv["transactions"][0]),
+        ("ofx", &ofx["transactions"][1]),
+    ] {
+        assert_eq!(line["set_counterparty"], json!(party), "{format}: {line}");
+        assert_eq!(line["set_project"], json!(project), "{format}: {line}");
+        assert!(
+            line.get("counterparty_receipt_id").is_none(),
+            "{format}: {line}"
+        );
+        assert!(line.get("project_receipt_id").is_none(), "{format}: {line}");
+    }
+    assert_eq!(counts()?, before);
+    Ok(())
+}
+
+#[test]
+fn human_output_shows_rule_effects_notices_and_every_condition() -> TestResult {
+    let ledger = Ledger::new()?;
+    let party = ledger.party("Harbor")?;
+    let project = ledger.project("mxn", &party, "MXN")?;
+    let inflow = ledger.rule_id(&["--direction", "inflow", "--account", "4000"])?;
+    ledger.rule_id(&[
+        "--contains",
+        "harbor",
+        "--direction",
+        "outflow",
+        "--account",
+        "5000",
+        "--set-project",
+        &project,
+        "--priority",
+        "5",
+    ])?;
+    let archived = ledger.party("Archived")?;
+    ledger.rule_id(&[
+        "--contains",
+        "archived",
+        "--account",
+        "4000",
+        "--set-counterparty",
+        &archived,
+        "--priority",
+        "9",
+    ])?;
+    ledger.run(&["counterparty", "archive", &archived])?;
+
+    let (listed, _) = ledger.human(&["rule", "list", "--format", "csv"])?;
+    let mut reader = csv::Reader::from_reader(listed.as_bytes());
+    let rows = reader.records().collect::<Result<Vec<_>, _>>()?;
+    let direction_only = rows
+        .iter()
+        .find(|row| row[0] == *inflow)
+        .ok_or("missing direction-only rule")?;
+    assert_eq!(&direction_only[1], "");
+    assert_eq!(&direction_only[4], "inflow");
+    assert!(
+        rows.iter()
+            .any(|row| row[5].contains(&format!("project {project}"))),
+        "{listed}"
+    );
+
+    let file = ledger.dir.path().join("human.csv");
+    std::fs::write(
+        &file,
+        "date,description,amount\n2026-03-10,Harbor fuel,-12\n2026-03-11,Archived refund,8\n",
+    )?;
+    let path = file.to_string_lossy().into_owned();
+    let (summary, _) = ledger.human(&[
+        "txn",
+        "import",
+        "--file",
+        &path,
+        "--account",
+        "1000",
+        "--suspense",
+        "9000",
+    ])?;
+    assert!(summary.contains(": rule "), "{summary}");
+    assert!(
+        summary.contains("skipped set_project (currency)"),
+        "{summary}"
+    );
+    assert!(summary.contains("did not fire because"), "{summary}");
     Ok(())
 }

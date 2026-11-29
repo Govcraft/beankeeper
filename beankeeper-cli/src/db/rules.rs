@@ -294,33 +294,59 @@ impl RuleConditions {
     }
 }
 
-/// The fewest letters or digits a counterparty name needs to match by name.
+/// The fewest letters or digits that at least one word of a counterparty name
+/// needs for the name to match by name.
 ///
-/// Shorter names, such as "BP" or "Co", match only through a counterparty link.
+/// Names with no such word, such as "BP", "3M" or "AT&T", match only through a
+/// counterparty link.
 pub const MIN_NAME_MATCH_CHARS: usize = 3;
 
-/// Split text into lowercase runs of letters and digits.
+/// Split text into words: runs of letters and digits, compared without case
+/// or accents.
+///
+/// The text is decomposed (Unicode NFKD), combining marks are dropped and the
+/// rest is lowercased, so "Café Ñandú" gives `cafe`, `nandu`.
 fn name_tokens(text: &str) -> Vec<String> {
-    text.split(|c: char| !c.is_alphanumeric())
+    use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
+
+    let folded: String = text
+        .nfkd()
+        .filter(|c| !is_combining_mark(*c))
+        .collect::<String>()
+        .to_lowercase();
+    folded
+        .split(|c: char| !c.is_alphanumeric())
         .filter(|token| !token.is_empty())
-        .map(str::to_lowercase)
+        .map(str::to_owned)
         .collect()
+}
+
+/// Whether a counterparty name can ever match a description by name.
+///
+/// It can when at least one of its words has [`MIN_NAME_MATCH_CHARS`] or more
+/// letters or digits.
+#[must_use]
+pub fn name_can_match(name: &str) -> bool {
+    name_tokens(name)
+        .iter()
+        .any(|token| token.chars().count() >= MIN_NAME_MATCH_CHARS)
 }
 
 /// Whether a counterparty name appears in a description as whole words.
 ///
-/// Both sides are split on every character that is not a letter or digit and
-/// compared case-insensitively, so "Globex" matches "POS GLOBEX CORP" and
-/// "globex.com" but not "GLOBEXX", and "BP" never matches "COSTCO BP" by name.
-/// A name with fewer than [`MIN_NAME_MATCH_CHARS`] letters or digits never
+/// Both sides are split into words of letters and digits and compared without
+/// case or accents. Every word of the name must appear as a whole word of the
+/// description, together and in the same order, and the name must have at
+/// least one word of [`MIN_NAME_MATCH_CHARS`] or more letters or digits. So
+/// "Globex" matches "POS GLOBEX CORP" and "globex.com" but not "GLOBEXX",
+/// "Café Ñandú" matches "CAFE NANDU MERIDA", and "AT&T" (`at`, `t`) never
 /// matches by name.
 #[must_use]
 pub fn name_in_description(name: &str, description: &str) -> bool {
-    let wanted = name_tokens(name);
-    let length: usize = wanted.iter().map(|token| token.chars().count()).sum();
-    if wanted.is_empty() || length < MIN_NAME_MATCH_CHARS {
+    if !name_can_match(name) {
         return false;
     }
+    let wanted = name_tokens(name);
     let words = name_tokens(description);
     words
         .windows(wanted.len())
@@ -540,6 +566,61 @@ impl Rule {
     #[must_use]
     pub fn supersedes(&self) -> Option<&RuleId> {
         self.supersedes.as_ref()
+    }
+
+    /// Every condition of the rule in plain words, joined with `; `.
+    #[must_use]
+    pub fn describe_conditions(&self) -> String {
+        let conditions = &self.terms.conditions;
+        let mut parts = Vec::new();
+        if let Some(pattern) = &conditions.contains {
+            parts.push(format!("contains {:?}", pattern.0));
+        }
+        if let Some(direction) = conditions.direction {
+            parts.push(direction.as_str().to_owned());
+        }
+        if let Some(amount) = &conditions.amount {
+            let (currency, gt, lt, eq) = amount.0.parts();
+            let money = |minor: i64| Money::from_minor(i128::from(minor), currency);
+            for (symbol, bound) in [("=", eq), (">", gt), ("<", lt)] {
+                if let Some(minor) = bound {
+                    parts.push(format!("amount {symbol} {}", money(minor)));
+                }
+            }
+        }
+        if let Some(party) = &conditions.counterparty {
+            parts.push(match &self.party_name {
+                Some(name) => format!("counterparty {name} ({party})"),
+                None => format!("counterparty {party}"),
+            });
+        }
+        parts.join("; ")
+    }
+
+    /// The rule's link and project actions in plain words, joined with `; `.
+    #[must_use]
+    pub fn describe_actions(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(party) = self.set_counterparty() {
+            parts.push(format!("link {party}"));
+        }
+        if let Some(project) = self.set_project() {
+            parts.push(format!("project {project}"));
+        }
+        parts.join("; ")
+    }
+
+    /// A warning when the rule's counterparty condition can hold only through
+    /// a counterparty link, because the counterparty's name can never match a
+    /// description by name.
+    #[must_use]
+    pub fn name_warning(&self) -> Option<String> {
+        let name = self.party_name.as_deref()?;
+        (!name_can_match(name)).then(|| {
+            format!(
+                "counterparty name {name:?} has no word of {MIN_NAME_MATCH_CHARS} or more letters or digits, so this rule never matches it by name in a description. It fires only for transactions already linked to that counterparty"
+            )
+        })
     }
 
     /// Whether every condition of this rule holds for the line.
@@ -1335,11 +1416,46 @@ mod tests {
         assert!(!name_in_description("Co.", "CO OP"));
         assert!(name_in_description("Ace", "ACE HARDWARE"));
         assert!(!name_in_description("Ace", "SPACE RENTAL"));
+        // A name needs one word of three or more letters or digits.
+        assert!(!name_in_description("AT&T", "LOOK AT T-SHIRTS"));
+        assert!(!name_in_description("AT&T", "AT&T WIRELESS"));
+        assert!(!name_in_description("3M", "3M COMPANY"));
+        assert!(!name_in_description("HP", "HP STORE"));
+        assert!(name_in_description("AT&T Mobility", "AT&T MOBILITY BILL"));
+        assert!(!name_can_match("AT&T"));
+        assert!(!name_can_match("B.P."));
+        assert!(name_can_match("3M Co 100"));
+        // Accents and case fold on both sides.
+        assert!(name_in_description("Café Ñandú", "CAFE NANDU MERIDA"));
+        assert!(name_in_description("Cafe Nandu", "café ñandú mérida"));
+        assert!(name_in_description(
+            "Panadería Peón",
+            "POS PANADERIA PEON 22"
+        ));
+        assert!(name_in_description(
+            "Farmacias Guadalajara",
+            "FARMACIAS GUADALAJARA SUC 114"
+        ));
+        assert!(!name_in_description("Café Ñandú", "CAFE MERIDA NANDU"));
+        assert!(!name_in_description("Oxxo Peón", "OXXO PEONIA"));
         let id = party()?;
         let conditions = RuleConditions::new(None, None, None, Some(id.clone()))?;
         let short = rule(0, conditions, "5000", Some("Co"))?;
         assert!(!short.admits(&LineFacts::description("COSTCO WHOLESALE")));
         assert!(!short.admits(&LineFacts::description("CO")));
+        assert!(
+            short
+                .name_warning()
+                .is_some_and(|warning| warning.contains("never matches it by name"))
+        );
+        let spanish = rule(
+            0,
+            RuleConditions::new(None, None, None, Some(id.clone()))?,
+            "5000",
+            Some("Café Ñandú"),
+        )?;
+        assert!(spanish.name_warning().is_none());
+        assert!(spanish.admits(&LineFacts::description("CAFE NANDU MERIDA")));
         let linked = LineFacts {
             counterparty: Some(&id),
             ..LineFacts::description("COSTCO WHOLESALE")

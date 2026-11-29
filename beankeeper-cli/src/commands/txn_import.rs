@@ -1139,6 +1139,17 @@ pub(crate) fn render_result(
     if matched > 0 {
         let _ = write!(summary, " Matched {matched} card holds to posted charges.");
     }
+    for row in &result.transactions {
+        if let Some(rule) = &row.rule {
+            let effects = row.rule_effects.describe();
+            if !effects.is_empty() {
+                let _ = write!(summary, "\n{}: rule {rule}: {effects}", row.reference);
+            }
+        }
+    }
+    for notice in &result.inactive_rules {
+        let _ = write!(summary, "\n{}", notice.message);
+    }
     // A skipped duplicate records no project split. Say where each requested
     // project stands on the existing transaction.
     for row in &result.transactions {

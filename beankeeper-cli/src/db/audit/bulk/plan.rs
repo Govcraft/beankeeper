@@ -105,12 +105,16 @@ pub struct RuleMove {
     /// Project the rule attributes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<ProjectId>,
+    /// The date the move is posted on, when it is later than the line's
+    /// date: the date an earlier move of the line was undone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub move_date: Option<NaiveDate>,
 }
 
 impl RuleMove {
     pub(super) fn of(
         rule: &crate::db::rules::Rule,
-        change: RuleChange,
+        (change, move_date): (RuleChange, Option<NaiveDate>),
         planned: &ActionPlan,
     ) -> Self {
         Self {
@@ -119,6 +123,7 @@ impl RuleMove {
             to_account: rule.account_code().clone(),
             link: planned.link.clone(),
             project: planned.project.clone(),
+            move_date,
         }
     }
 }
@@ -337,7 +342,7 @@ impl fmt::Display for StatementAccount {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "account {} is an {} account, the bank or card side that rules never move. Name the category or suspense account the lines sit on instead, for example the suspense account your imports use",
+            "account {} is an {} account. Rules are not applied to asset or liability accounts, because those hold the bank or card side of each transaction. To move lines that sit on this account, use txn bulk recategorize (txn_bulk_recategorize) with this account as the source",
             self.account,
             self.kind.code()
         )
@@ -393,14 +398,16 @@ pub(super) fn refuse_statement_account(
 ///
 /// The statement side is the one other line on an asset or liability
 /// account. With none, or more than one, the direction is unknown and a
-/// direction condition does not hold.
+/// direction condition does not hold. It also does not hold for a line on
+/// the same side as the statement line, such as a fee posted beside the bank
+/// line, because that line is not the bank line's counterpart.
 ///
 /// # Errors
 /// Returns storage errors.
 pub(super) fn statement_flow(
     company: &Company<'_>,
     transaction: TransactionId,
-    entry: EntryId,
+    (entry, side): (EntryId, DebitOrCredit),
 ) -> Result<Option<Flow>, CliError> {
     let reader = company.read();
     let mut statement = reader.prepare(
@@ -415,7 +422,7 @@ pub(super) fn statement_flow(
         })?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(match sides.as_slice() {
-        [only] => Some(Flow::of_bank(*only)),
+        [only] if *only != side => Some(Flow::of_bank(*only)),
         _ => None,
     })
 }

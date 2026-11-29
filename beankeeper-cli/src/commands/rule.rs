@@ -322,14 +322,14 @@ impl RuleRequest {
                 let rule = Granted::<Post>::with_db(db, actor, |grant| {
                     rules::create_rule(grant, &company, terms)
                 })?;
-                Ok(RuleResponse::Rules(vec![rule]))
+                Ok(RuleResponse::Rules(vec![WrittenRule::from(rule)]))
             }
             Self::Amend(company, id, spec) => {
                 let terms = spec.resolve(db, &company)?;
                 let rule = Granted::<Post>::with_db(db, actor, |grant| {
                     rules::amend_rule(grant, &company, &id, terms)
                 })?;
-                Ok(RuleResponse::Rules(vec![rule]))
+                Ok(RuleResponse::Rules(vec![WrittenRule::from(rule)]))
             }
             Self::List(company) => Ok(RuleResponse::Listed(
                 rules::RuleBook::load(&Company::bind(db.read(), company)?)?.into_listed(),
@@ -368,11 +368,43 @@ enum Applied {
 #[serde(transparent)]
 pub struct RuleApplied(Applied);
 
+/// A created or amended rule, with any warning about how it can match.
+#[derive(Debug, Serialize)]
+pub struct WrittenRule {
+    #[serde(flatten)]
+    rule: Rule,
+    /// Plain-words warnings, such as a counterparty name that can never
+    /// match a description by name.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
+}
+
+impl From<Rule> for WrittenRule {
+    fn from(rule: Rule) -> Self {
+        let warnings = rule.name_warning().into_iter().collect();
+        Self { rule, warnings }
+    }
+}
+
+impl WrittenRule {
+    /// The stored rule.
+    #[must_use]
+    pub const fn rule(&self) -> &Rule {
+        &self.rule
+    }
+
+    /// Warnings about how the rule can match.
+    #[must_use]
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+}
+
 /// Rule data returned to the CLI, MCP, and embedded hosts.
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 pub enum RuleResponse {
-    Rules(Vec<Rule>),
+    Rules(Vec<WrittenRule>),
     /// Every current rule; an inactive one names its archived targets.
     Listed(Vec<rules::ListedRule>),
     Match(RuleMatch),
@@ -401,21 +433,9 @@ impl RuleResponse {
         if cli.verbosity.quiet {
             return Ok(());
         }
-        let columns = ["id", "contains", "account_code", "priority"];
         match self {
-            Self::Rules(rules) => render_rows(format, &columns, rules.iter().map(rule_row)),
-            Self::Listed(listed) => {
-                let [id, contains, account, priority] = columns;
-                render_rows(
-                    format,
-                    &[id, contains, account, priority, "inactive"],
-                    listed.iter().map(|listed| {
-                        let [id, contains, account, priority] = rule_row(listed.rule());
-                        let inactive = rules::InactiveReason::describe_all(listed.inactive());
-                        [id, contains, account, priority, inactive]
-                    }),
-                )
-            }
+            Self::Rules(rules) => render_written(format, rules),
+            Self::Listed(listed) => render_listed(format, listed),
             Self::Match(RuleMatch::Match { rule }) if format == OutputFormat::Table => {
                 println!(
                     "Matched rule {}. Use account {}.",
@@ -428,23 +448,7 @@ impl RuleResponse {
                 println!("No active rule matched this line.");
                 Ok(())
             }
-            Self::Match(outcome) => {
-                let row = match outcome {
-                    RuleMatch::Match { rule } => {
-                        let [id, contains, account, priority] = rule_row(rule);
-                        ["match".into(), id, contains, account, priority]
-                    }
-                    RuleMatch::NoMatch => [
-                        "no_match".into(),
-                        String::new(),
-                        String::new(),
-                        String::new(),
-                        String::new(),
-                    ],
-                };
-                let [id, contains, account, priority] = columns;
-                render_rows(format, &["outcome", id, contains, account, priority], [row])
-            }
+            Self::Match(outcome) => render_match(format, outcome),
             Self::Applied(RuleApplied(Applied::Batch { outcome, .. })) => {
                 println!("{}", outcome.summary());
                 Ok(())
@@ -480,12 +484,87 @@ impl RuleResponse {
     }
 }
 
-fn rule_row(rule: &Rule) -> [String; 4] {
+/// Created or amended rules, then each warning on stderr.
+fn render_written(format: OutputFormat, rules: &[WrittenRule]) -> Result<(), CliError> {
+    render_rows(
+        format,
+        &RULE_COLUMNS,
+        rules.iter().map(|written| rule_row(written.rule())),
+    )?;
+    for warning in rules.iter().flat_map(WrittenRule::warnings) {
+        eprintln!("warning: {warning}");
+    }
+    Ok(())
+}
+
+/// Every current rule, with the archived targets that keep it from firing.
+fn render_listed(format: OutputFormat, listed: &[rules::ListedRule]) -> Result<(), CliError> {
+    let [id, contains, account, priority, conditions, actions] = RULE_COLUMNS;
+    render_rows(
+        format,
+        &[
+            id, contains, account, priority, conditions, actions, "inactive",
+        ],
+        listed.iter().map(|listed| {
+            let [id, contains, account, priority, conditions, actions] = rule_row(listed.rule());
+            let inactive = rules::InactiveReason::describe_all(listed.inactive());
+            [
+                id, contains, account, priority, conditions, actions, inactive,
+            ]
+        }),
+    )
+}
+
+/// A `rule match` outcome as one CSV or table row.
+fn render_match(format: OutputFormat, outcome: &RuleMatch) -> Result<(), CliError> {
+    let row = match outcome {
+        RuleMatch::Match { rule } => {
+            let [id, contains, account, priority, conditions, actions] = rule_row(rule);
+            [
+                "match".into(),
+                id,
+                contains,
+                account,
+                priority,
+                conditions,
+                actions,
+            ]
+        }
+        RuleMatch::NoMatch => {
+            let mut row: [String; 7] = Default::default();
+            row[0] = "no_match".into();
+            row
+        }
+    };
+    let [id, contains, account, priority, conditions, actions] = RULE_COLUMNS;
+    render_rows(
+        format,
+        &[
+            "outcome", id, contains, account, priority, conditions, actions,
+        ],
+        [row],
+    )
+}
+
+/// Table and CSV columns for one rule. `conditions` lists every condition,
+/// so a rule without a description pattern still shows what it matches.
+const RULE_COLUMNS: [&str; 6] = [
+    "id",
+    "contains",
+    "account_code",
+    "priority",
+    "conditions",
+    "actions",
+];
+
+fn rule_row(rule: &Rule) -> [String; 6] {
     [
         rule.id().to_string(),
         rule.contains().map(ToString::to_string).unwrap_or_default(),
         rule.account_code().to_string(),
         rule.priority().to_string(),
+        rule.describe_conditions(),
+        rule.describe_actions(),
     ]
 }
 

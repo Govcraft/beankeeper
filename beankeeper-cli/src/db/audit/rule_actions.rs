@@ -8,8 +8,8 @@
 //! An action that cannot apply never fails the line. It is skipped and
 //! reported with a [`SkippedAction`]: a project in another currency, an actor
 //! without the bookkeeping capability the direct tools require, a transaction
-//! linked to another counterparty, an entry attributed to another project, or
-//! a posting that is only proposed.
+//! linked to another counterparty, an entry attributed to another project, a
+//! posting that is only proposed, or a row of a reviewed statement batch.
 
 use std::fmt;
 
@@ -62,6 +62,10 @@ pub enum ActionSkip {
     AttributedElsewhere,
     /// The posting is only proposed; apply the rule after it is approved.
     Proposed,
+    /// A reviewed statement batch (`ledger_setup_statement_preview` and
+    /// `ledger_setup_statement_commit`) posts exactly the previewed journals;
+    /// apply the rule after the commit.
+    StatementBatch,
 }
 
 impl ActionSkip {
@@ -84,6 +88,9 @@ impl ActionSkip {
             }
             (Self::Proposed, _) => {
                 "the posting is only proposed; apply the rule with rule_apply after it is approved"
+            }
+            (Self::StatementBatch, _) => {
+                "a reviewed statement batch posts exactly the previewed journals; after the commit, run rule_apply with account set to the rule's account to add the link or project"
             }
         }
     }
@@ -148,6 +155,31 @@ impl RuleEffects {
         self.set_counterparty.is_none()
             && self.set_project.is_none()
             && self.skipped_actions.is_empty()
+    }
+
+    /// The effects in plain words for table output, such as `counterparty
+    /// X; skipped set_project: ...`. Empty when nothing was recorded or
+    /// skipped.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(party) = &self.set_counterparty {
+            parts.push(format!("counterparty {party}"));
+        }
+        if let Some(project) = &self.set_project {
+            parts.push(format!("project {project}"));
+        }
+        for skipped in &self.skipped_actions {
+            let action = match skipped.action {
+                RuleAction::SetCounterparty => "set_counterparty",
+                RuleAction::SetProject => "set_project",
+            };
+            parts.push(format!(
+                "skipped {action} ({}): {}",
+                skipped.reason, skipped.message
+            ));
+        }
+        parts.join("; ")
     }
 
     /// The effects as a dry run reports them: what would be linked and
@@ -281,6 +313,24 @@ impl ActionAuthority {
             Err(CliError::Forbidden(_) | CliError::Unauthorized(_)) => Ok(Self::Denied),
             Err(error) => Err(error),
         }
+    }
+}
+
+/// Refuse to create or amend a rule with actions for an actor that could not
+/// take those actions directly.
+///
+/// A rule's actions later run under the authority of whoever applies it, so
+/// writing `set_counterparty` or `set_project` into a rule needs the same
+/// capability `counterparty_associate` and `project_split` need.
+///
+/// # Errors
+/// Returns [`CliError::Forbidden`] without that capability, or storage errors.
+pub(in crate::db) fn require_for_rule(tx: &AuditedTx<'_>, actor: &Actor) -> Result<(), CliError> {
+    match ActionAuthority::of(tx, actor)? {
+        ActionAuthority::Allowed => Ok(()),
+        ActionAuthority::Denied => Err(CliError::Forbidden(
+            "a rule with set_counterparty or set_project needs the capability counterparty_associate and project_split require: bookkeeping access for a direct credential, or correction proposals for a propose-only credential. Use such a credential, or write the rule without actions".into(),
+        )),
     }
 }
 
@@ -619,6 +669,7 @@ impl fmt::Display for ActionSkip {
             Self::LinkedElsewhere => "linked_elsewhere",
             Self::AttributedElsewhere => "attributed_elsewhere",
             Self::Proposed => "proposed",
+            Self::StatementBatch => "statement_batch",
         })
     }
 }

@@ -227,8 +227,11 @@ pub enum UndoOutcome {
         already_reversed: Vec<BatchMemberReversed>,
         /// The undo receipt of the first move this undo reversed.
         undo_receipt: ReceiptId,
-        /// Counterparty links the batch's rules made that undoing the moves
-        /// leaves in place. Undo each link's receipt to remove it.
+        /// Counterparty links the batch's rules made on moved lines that
+        /// undoing the moves leaves in place. Undo cannot remove a link;
+        /// `counterparty_associate` with another counterparty changes it.
+        /// Links and attributions made on lines given actions only are not
+        /// part of the batch and are not listed.
         #[serde(skip_serializing_if = "Vec::is_empty")]
         remaining_counterparty_links: Vec<RemainingLink>,
     },

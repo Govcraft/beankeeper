@@ -47,6 +47,7 @@ strsim = "0.11.1"
 tempfile = "3.27.0"
 time = "0.3.45"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "signal"] }
+unicode-normalization = "0.1.26"
 
 [lints]
 workspace = true

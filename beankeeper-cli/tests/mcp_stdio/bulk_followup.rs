@@ -369,6 +369,13 @@ fn rule_apply_undo_lists_the_counterparty_links_it_leaves() -> TestResult {
         links[0]["transaction"],
         applied["lines"][0]["transaction_id"]
     );
+    // A link receipt cannot be undone, which is why the message says so.
+    let unsupported = error(
+        &mut owner,
+        "audit_undo",
+        &json!({"company":"acme","receipt":links[0]["receipt"]}),
+    )?;
+    assert_eq!(unsupported["code"], "UNDO_UNSUPPORTED", "{unsupported}");
 
     // The human message names the links that stay, and a retry repeats it.
     let output = crate::bk(&fixture.path)?
@@ -384,10 +391,15 @@ fn rule_apply_undo_lists_the_counterparty_links_it_leaves() -> TestResult {
     );
     let message = String::from_utf8_lossy(&output.stdout);
     assert!(
-        message.contains("2 counterparty links the rules made are still in place"),
+        message.contains("2 counterparty links the rules made on moved lines are still in place"),
         "{message}"
     );
-    assert!(message.contains("Undo each link's receipt"), "{message}");
+    assert!(
+        message.contains("Undo does not remove counterparty links"),
+        "{message}"
+    );
+    assert!(message.contains("counterparty_associate"), "{message}");
+    assert!(!message.contains("Undo each link's receipt"), "{message}");
     Ok(())
 }
 
@@ -592,5 +604,262 @@ fn setup_statement_imports_run_the_categorizing_rule_actions() -> TestResult {
         .collect();
     assert!(accounts.contains(&json!("4000")), "{shown}");
     owner.success("verify", &json!({}))?;
+    Ok(())
+}
+
+/// Each account's posted balance; reversals grow the gross totals only.
+fn balances(client: &mut Client) -> Result<Vec<(Value, Value)>, Box<dyn Error>> {
+    let listed = client.success(
+        "account_list",
+        &json!({"company":"acme","with_balances":true,"currency":"USD"}),
+    )?;
+    Ok(listed
+        .as_array()
+        .ok_or("missing accounts")?
+        .iter()
+        .map(|account| (account["code"].clone(), account["posted_balance"].clone()))
+        .collect())
+}
+
+fn receipts(outcome: &Value, field: &str) -> Vec<Value> {
+    let mut found: Vec<Value> = outcome[field]
+        .as_array()
+        .map(|items| items.iter().map(|item| item["receipt"].clone()).collect())
+        .unwrap_or_default();
+    found.sort_by_key(Value::to_string);
+    found
+}
+
+fn line_receipts(applied: &Value) -> Vec<Value> {
+    let mut found: Vec<Value> = applied["lines"]
+        .as_array()
+        .map(|lines| {
+            lines
+                .iter()
+                .map(|line| line["receipt_id"].clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    found.sort_by_key(Value::to_string);
+    found
+}
+
+#[test]
+fn rule_apply_after_an_undo_dates_each_move_on_the_undo_and_undoes_again() -> TestResult {
+    let fixture = Fixture::new()?;
+    let mut owner = fixture.client(&fixture.owner)?;
+    let clerk_credential = fixture.bookkeeper()?;
+    let mut clerk = fixture.client(&clerk_credential)?;
+    owner.success(
+        "account_create",
+        &json!({"company":"acme","code":"4200","name":"Repair sales","account_type":"revenue"}),
+    )?;
+    for index in 0..2 {
+        sale_on(
+            &mut clerk,
+            &format!("redo-{index}"),
+            &format!("Redo sale {index}"),
+        )?;
+    }
+    let rule = create_rule(
+        &fixture,
+        &clerk_credential,
+        &["--contains", "redo", "--account", "4000"],
+    )?;
+    let before = balances(&mut owner)?;
+    let request = json!({"company":"acme","account":"4100"});
+
+    let first = clerk.success("rule_apply", &request)?;
+    assert_eq!(first["changed"], 2, "{first}");
+    assert!(first.get("moves_dated_after_undo").is_none(), "{first}");
+    assert!(first["lines"][0]["effect"].get("move_date").is_none());
+    let undone = owner.success(
+        "audit_undo",
+        &json!({"company":"acme","receipt":first["receipt_id"]}),
+    )?;
+    assert_eq!(undone["kind"], "batch_reversed", "{undone}");
+    assert_eq!(receipts(&undone, "reversals"), line_receipts(&first));
+    let reversal = clerk.success(
+        "txn_show",
+        &json!({"company":"acme","id":undone["reversals"][0]["reversal"]}),
+    )?;
+    let undo_date = reversal[0]["date"].clone();
+    assert!(undo_date.is_string(), "{reversal}");
+
+    // Amend the rule, then apply again with no extra input.
+    super::cli_data(fixture.command(&clerk_credential)?.args([
+        "rule",
+        "amend",
+        rule.as_str().ok_or("missing rule")?,
+        "--contains",
+        "redo",
+        "--account",
+        "4200",
+    ]))?;
+    let preview = clerk.success("rule_apply", &with(&request, &json!({"dry_run":true})))?;
+    assert_eq!(preview["matched"], 2, "{preview}");
+    assert_eq!(preview["lines"][0]["effect"]["move_date"], undo_date);
+    let second = clerk.success(
+        "rule_apply",
+        &with(
+            &request,
+            &json!({"selection_token":preview["selection_token"]}),
+        ),
+    )?;
+    assert_eq!(second["changed"], 2, "{second}");
+    assert_eq!(second["moves_dated_after_undo"], 2, "{second}");
+    assert!(balances(&mut owner)?.contains(&(json!("4200"), json!(2000))));
+    for line in second["lines"].as_array().ok_or("missing lines")? {
+        assert_eq!(line["effect"]["to_account"], "4200", "{line}");
+        assert_eq!(line["effect"]["move_date"], undo_date, "{line}");
+        let posted = clerk.success(
+            "txn_show",
+            &json!({"company":"acme","id":line["posting_id"]}),
+        )?;
+        assert_eq!(posted[0]["date"], undo_date, "{posted}");
+    }
+    assert!(
+        text(&second, "summary").contains("dated on the day the line's earlier move was undone"),
+        "{second}"
+    );
+
+    let again = owner.success(
+        "audit_undo",
+        &json!({"company":"acme","receipt":second["receipt_id"]}),
+    )?;
+    assert_eq!(again["kind"], "batch_reversed", "{again}");
+    assert_eq!(receipts(&again, "reversals"), line_receipts(&second));
+    assert_eq!(balances(&mut owner)?, before);
+    owner.success("verify", &json!({}))?;
+    Ok(())
+}
+
+#[test]
+fn rules_with_actions_need_the_capability_their_actions_need() -> TestResult {
+    let fixture = Fixture::new()?;
+    let mut owner = fixture.client(&fixture.owner)?;
+    let target = party(&mut owner, "Clearwater")?;
+    let target = target.as_str().ok_or("missing party")?.to_owned();
+    // Without ledger enforcement, a read credential may post and write rules,
+    // but it may not link counterparties or attribute projects.
+    super::require_exit(
+        fixture
+            .command(&fixture.owner)?
+            .args(["policy", "set", "--enforce", "off"]),
+        0,
+    )?;
+    let poster = fixture.issue("rule_poster", "ledger/read", &[])?;
+    let plain = create_rule(
+        &fixture,
+        &poster,
+        &["--contains", "clearwater", "--account", "4000"],
+    )?;
+    let plain = plain.as_str().ok_or("missing rule")?.to_owned();
+    let refused = |args: &[&str]| -> Result<Value, Box<dyn Error>> {
+        let output = super::require_exit(fixture.command(&poster)?.args(args), 7)?;
+        let wire: Value = serde_json::from_slice(&output.stderr)?;
+        Ok(wire["error"].clone())
+    };
+    let created = refused(&[
+        "rule",
+        "create",
+        "--contains",
+        "clearwater",
+        "--account",
+        "4000",
+        "--set-counterparty",
+        &target,
+    ])?;
+    assert_eq!(created["code"], "FORBIDDEN", "{created}");
+    assert!(
+        text(&created, "message").contains("set_counterparty or set_project"),
+        "{created}"
+    );
+    let amended = refused(&[
+        "rule",
+        "amend",
+        &plain,
+        "--contains",
+        "clearwater",
+        "--account",
+        "4000",
+        "--set-counterparty",
+        &target,
+    ])?;
+    assert_eq!(amended["code"], "FORBIDDEN", "{amended}");
+    // Amending without actions still works.
+    super::cli_data(fixture.command(&poster)?.args([
+        "rule",
+        "amend",
+        &plain,
+        "--contains",
+        "clearwater",
+        "--account",
+        "4000",
+        "--priority",
+        "3",
+    ]))?;
+
+    // A direct bookkeeping credential may write actions.
+    let writer = fixture.bookkeeper()?;
+    create_rule(
+        &fixture,
+        &writer,
+        &[
+            "--contains",
+            "harbor",
+            "--account",
+            "4000",
+            "--set-counterparty",
+            &target,
+        ],
+    )?;
+    Ok(())
+}
+
+#[test]
+fn propose_only_statement_imports_report_rule_actions_as_proposed() -> TestResult {
+    let fixture = Fixture::new()?;
+    let mut owner = fixture.client(&fixture.owner)?;
+    let target = party(&mut owner, "Clearwater")?;
+    let writer = fixture.bookkeeper()?;
+    let rule = create_rule(
+        &fixture,
+        &writer,
+        &[
+            "--contains",
+            "clearwater",
+            "--account",
+            "4000",
+            "--set-counterparty",
+            target.as_str().ok_or("missing party")?,
+        ],
+    )?;
+    let proposer = fixture.issue(
+        "statement_proposer",
+        "ledger/read,ledger/post,ledger/propose",
+        &["--write-mode", "propose-only"],
+    )?;
+    let mut agent = fixture.client(&proposer)?;
+    let submitted = agent.success(
+        "ledger_setup_statement_import",
+        &json!({"company":"acme","reference":"stmt-proposed","bank":"1000","suspense":"4100",
+            "currency":"USD","format":"csv",
+            "content":"date,description,amount,reference\n2026-03-02,Clearwater deposit,12,cw-proposed\n",
+            "csv":{"reference_col":"reference"}}),
+    )?;
+    let proposal = &submitted["proposals"][0];
+    assert_eq!(proposal["rule"], rule, "{submitted}");
+    assert!(
+        proposal.get("counterparty_receipt_id").is_none(),
+        "{proposal}"
+    );
+    assert_eq!(proposal["skipped_actions"][0]["action"], "set_counterparty");
+    assert_eq!(proposal["skipped_actions"][0]["reason"], "proposed");
+    assert!(
+        text(&proposal["skipped_actions"][0], "message").contains("rule_apply"),
+        "{proposal}"
+    );
+    assert!(proposal.get("set_counterparty").is_none(), "{proposal}");
     Ok(())
 }

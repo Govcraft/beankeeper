@@ -832,7 +832,7 @@ impl BulkRequest {
                     line.change = Some(change.change);
                     line.effect = Some(LineEffect::Rule(RuleMove::of(
                         &change.rule,
-                        change.change,
+                        (change.change, change.move_date),
                         &change.actions,
                     )));
                     lines.push(line);
@@ -1029,7 +1029,7 @@ impl BulkRequest {
                 let to_account = change.rule.account_code().clone();
                 let movement = LineMove {
                     to_account,
-                    date: None,
+                    date: change.move_date,
                     tax_category: None,
                     description: None,
                     reference,
@@ -1343,6 +1343,8 @@ struct RuleLine {
     rule: Rule,
     change: RuleChange,
     actions: ActionPlan,
+    /// The move's date when it is later than the line's date.
+    move_date: Option<NaiveDate>,
 }
 
 /// What the rules do to one line.
@@ -1369,7 +1371,11 @@ fn plan_rule_line(
     let linked = rule_actions::linked_counterparty(company, line.transaction_id)?;
     let facts = LineFacts {
         description: &line.description,
-        direction: plan::statement_flow(company, line.transaction_id, entry.entry_id)?,
+        direction: plan::statement_flow(
+            company,
+            line.transaction_id,
+            (entry.entry_id, entry.direction),
+        )?,
         amount: Some(line.money()),
         counterparty: linked.as_ref(),
     };
@@ -1378,6 +1384,7 @@ fn plan_rule_line(
     let Some(rule) = firing.rule else {
         return Ok(RulePlanned::NotMatched);
     };
+    let mut move_date = None;
     let change = if rule.account_code() == &entry.account {
         RuleChange::ActionsOnly
     } else {
@@ -1401,6 +1408,10 @@ fn plan_rule_line(
                     rule.account_code()
                 ),
             )));
+        }
+        match rule_move_date(company, line, entry.entry_id)? {
+            Ok(date) => move_date = date,
+            Err(refusal) => return Ok(RulePlanned::Blocked(refusal)),
         }
         RuleChange::Move
     };
@@ -1431,7 +1442,39 @@ fn plan_rule_line(
         rule: rule.clone(),
         change,
         actions,
+        move_date,
     })))
+}
+
+/// The date a rule moves a line on, when it differs from the line's date.
+///
+/// A move is dated on the line's date, or on the date the line's last move
+/// was undone when that is later, which the recategorize guard requires. A
+/// line in a closed period is refused, so a move never carries it into
+/// another period.
+///
+/// # Errors
+/// Returns storage errors; a closed period is a refusal for the line.
+fn rule_move_date(
+    company: &Company<'_>,
+    line: &MatchedLine,
+    entry: EntryId,
+) -> Result<Result<Option<NaiveDate>, (crate::error::ErrorCode, String)>, CliError> {
+    if let Err(error) =
+        crate::db::periods::check_open_date(company.read(), company.slug(), line.date)
+    {
+        return Ok(Err(plan::guard_refusal(error)?));
+    }
+    let history = recategorize::MoveHistory::load(company, line.transaction_id, Some(entry))?;
+    Ok(Ok(later_undo(line.date, &history)))
+}
+
+/// The undo date of a line's last move, when it is later than the line's date.
+fn later_undo(date: NaiveDate, history: &recategorize::MoveHistory) -> Option<NaiveDate> {
+    match *history {
+        recategorize::MoveHistory::UndoneOn(undo) if undo > date => Some(undo),
+        _ => None,
+    }
 }
 /// Refuse a batch whose derived member references are already in use.
 fn check_member_references(
@@ -2223,6 +2266,10 @@ impl Serialize for Recorded {
 struct RuleReport {
     /// Lines that move to a rule's account.
     moves: usize,
+    /// Moves dated on the line's last undo, which is later than the line's
+    /// date; each such line reports `move_date` in its effect.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    moves_dated_after_undo: Option<usize>,
     /// Lines already on the rule's account that get missing actions only.
     actions_only: usize,
     /// Lines no active rule fires for.
@@ -2234,6 +2281,46 @@ struct RuleReport {
     /// Inactive rules that would have fired first for some lines.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     inactive_rules: Vec<InactiveRuleNotice>,
+}
+
+/// Why a `rule apply` that changed lines returned no batch receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoBatchReceipt {
+    /// No line was moved: every changed line got only rule actions, and each
+    /// link or attribution has its own receipt on its line.
+    ActionsOnly,
+}
+
+impl RuleReport {
+    /// Append the rule counts, redated moves, refusals and notices.
+    fn describe(&self, text: &mut String) {
+        let _ = write!(
+            text,
+            " Rules: {} moved, {} actions only, {} matched no rule, {} already categorized.",
+            self.moves, self.actions_only, self.not_matched, self.unchanged
+        );
+        if let Some(count) = self.moves_dated_after_undo {
+            let _ = write!(
+                text,
+                " {count} move{} {} dated on the day the line's earlier move was undone, which is later than the line's own date (move_date).",
+                if count == 1 { "" } else { "s" },
+                if count == 1 { "is" } else { "are" }
+            );
+        }
+        if !self.blocked.is_empty() {
+            let _ = write!(
+                text,
+                " Left out {} line{} a guard refuses: {}.",
+                self.blocked.count,
+                if self.blocked.count == 1 { "" } else { "s" },
+                self.blocked.describe()
+            );
+        }
+        for notice in &self.inactive_rules {
+            let _ = write!(text, " {}", notice.message);
+        }
+    }
 }
 
 /// The matched lines of a bulk correction and what it recorded for each.
@@ -2254,6 +2341,9 @@ pub struct BulkOutcome {
     rules: Option<Box<RuleReport>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     receipt_id: Option<ReceiptId>,
+    /// Why a `rule apply` that changed lines has no batch receipt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    no_batch_receipt: Option<NoBatchReceipt>,
     #[serde(flatten)]
     recorded: Recorded,
     lines: Vec<OutcomeLine>,
@@ -2277,8 +2367,16 @@ impl BulkOutcome {
                 .iter()
                 .filter(|line| line.change == Some(RuleChange::Move))
                 .count();
+            let moves_dated_after_undo = lines
+                .iter()
+                .filter(|line| {
+                    matches!(&line.effect, Some(LineEffect::Rule(planned)) if planned.move_date.is_some())
+                })
+                .count();
             Box::new(RuleReport {
                 moves,
+                moves_dated_after_undo: (moves_dated_after_undo > 0)
+                    .then_some(moves_dated_after_undo),
                 actions_only: lines.len() - moves,
                 not_matched: report.not_matched,
                 unchanged: report.unchanged,
@@ -2288,11 +2386,17 @@ impl BulkOutcome {
         });
         let keys: Vec<LineKey> = lines.iter().map(LineKey::from).collect();
         let changed = results.iter().filter(|result| !result.skipped).count();
-        // Only recategorized lines share one receipt that undoes the batch.
+        // Only moved lines share one receipt that undoes the batch: the
+        // receipt of the first move. Lines given only rule actions have none.
         let receipt_id = kind
             .posts()
-            .then(|| results.first().and_then(|result| result.receipt_id))
+            .then(|| results.iter().find_map(|result| result.receipt_id))
             .flatten();
+        let no_batch_receipt = (kind == BulkKind::ApplyRules
+            && recorded == Recorded::No
+            && receipt_id.is_none()
+            && changed > 0)
+            .then_some(NoBatchReceipt::ActionsOnly);
         let association = (kind == BulkKind::Associate)
             .then(|| Box::new(results.iter().filter_map(|result| result.link).collect()));
         let attribution = (kind == BulkKind::Attribute).then(|| {
@@ -2325,6 +2429,7 @@ impl BulkOutcome {
             attribution,
             rules,
             receipt_id,
+            no_batch_receipt,
             recorded,
             lines,
             lines_truncated: false,
@@ -2340,6 +2445,7 @@ impl BulkOutcome {
         if !self.recorded.skipped() {
             self.receipt_id = None;
         }
+        self.no_batch_receipt = None;
         self.lines_truncated = self.lines.len() > SAMPLE_LINES;
         self.lines.truncate(SAMPLE_LINES);
         for line in &mut self.lines {
@@ -2388,9 +2494,20 @@ impl BulkOutcome {
                 self.matched, self.selection_token
             )
         } else if let Some(receipt) = self.receipt_id {
-            format!(
+            let mut text = format!(
                 "Changed {} {noun}{plural}{totals}. Undo receipt #{receipt} to reverse the whole batch.",
                 self.changed
+            );
+            if self.rules.is_some() && self.recorded_actions() {
+                text.push_str(
+                    " That undo reverses the moves only. Links and attributions the rules made stay in place; the undo lists the counterparty links on moved lines, but not those on lines given actions only.",
+                );
+            }
+            text
+        } else if self.no_batch_receipt.is_some() {
+            format!(
+                "Changed {} of {} matched {noun}{plural}{totals}. There is no batch receipt because no line was moved: each link or attribution has its own receipt on its line (counterparty_receipt_id, project_receipt_id). Undo does not remove links or attributions; change a link with counterparty_associate and an attribution with project_split.",
+                self.changed, self.matched
             )
         } else {
             format!(
@@ -2419,23 +2536,7 @@ impl BulkOutcome {
             );
         }
         if let Some(rules) = &self.rules {
-            let _ = write!(
-                text,
-                " Rules: {} moved, {} actions only, {} matched no rule, {} already categorized.",
-                rules.moves, rules.actions_only, rules.not_matched, rules.unchanged
-            );
-            if !rules.blocked.is_empty() {
-                let _ = write!(
-                    text,
-                    " Left out {} line{} a guard refuses: {}.",
-                    rules.blocked.count,
-                    if rules.blocked.count == 1 { "" } else { "s" },
-                    rules.blocked.describe()
-                );
-            }
-            for notice in &rules.inactive_rules {
-                let _ = write!(text, " {}", notice.message);
-            }
+            rules.describe(&mut text);
         }
         for excluded in &self.excluded {
             let _ = write!(
@@ -2453,6 +2554,17 @@ impl BulkOutcome {
     #[must_use]
     pub const fn receipt(&self) -> Option<ReceiptId> {
         self.receipt_id
+    }
+
+    /// Whether a rule action recorded a link or attribution on any line.
+    fn recorded_actions(&self) -> bool {
+        self.lines
+            .iter()
+            .filter_map(|line| line.result.as_ref())
+            .any(|result| {
+                result.effects.counterparty_receipt_id.is_some()
+                    || result.effects.project_receipt_id.is_some()
+            })
     }
 
     /// Number of matched lines or transactions.

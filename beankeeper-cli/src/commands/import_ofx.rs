@@ -837,6 +837,23 @@ fn render_result(
             use std::fmt::Write as _;
             let _ = write!(summary, " Matched {matched} card holds to posted charges.");
         }
+        for row in &result.imported {
+            use std::fmt::Write as _;
+            if let Some(rule) = &row.rule {
+                let effects = row.rule_effects.describe();
+                if !effects.is_empty() {
+                    let _ = write!(
+                        summary,
+                        "\n{} {}: rule {rule}: {effects}",
+                        row.date, row.description
+                    );
+                }
+            }
+        }
+        for notice in &result.inactive_rules {
+            use std::fmt::Write as _;
+            let _ = write!(summary, "\n{}", notice.message);
+        }
 
         if !cli.verbosity.quiet {
             println!("{summary}");
