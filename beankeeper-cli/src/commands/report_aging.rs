@@ -3995,7 +3995,8 @@ fn basis_note(method: MatchMethod, link_key: Option<&str>) -> String {
     };
     format!(
         "Ages are measured from transaction dates, not due dates; {matching}. Transactions \
-         dated after the as-of date are ignored."
+         dated after the as-of date are ignored, and a reversed transaction and its reversal \
+         (txn reverse) cancel out."
     )
 }
 

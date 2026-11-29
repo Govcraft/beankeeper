@@ -1247,8 +1247,10 @@ pub(crate) struct AgingInput {
     #[serde(default, deserialize_with = "deserialize_optional_currency")]
     #[schemars(with = "Option<Text<Currency>>")]
     pub currency: Option<Currency>,
-    /// How payments meet charges. `specific` (default) applies a linked payment
-    /// to its charge first and the rest oldest-first; `fifo` ignores links.
+    /// How payments meet charges. `specific` (default) applies document
+    /// allocations exactly, then a linked payment (a `txn_link` kind payment
+    /// link, else `link_key` metadata) to its charge, and the rest
+    /// oldest-first; `fifo` ignores allocations and links.
     pub method: Option<AgingMethodArg>,
     /// Payment metadata key pointing at the charge it paid; defaults to
     /// `applies_to`. Values: the charge's reference (`"#122"` is a reference),

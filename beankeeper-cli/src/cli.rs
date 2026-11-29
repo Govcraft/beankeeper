@@ -2144,6 +2144,8 @@ pub struct PostingArgs {
     pub correlate: Option<PartnerTransactionId>,
 
     /// Idempotency key -- rejects duplicate posts with the same reference per company.
+    /// Must not start with the reserved `txn:` prefix (any case), which settlement
+    /// links use for transaction IDs.
     #[arg(short = 'r', long)]
     pub reference: Option<String>,
 
