@@ -2108,7 +2108,7 @@ fn as_of_keeps_a_later_digit_reference_from_falling_back_to_an_id() {
 }
 
 #[test]
-fn the_default_aging_method_is_still_fifo() {
+fn the_default_aging_method_honours_links() {
     let l = Ledger::new();
     l.post_ref("2026-01-01", "1100", "4000", "100", Ref("INV-A", None));
     l.post_ref("2026-02-01", "1100", "4000", "100", Ref("INV-B", None));
@@ -2120,12 +2120,15 @@ fn the_default_aging_method_is_still_fifo() {
         Ref("PAY-1", Some(r#"{"applies_to":"INV-B"}"#)),
     );
     let r = l.aging(&["--account", "1100"]);
-    assert_eq!(r["data"]["method"], "fifo");
-    assert_eq!(r["data"]["basis"], "fifo-by-transaction-date");
-    // The link is ignored: FIFO settles INV-A.
+    assert_eq!(r["data"]["method"], "specific");
+    assert_eq!(
+        r["data"]["basis"],
+        "specific-then-fifo-by-transaction-date"
+    );
+    // The link is honoured: PAY-1 settles INV-B.
     assert_eq!(
         open_items(&r["data"]["groups"][0]),
-        items(&[("INV-B", 10_000)])
+        items(&[("INV-A", 10_000)])
     );
 }
 

@@ -2408,7 +2408,9 @@ fn link_warnings(value: &Value, invalid: bool, targets: &[LinkNoteTarget]) -> Ve
             }
             (
                 _,
-                LinkResolution::Reference | LinkResolution::ExplicitId | LinkResolution::PaymentLink,
+                LinkResolution::Reference
+                | LinkResolution::ExplicitId
+                | LinkResolution::PaymentLink,
             ) => {}
         }
     }
