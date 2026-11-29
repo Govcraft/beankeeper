@@ -2,6 +2,8 @@
 
 #[path = "mcp_stdio/account_rename.rs"]
 mod account_rename;
+#[path = "mcp_stdio/aging_links.rs"]
+mod aging_links;
 #[path = "mcp_stdio/audit_receipts.rs"]
 mod audit_receipts;
 #[path = "mcp_stdio/bank_feeds.rs"]

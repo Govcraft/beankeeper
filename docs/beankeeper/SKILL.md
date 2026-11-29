@@ -1151,9 +1151,27 @@ keep their original age; unapplied credit is not shown under a filter.
   `(unassigned)`.
 - Settlements are applied FIFO by default. To pay a specific invoice, post the
   invoice with a reference (`-r INV-102`) and the payment, credit note or
-  reversal with `-m '{"applies_to":"INV-102"}'` (a transaction id also works),
-  then run with `--method specific`. Excess and unlinked amounts fall back to
-  FIFO; broken links are warned about and listed in `data.unmatched_links`.
+  reversal with `-m '{"applies_to":"INV-102"}'`, then run with
+  `--method specific`. Excess and unlinked amounts fall back to FIFO; broken
+  links are warned about and listed in `data.unmatched_links`, each naming the
+  transaction it `resolved` to and how (`resolved_by`).
+- Link by transaction id only with `"applies_to":"txn:57"` (or `--meta
+  applies_to=txn:57`). The `txn:` prefix is reserved: posting, proposing and
+  importing reject a new reference that starts with it in any case, so
+  `txn:<id>` cannot collide with a reference created from this release on (an
+  older stored reference equal to the link string still wins, reported as
+  `reference`). Any other string is a reference, so `"#122"` means the
+  reference `#122`. A plain positive integer string such as `"122"` matches a
+  reference first and falls back to transaction id 122 only when no
+  transaction in the company has that reference (`integer_fallback`);
+  zero-padded `"0122"` never falls back. Invoice numbers look like this, so do
+  not write bare numbers. Posting and import return `settlement_link` with
+  what the value resolves to now and `warnings` for a link that matches nothing
+  or falls back; check it before moving on. A dry-run import names a target in
+  the same batch by `batch_row` and `reference`, without an id. With posting
+  but no read access the note keeps only `resolved_by` (and an id you wrote)
+  and sets `details_withheld`. A link may precede its charge, so the write is
+  never rejected.
 - Overpayments become unapplied credit: `net` is negative and `net_credit` is
   `true`. Refunds and chargebacks are charges that consume it.
 - `--as-of` ignores later-dated transactions, so past period ends are stable.
@@ -1271,7 +1289,9 @@ appears in `applied_settlements`, regardless of whether its entry was cleared.
 Clear payment entries too if useful; they do not net away charge applications.
 Inspect `charges[].short_pay` and `charges[].overpay` as well as `reconciled`.
 Unlinked or unusably linked credits appear in `unmatched_settlements` with
-reasons and never reduce open charges through FIFO. Charge reversals reduce
+reasons and never reduce open charges through FIFO. Each settlement's `links[]`
+names the transaction every link resolved to, using the aging rules above.
+Charge reversals reduce
 expected commissions and appear separately as negative charges. Use `--link-key`
 for another metadata key. Filters and grouping select original charge metadata.
 The account-wide explanations include all statements through `--to`; the

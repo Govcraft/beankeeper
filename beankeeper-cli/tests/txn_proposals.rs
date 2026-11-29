@@ -797,3 +797,87 @@ fn period_lock_blocks_approval_atomically_and_reopen_requires_admin() -> TestRes
     assert!(attribution.1.is_some());
     Ok(())
 }
+
+#[test]
+fn proposals_report_their_link_and_refuse_reserved_references() -> TestResult {
+    let ledger = Ledger::new()?;
+    ledger.run(
+        "acme",
+        &[
+            "txn",
+            "post",
+            "-d",
+            "Bill",
+            "--debit",
+            "5000:40",
+            "--credit",
+            "1000:40",
+            "--date",
+            "2026-01-01",
+            "--reference",
+            "BILL-1",
+        ],
+        None,
+    )?;
+    let agent = ledger.issue(&["ledger/propose", "ledger/read"])?;
+    let propose = |reference: &str, link: &str| {
+        let meta = format!("applies_to={link}");
+        ledger.call(
+            "acme",
+            &[
+                "txn",
+                "propose",
+                "-d",
+                "Pay bill",
+                "--debit",
+                "1000:40",
+                "--credit",
+                "5000:40",
+                "--date",
+                "2026-01-02",
+                "--reference",
+                reference,
+                "--meta",
+                &meta,
+            ],
+            Some(&agent.token),
+        )
+    };
+    let output = propose("PAY-1", "BILL-1")?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let proposed: Value = serde_json::from_slice(&output.stdout)?;
+    let note = &proposed["data"]["settlement_link"];
+    assert_eq!(note["key"], "applies_to");
+    let resolved = &note["targets"][0]["resolved"];
+    assert_eq!(resolved["transaction_id"], 1);
+    assert_eq!(resolved["reference"], "BILL-1");
+    assert_eq!(resolved["resolved_by"], "reference");
+    assert_eq!(note["warnings"], serde_json::json!([]));
+    // A zero-padded link is a reference only, and says so.
+    let output = propose("PAY-2", "01")?;
+    let proposed: Value = serde_json::from_slice(&output.stdout)?;
+    let note = &proposed["data"]["settlement_link"];
+    assert_eq!(note["targets"][0]["resolved"], Value::Null);
+    assert!(
+        note["warnings"][0]
+            .as_str()
+            .is_some_and(|warning| warning.contains("matches no transaction yet")),
+        "{note}"
+    );
+    let refused = propose("txn:9", "BILL-1")?;
+    error_code(&refused, "VALIDATION", 3)?;
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains(
+            "reference 'txn:9' starts with the reserved prefix 'txn:', which settlement links \
+             use for transaction IDs"
+        ),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert_eq!(ledger.count("txn_proposals")?, 2);
+    Ok(())
+}

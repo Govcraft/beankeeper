@@ -39,7 +39,7 @@ use crate::operation::Operation;
 use crate::output::json::Pagination;
 
 /// Stored lines of a new or already posted transaction, so callers can attribute them.
-fn posted_entries(
+pub(super) fn posted_entries(
     db: &Db,
     company: &CompanySlug,
     outcome: &super::PostingOutcome,
@@ -140,16 +140,11 @@ impl TxnRequest {
         let company = self.company().cloned();
         let data = match self {
             Self::Post(company, request) => {
-                let outcome = super::execute_posting(db, &company, &request, actor)?;
-                TxnData::Posted {
-                    status: request.0.status,
-                    entries: posted_entries(db, &company, &outcome)?,
-                    outcome,
-                }
+                super::execute_linked_posting(db, &company, &request, actor)?
             }
-            Self::Propose(company, request) => TxnData::Proposed(super::execute_proposal_posting(
-                db, &company, &request, actor,
-            )?),
+            Self::Propose(company, request) => {
+                super::execute_linked_proposal(db, &company, &request, actor)?
+            }
             Self::Proposals(company, include_rejected) => {
                 list_review_proposals(db, actor, &company, include_rejected)?
             }

@@ -410,10 +410,11 @@ impl LedgerResponse {
             Self::Summary(response) => response.render(cli),
             Self::Transaction(response) => response.render(cli, meta),
             Self::JournalImport(company, response) => {
-                if let Some(rendered) = txn_import::render_result(cli, company.as_str(), response)?
-                {
-                    println!("{rendered}");
-                }
+                let rendered = txn_import::render_result(cli, company.as_str(), response)?;
+                txn_import::print_rendered(
+                    rendered.as_deref(),
+                    &txn_import::link_note_lines(cli, response),
+                );
                 Ok(())
             }
             Self::Verify(response) => crate::commands::verify::render(response, cli),
