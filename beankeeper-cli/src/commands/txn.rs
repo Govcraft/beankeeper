@@ -480,6 +480,7 @@ fn execute_linked_posting(
     Ok(response::TxnData::Posted {
         status: request.0.status,
         settlement_link: note.filter(|_| outcome.wrote()),
+        entries: request::posted_entries(db, company, &outcome)?,
         outcome,
     })
 }

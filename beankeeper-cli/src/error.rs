@@ -6,6 +6,7 @@ use crate::db::audit::{
     receipts::ReceiptUndoError,
 };
 use crate::db::connection::WriteDenied;
+use crate::db::projects::LineSelectionError;
 use crate::db::{SchemaVersion, periods::ClosedPostingPeriod, statement::StatementDiscrepancy};
 use crate::ledger_target::LedgerTarget;
 use crate::mcp::StatementFileError;
@@ -144,6 +145,8 @@ pub enum CliError {
     ReversalBlocked(ReversalBlock),
     /// A posting line cannot be recategorized.
     RecategorizeBlocked(RecategorizeBlock),
+    /// A request did not identify exactly one posted line.
+    LineSelection(LineSelectionError),
     /// Cleared entries do not match the statement ending balance.
     StatementDiscrepancy(StatementDiscrepancy),
     /// A named statement file cannot be read from the import folder.
@@ -192,6 +195,8 @@ pub enum ErrorCode {
     DuplicateAccountName,
     /// A recategorization was refused by a ledger invariant.
     RecategorizeBlocked,
+    /// An account occurs on several lines of the selected transaction.
+    AmbiguousEntry,
     /// Cleared entries do not match the statement ending balance.
     StatementDiscrepancy,
     /// A named statement file is unavailable, missing, oversized, or unreadable.
@@ -230,6 +235,7 @@ impl ErrorCode {
             Self::FxRateMissing => "FX_RATE_MISSING",
             Self::DuplicateAccountName => "DUPLICATE_ACCOUNT_NAME",
             Self::RecategorizeBlocked => "RECATEGORIZE_BLOCKED",
+            Self::AmbiguousEntry => "AMBIGUOUS_ENTRY",
             Self::StatementDiscrepancy => "STATEMENT_DISCREPANCY",
             Self::StatementFile => "STATEMENT_FILE",
             Self::UndoUnsupported => "UNDO_UNSUPPORTED",
@@ -252,6 +258,7 @@ impl ErrorCode {
             | Self::FxRateMissing
             | Self::DuplicateAccountName
             | Self::RecategorizeBlocked
+            | Self::AmbiguousEntry
             | Self::StatementDiscrepancy
             | Self::StatementFile
             | Self::UndoOwnerOnly
@@ -293,7 +300,8 @@ impl CliError {
             Self::Validation(_)
             | Self::Bean(_)
             | Self::PeriodLocked(_)
-            | Self::ReversalBlocked(_) => ErrorCode::Validation,
+            | Self::ReversalBlocked(_)
+            | Self::LineSelection(LineSelectionError::Selector) => ErrorCode::Validation,
             Self::DuplicateAccountName(_) => ErrorCode::DuplicateAccountName,
             Self::StatementDiscrepancy(_) => ErrorCode::StatementDiscrepancy,
             Self::StatementFile(_) => ErrorCode::StatementFile,
@@ -301,8 +309,12 @@ impl CliError {
                 RecategorizeBlock::TransactionMissing
                 | RecategorizeBlock::EntryMissing
                 | RecategorizeBlock::DestinationMissing(_),
+            )
+            | Self::LineSelection(
+                LineSelectionError::TransactionMissing | LineSelectionError::EntryMissing,
             ) => ErrorCode::NotFound,
             Self::RecategorizeBlocked(_) => ErrorCode::RecategorizeBlocked,
+            Self::LineSelection(LineSelectionError::Ambiguous { .. }) => ErrorCode::AmbiguousEntry,
             Self::ReceiptUndo(ReceiptUndoError::OwnerOnly { .. }) => ErrorCode::UndoOwnerOnly,
             Self::ReceiptUndo(ReceiptUndoError::Unsupported(_)) => ErrorCode::UndoUnsupported,
             Self::ReceiptUndo(ReceiptUndoError::Ineligible { .. }) => ErrorCode::UndoIneligible,
@@ -375,6 +387,7 @@ impl fmt::Display for CliError {
             Self::PeriodLocked(e) => write!(f, "{e}"),
             Self::ReversalBlocked(e) => write!(f, "{e}"),
             Self::RecategorizeBlocked(e) => write!(f, "{e}"),
+            Self::LineSelection(e) => write!(f, "{e}"),
             Self::StatementDiscrepancy(e) => write!(f, "{e}"),
             Self::StatementFile(e) => write!(f, "{e}"),
             Self::SchemaMismatch { stored, expected } => write!(
@@ -397,6 +410,7 @@ impl std::error::Error for CliError {
             Self::PeriodLocked(e) => Some(e),
             Self::ReversalBlocked(e) => Some(e),
             Self::RecategorizeBlocked(e) => Some(e),
+            Self::LineSelection(e) => Some(e),
             Self::StatementDiscrepancy(e) => Some(e),
             Self::StatementFile(e) => Some(e),
             Self::WriteDenied { reason, .. } => Some(reason),
@@ -412,6 +426,12 @@ impl std::error::Error for CliError {
             | Self::General(_)
             | Self::Unimplemented(_) => None,
         }
+    }
+}
+
+impl From<LineSelectionError> for CliError {
+    fn from(error: LineSelectionError) -> Self {
+        Self::LineSelection(error)
     }
 }
 
