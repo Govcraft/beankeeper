@@ -1585,11 +1585,11 @@ fn a_mixed_rule_batch_takes_its_receipt_from_the_moved_line() -> TestResult {
     assert!(applied.get("no_batch_receipt").is_none(), "{applied}");
     let summary = texts(&applied["summary"]);
     assert!(
-        summary.contains("That undo reverses the moves only"),
+        summary.contains("That undo reverses the moves and nets out their project attributions"),
         "{summary}"
     );
     assert!(
-        summary.contains("not those on lines given actions only"),
+        summary.contains("on lines given actions only are not part of the batch"),
         "{summary}"
     );
     assert_eq!(ledger.count("transaction_counterparties")?, 1);
