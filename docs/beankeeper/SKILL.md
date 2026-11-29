@@ -184,6 +184,9 @@ link with the payment:
   call (`bk document allocate`). `document_aging` then ages what is still open
   by due date, per document and party, and `report` kind `aging` applies each
   allocation exactly, so both reports agree on what each document still owes.
+  One exception: after a refund recorded through payment collection,
+  `document_aging` reopens the invoice while account aging shows the refund as
+  its own open charge dated on the refund.
 - **Journal-only charges** (an invoice posted with `txn_post`): post the
   payment with `meta` `{"applies_to":"INV-102"}`, the charge's reference, or
   `"txn:<id>"` for its transaction ID. Check the result's `settlement_link`.

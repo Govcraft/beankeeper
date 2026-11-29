@@ -160,38 +160,48 @@ impl ControlMovement {
 /// payable accounts they share.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaymentDirection {
-    /// On some shared account the source settles and the target is charged.
+    /// On every shared account they move in opposite directions, the source
+    /// settles and the target is charged.
     Settles,
     /// On no shared account does the source settle the target, and on
     /// `account` the source is the charge and the target the settlement.
     Reversed { account: String },
+    /// The source settles the target on `settles` and is the charge on
+    /// `reversed`: two transactions that mirror each other, such as a
+    /// payment and its refund, where the accounts alone cannot say which
+    /// account the link is about.
+    Mixed { settles: String, reversed: String },
     /// Neither can be told (no shared account they move in opposite
     /// directions).
     Unknown,
 }
 
 /// Classify a `payment` link from `source` to `target` by their movements on
-/// receivable and payable accounts. A correct direction on any shared
-/// account wins.
+/// receivable and payable accounts. A correct direction on one shared
+/// account and a reversed one on another is [`PaymentDirection::Mixed`],
+/// which is recorded with a warning and never refused.
 #[must_use]
 pub fn payment_direction(
     source: &[ControlMovement],
     target: &[ControlMovement],
 ) -> PaymentDirection {
-    let mut reversed = None;
+    let (mut settles, mut reversed) = (None, None);
     for s in source {
         let Some(t) = target.iter().find(|t| t.account == s.account) else {
             continue;
         };
         match (s.charge_amount().signum(), t.charge_amount().signum()) {
-            (-1, 1) => return PaymentDirection::Settles,
+            (-1, 1) if settles.is_none() => settles = Some(s.account.clone()),
             (1, -1) if reversed.is_none() => reversed = Some(s.account.clone()),
             _ => {}
         }
     }
-    reversed.map_or(PaymentDirection::Unknown, |account| {
-        PaymentDirection::Reversed { account }
-    })
+    match (settles, reversed) {
+        (Some(_), None) => PaymentDirection::Settles,
+        (None, Some(account)) => PaymentDirection::Reversed { account },
+        (Some(settles), Some(reversed)) => PaymentDirection::Mixed { settles, reversed },
+        (None, None) => PaymentDirection::Unknown,
+    }
 }
 
 /// The refusal for a reversed payment link.
@@ -213,6 +223,18 @@ fn unknown_direction_warning(spec: LinkSpec) -> String {
          reconciliation apply a payment link only when its source settles and its target \
          is charged on the same account",
         spec.source_id, spec.target_id
+    )
+}
+
+/// The caution for a payment link that settles on one account and is
+/// reversed on another.
+fn mixed_direction_warning(spec: LinkSpec, settles: &str, reversed: &str) -> String {
+    format!(
+        "payment link direction differs by account: #{source} settles #{target} on account \
+         {settles} but is the charge on account {reversed}; aging on {reversed} reports this \
+         link as reversed_direction and matches #{target} oldest-first there",
+        source = spec.source_id,
+        target = spec.target_id,
     )
 }
 
@@ -271,6 +293,9 @@ impl CompanyLink<'_> {
         match payment_direction(&source, &target) {
             PaymentDirection::Settles => Ok(Vec::new()),
             PaymentDirection::Reversed { account } => Err(reversed_link_error(self.spec, &account)),
+            PaymentDirection::Mixed { settles, reversed } => Ok(vec![mixed_direction_warning(
+                self.spec, &settles, &reversed,
+            )]),
             PaymentDirection::Unknown => Ok(vec![unknown_direction_warning(self.spec)]),
         }
     }
@@ -457,13 +482,35 @@ mod tests {
     }
 
     #[test]
-    fn a_correct_direction_on_any_shared_account_wins() {
-        let source = [on("1100", false, 10), on("1200", false, -10)];
-        let target = [on("1100", false, -10), on("1200", false, 10)];
+    fn opposite_directions_on_two_shared_accounts_are_mixed() {
+        // A refund (Dr AR 1100, Cr cash 1200) linked to the payment it
+        // returns (Dr cash 1200, Cr AR 1100): it settles on cash and is the
+        // charge on receivables, so neither account can be trusted alone.
+        let refund = [on("1100", false, 10), on("1200", false, -10)];
+        let payment = [on("1100", false, -10), on("1200", false, 10)];
         assert_eq!(
-            payment_direction(&source, &target),
-            PaymentDirection::Settles
+            payment_direction(&refund, &payment),
+            PaymentDirection::Mixed {
+                settles: "1200".into(),
+                reversed: "1100".into()
+            }
         );
+    }
+
+    #[test]
+    fn the_mixed_warning_names_both_accounts_and_the_aging_outcome() -> Result<(), CliError> {
+        let spec = LinkSpec::try_from((
+            TransactionId::try_from(7)?,
+            TransactionId::try_from(3)?,
+            TxnLinkKind::Payment,
+        ))?;
+        assert_eq!(
+            mixed_direction_warning(spec, "1200", "1100"),
+            "payment link direction differs by account: #7 settles #3 on account 1200 but is \
+             the charge on account 1100; aging on 1100 reports this link as reversed_direction \
+             and matches #3 oldest-first there"
+        );
+        Ok(())
     }
 
     #[test]
