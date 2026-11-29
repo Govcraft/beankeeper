@@ -307,6 +307,18 @@ pub enum LinkSource {
     Metadata,
 }
 
+impl LinkSource {
+    /// The stable code published in JSON.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Allocation => "allocation",
+            Self::PaymentLink => "payment_link",
+            Self::Metadata => "metadata",
+        }
+    }
+}
+
 /// How a link target was resolved to a transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -324,6 +336,18 @@ pub enum LinkResolution {
 }
 
 impl LinkResolution {
+    /// The stable code published in JSON as `resolved_by`.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Reference => "reference",
+            Self::ExplicitId => "explicit_id",
+            Self::IntegerFallback => "integer_fallback",
+            Self::PaymentLink => "payment_link",
+            Self::Allocation => "allocation",
+        }
+    }
+
     /// Short phrase used in text output.
     #[must_use]
     pub const fn describe(self) -> &'static str {
@@ -1298,7 +1322,9 @@ pub enum UnmatchedReason {
 }
 
 impl UnmatchedReason {
-    pub(super) const fn code(self) -> &'static str {
+    /// The stable code published in JSON.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
         match self {
             Self::NotFound => "not_found",
             Self::NotOnAccount => "not_on_account",
@@ -6694,6 +6720,27 @@ mod tests {
             Some(d("2026-06-30"))
         );
         assert_eq!(recorded_on("not a timestamp", &chrono::Utc), None);
+    }
+
+    #[test]
+    fn link_codes_match_the_published_json() -> Result<(), serde_json::Error> {
+        for source in [
+            LinkSource::Allocation,
+            LinkSource::PaymentLink,
+            LinkSource::Metadata,
+        ] {
+            assert_eq!(serde_json::to_value(source)?, source.code());
+        }
+        for resolution in [
+            LinkResolution::Reference,
+            LinkResolution::ExplicitId,
+            LinkResolution::IntegerFallback,
+            LinkResolution::PaymentLink,
+            LinkResolution::Allocation,
+        ] {
+            assert_eq!(serde_json::to_value(resolution)?, resolution.code());
+        }
+        Ok(())
     }
 
     #[test]
