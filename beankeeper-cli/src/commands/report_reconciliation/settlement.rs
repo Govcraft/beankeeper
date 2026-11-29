@@ -11,8 +11,8 @@ use serde::{Serialize, Serializer, ser::SerializeMap};
 
 use super::{EntryQuery, EntryRow, ReconciliationReport, UnclearedEntry, minor, money, sum_money};
 use crate::commands::report_aging::{
-    self, CompanyLinks, LinkResolver as _, LinkSpec, Movement, ResolvedLink, TargetIndex,
-    UnmatchedReason,
+    self, CompanyLinks, LinkResolver as _, LinkSource, MatchLinks, Movement, PaymentLinks,
+    ResolvedLink, TargetIndex, UnmatchedReason,
 };
 use crate::db::{companies::Company, connection::ReadConn};
 use crate::error::CliError;
@@ -71,6 +71,8 @@ pub struct Settlement {
 /// One link target of a settlement and what it resolved to.
 #[derive(Debug, Clone, Serialize)]
 pub struct SettlementLink {
+    /// `payment_link` or `metadata`.
+    pub source: LinkSource,
     /// The target as written (canonical form for `txn:` ids).
     pub link: serde_json::Value,
     /// The transaction it resolved to (`null` when it names none).
@@ -181,6 +183,7 @@ fn postings(
     rows: Vec<EntryRow>,
     normal: DebitOrCredit,
     link_key: &str,
+    payment_links: &PaymentLinks,
 ) -> Result<Vec<Posting>, CliError> {
     let mut grouped: BTreeMap<TransactionId, Vec<EntryRow>> = BTreeMap::new();
     for row in rows {
@@ -211,7 +214,8 @@ fn postings(
             row.reference.clone(),
             row.amount.into(),
             report_aging::parse_link_spec(row.metadata.as_deref(), link_key),
-        )?;
+        )?
+        .with_payment_links(payment_links);
         result.push(Posting { row, movement });
     }
     result.sort_by_key(|p| {
@@ -298,10 +302,10 @@ pub(super) fn apply(
     let (all, selected) = load_postings(conn, company.slug().as_str(), &report, link_key)?;
     let index = TargetIndex::new(all.iter().map(|p| &p.movement));
     let mut links = CompanyLinks::default();
-    links.add(
+    links.add_movements(
         conn,
         company.slug().as_str(),
-        all.iter().filter_map(|p| p.movement.links()),
+        all.iter().map(|p| &p.movement),
     )?;
     let mut charges: BTreeMap<TransactionId, Charge> = all
         .iter()
@@ -416,6 +420,7 @@ fn load_postings(
         )?,
         report.normal_balance,
         link_key,
+        &PaymentLinks::load(conn, company)?,
     )?;
     Ok((all, selected))
 }
@@ -458,17 +463,13 @@ fn apply_settlements(
             reversals.insert(posting.row.transaction_id);
         }
     }
-    for (posting, amount, link_spec) in ctx
+    for (posting, amount) in ctx
         .all
         .iter()
         .filter(|p| !reversals.contains(&p.row.transaction_id))
-        .filter_map(|p| {
-            p.movement
-                .settlement()
-                .map(|(amount, links)| (p, amount, links))
-        })
+        .filter_map(|p| p.movement.settlement().map(|(amount, _)| (p, amount)))
     {
-        let settlement = match_settlement(ctx, posting, amount, link_spec, &mut linked, charges)?;
+        let settlement = match_settlement(ctx, posting, amount, &mut linked, charges)?;
         // Linked settlements follow charge selection even if their own metadata
         // lacks the filter key. Unmatched credits use their own metadata.
         if settlement
@@ -518,7 +519,6 @@ fn match_settlement(
     ctx: &MatchContext<'_>,
     posting: &Posting,
     amount: i64,
-    link_spec: &LinkSpec,
     linked: &mut BTreeMap<TransactionId, i64>,
     charges: &BTreeMap<TransactionId, Charge>,
 ) -> Result<Settlement, CliError> {
@@ -545,21 +545,35 @@ fn match_settlement(
         reasons: Vec::new(),
         links: Vec::new(),
     };
-    let targets = match link_spec {
-        LinkSpec::None => {
+    let match_links = posting.movement.match_links(links);
+    match &match_links {
+        MatchLinks::None => {
             result.reasons.push(SettlementReason::MissingLink);
             return Ok(result);
         }
-        LinkSpec::Invalid(_) => {
+        MatchLinks::Invalid(_) => {
             result
                 .reasons
                 .push(SettlementReason::Unmatched(UnmatchedReason::Invalid));
             return Ok(result);
         }
-        LinkSpec::Targets(targets) => targets,
-    };
+        MatchLinks::Payment {
+            overrides: Some(raw),
+            ..
+        } => {
+            let reason = UnmatchedReason::DisagreesWithPaymentLink;
+            result.reasons.push(SettlementReason::Unmatched(reason));
+            result.links.push(SettlementLink {
+                source: LinkSource::Metadata,
+                link: raw.clone(),
+                resolved: None,
+                reason: Some(reason),
+            });
+        }
+        MatchLinks::Metadata(_) | MatchLinks::Payment { .. } => {}
+    }
     let mut found = Vec::new();
-    for target in targets {
+    for target in match_links.targets() {
         let resolved = links.resolve(target);
         let checked = resolved.map_or(Err(UnmatchedReason::NotFound), |r| {
             index.check(r, &posting.movement)
@@ -591,6 +605,7 @@ fn match_settlement(
             }
         };
         result.links.push(SettlementLink {
+            source: target.source(),
             link: target.to_json(),
             resolved: resolved.and_then(|r| links.describe(r)),
             reason,

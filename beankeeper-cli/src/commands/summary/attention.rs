@@ -350,14 +350,15 @@ fn aged(
 ) -> Result<AttentionItem, CliError> {
     let mut count = 0_usize;
     let mut total = 0;
+    let payment_links = report_aging::PaymentLinks::load(context.conn, context.company.as_str())?;
     for account in accounts {
-        let movements = load_movements(context, account, payable)?;
+        let movements = load_movements(context, account, payable, &payment_links)?;
         // Links resolve company-wide, exactly as in `report aging`.
         let mut links = report_aging::CompanyLinks::default();
-        links.add(
+        links.add_movements(
             context.conn,
             context.company.as_str(),
-            movements.values().flatten().filter_map(Movement::links),
+            movements.values().flatten(),
         )?;
         for item in movements
             .values()
@@ -394,6 +395,7 @@ fn load_movements(
     context: &AttentionContext<'_>,
     account: &str,
     payable: bool,
+    payment_links: &report_aging::PaymentLinks,
 ) -> Result<BTreeMap<Option<String>, Vec<Movement>>, CliError> {
     let mut statement = context.conn.prepare(
         "SELECT t.id, t.date, t.description, t.reference, t.metadata,
@@ -443,7 +445,8 @@ fn load_movements(
             }
             .into(),
             report_aging::parse_link_spec(metadata.as_deref(), report_aging::DEFAULT_LINK_KEY),
-        )?;
+        )?
+        .with_payment_links(payment_links);
         movements.entry(group).or_default().push(movement);
     }
     Ok(movements)

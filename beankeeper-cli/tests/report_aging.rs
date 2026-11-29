@@ -445,7 +445,7 @@ fn group_by_metadata_including_non_json() {
     assert_eq!(
         lines[0],
         "row_type,account,counterparty,Current,1-30,31-60,61-90,90+,total_open,\
-         unapplied_credit,net"
+         unapplied_credit,net,linked_settlements,linked_amount,fifo_settlements,fifo_amount"
     );
     assert!(
         lines
@@ -457,7 +457,7 @@ fn group_by_metadata_including_non_json() {
     assert!(!lines.iter().any(|l| l.starts_with("account,")), "{csv}");
     assert_eq!(
         lines.last().copied(),
-        Some("total,,,0,14000,0,0,10000,24000,0,24000")
+        Some("total,,,0,14000,0,0,10000,24000,0,24000,0,0,1,20000")
     );
 }
 
@@ -487,7 +487,17 @@ fn json_shape() {
     assert_eq!(data["as_of"], AS_OF);
     assert_eq!(data["currency"], "USD");
     assert!(data["group_by"].is_null());
-    assert_eq!(data["basis"], "fifo-by-transaction-date");
+    // Specific identification is the default (issue #386).
+    assert_eq!(data["method"], "specific");
+    assert_eq!(data["basis"], "specific-then-fifo-by-transaction-date");
+    assert_eq!(accounts[0]["matching"], data["matching"]);
+    for basis in ["linked", "fifo"] {
+        assert!(data["matching"][basis]["settlements"].is_u64(), "{data}");
+        assert!(
+            data["matching"][basis]["amount_display"].is_string(),
+            "{data}"
+        );
+    }
 
     let buckets = data["buckets"]
         .as_array()
@@ -590,7 +600,7 @@ fn specific_short_payment_on_recent_item() {
     );
 
     // FIFO ages the oldest invoice down instead.
-    let fifo = l.aging(&["--account", "1100"]);
+    let fifo = l.aging(&["--account", "1100", "--method", "fifo"]);
     assert_eq!(fifo["data"]["method"], "fifo");
     assert!(fifo["data"]["link_key"].is_null());
     assert_eq!(
@@ -655,7 +665,15 @@ fn specific_link_by_transaction_id_and_custom_link_key() {
         items(&[("INV-101", 30_000), ("INV-102", 30_000)])
     );
 
-    // --link-key needs --method specific.
+    // Specific is the default, so --link-key alone honours the key.
+    let r = l.aging(&["--account", "1100", "--link-key", "invoice"]);
+    assert_eq!(r["data"]["method"], "specific");
+    assert_eq!(
+        open_items(&r["data"]["groups"][0]),
+        items(&[("INV-101", 40_000), ("INV-102", 20_000)])
+    );
+
+    // --link-key does not apply to --method fifo.
     let out = l.run(&[
         "--company",
         CO,
@@ -663,6 +681,8 @@ fn specific_link_by_transaction_id_and_custom_link_key() {
         "aging",
         "--account",
         "1100",
+        "--method",
+        "fifo",
         "--link-key",
         "invoice",
     ]);
@@ -803,7 +823,7 @@ fn reversal_linked_to_a_charge_cancels_it() {
     assert_ties_to_balance(&l, &r, "1100", true);
 
     // FIFO treats the credit note like a payment on the oldest invoice.
-    let r = l.aging(&["--account", "1100"]);
+    let r = l.aging(&["--account", "1100", "--method", "fifo"]);
     assert_eq!(
         open_items(&r["data"]["groups"][0]),
         items(&[("INV-101", 10_000), ("INV-102", 30_000)])
@@ -859,12 +879,12 @@ fn net_credit_account_is_obvious_in_all_formats() {
     let csv = l.aging_text("csv", &args);
     let lines: Vec<&str> = csv.lines().collect();
     assert!(
-        lines.contains(&"counterparty,1100,Globex,0,0,0,0,0,0,15000,-15000"),
+        lines.contains(&"counterparty,1100,Globex,0,0,0,0,0,0,15000,-15000,0,0,1,10000"),
         "{csv}"
     );
     assert_eq!(
         lines.last().copied(),
-        Some("total,,,0,7000,0,0,0,7000,15000,-8000")
+        Some("total,,,0,7000,0,0,0,7000,15000,-8000,0,0,1,10000")
     );
 
     let table = l.aging_text("table", &args);
@@ -931,25 +951,37 @@ fn detail_lists_open_items_in_table_csv_and_json() {
         lines[0],
         "row_type,account,counterparty,transaction_id,date,reference,description,age_days,bucket,\
          original_amount,open_amount,Current,1-30,31-60,61-90,90+,total_open,\
-         unapplied_credit,net"
+         unapplied_credit,net,linked_settlements,linked_amount,fifo_settlements,fifo_amount,applied"
+    );
+    // The unlinked PAY-1 went oldest-first to INV-101 (issue #386).
+    let pay_1 = int(&globex["open_items"][0]["applied"][0]["settlement_transaction_id"]);
+    assert_eq!(globex["open_items"][0]["applied"][0]["by"], "fifo");
+    assert_eq!(
+        int(&globex["open_items"][0]["applied"][0]["amount"]),
+        10_000
     );
     let item_101 = format!(
-        "item,1100,Globex,{id_101},2026-01-01,INV-101,INV-101,180,90+,40000,30000,,,,,30000,30000,,"
+        "item,1100,Globex,{id_101},2026-01-01,INV-101,INV-101,180,90+,40000,30000,,,,,30000,30000,,,\
+         0,0,1,10000,{pay_1}:10000:fifo"
     );
-    let item_ini =
-        format!("item,1100,Initech,{id_ini},2026-06-20,,txn,10,1-30,7000,7000,,7000,,,,7000,,");
+    let item_ini = format!(
+        "item,1100,Initech,{id_ini},2026-06-20,,txn,10,1-30,7000,7000,,7000,,,,7000,,,0,0,0,0,"
+    );
     assert_eq!(lines[1], item_101);
     assert!(lines[2].starts_with("item,1100,Globex,"), "{csv}");
     assert_eq!(
         lines[3],
-        "counterparty,1100,Globex,,,,,,,,,0,30000,0,0,30000,60000,0,60000"
+        "counterparty,1100,Globex,,,,,,,,,0,30000,0,0,30000,60000,0,60000,0,0,1,10000,"
     );
     assert_eq!(lines[4], item_ini);
     assert_eq!(
         lines[5],
-        "counterparty,1100,Initech,,,,,,,,,0,7000,0,0,0,7000,0,7000"
+        "counterparty,1100,Initech,,,,,,,,,0,7000,0,0,0,7000,0,7000,0,0,0,0,"
     );
-    assert_eq!(lines[6], "total,,,,,,,,,,,0,37000,0,0,30000,67000,0,67000");
+    assert_eq!(
+        lines[6],
+        "total,,,,,,,,,,,0,37000,0,0,30000,67000,0,67000,0,0,1,10000,"
+    );
     assert_eq!(lines.len(), 7);
 }
 
@@ -1035,7 +1067,7 @@ fn payable_specific_identification() {
     assert_eq!(unmatched_reasons(&r), Vec::<(String, String)>::new());
     assert_ties_to_balance(&l, &r, "2000", false);
 
-    let fifo = l.aging(&["--account", "2000"]);
+    let fifo = l.aging(&["--account", "2000", "--method", "fifo"]);
     assert_eq!(
         bucket_amounts(&fifo["data"]["totals"]["buckets"]),
         vec![0, 0, 8_000, 0, 12_000]
@@ -1350,16 +1382,16 @@ fn grouping_within_and_across_accounts_in_csv() {
         lines,
         [
             "row_type,account,counterparty,Current,1-30,31-60,61-90,90+,total_open,\
-             unapplied_credit,net",
-            "counterparty,1110,Globex,0,0,0,0,25000,25000,0,25000",
-            "counterparty,1110,Initech,0,0,30000,0,0,30000,0,30000",
-            "account,1110,,0,0,30000,0,25000,55000,0,55000",
+             unapplied_credit,net,linked_settlements,linked_amount,fifo_settlements,fifo_amount",
+            "counterparty,1110,Globex,0,0,0,0,25000,25000,0,25000,0,0,1,15000",
+            "counterparty,1110,Initech,0,0,30000,0,0,30000,0,30000,0,0,0,0",
+            "account,1110,,0,0,30000,0,25000,55000,0,55000,0,0,1,15000",
             // The west Globex payment predates INV-W2: it was unapplied
-            // credit until INV-W2 consumed it.
-            "counterparty,1120,Globex,0,5000,0,0,0,5000,0,5000",
-            "counterparty,1120,Initech,0,0,0,0,15000,15000,0,15000",
-            "account,1120,,0,5000,0,0,15000,20000,0,20000",
-            "total,,,0,5000,30000,0,40000,75000,0,75000",
+            // credit until INV-W2 consumed it (oldest-first, so FIFO).
+            "counterparty,1120,Globex,0,5000,0,0,0,5000,0,5000,0,0,1,3000",
+            "counterparty,1120,Initech,0,0,0,0,15000,15000,0,15000,1,10000,0,0",
+            "account,1120,,0,5000,0,0,15000,20000,0,20000,1,10000,1,3000",
+            "total,,,0,5000,30000,0,40000,75000,0,75000,1,10000,2,18000",
         ],
         "{csv}"
     );
@@ -1370,11 +1402,11 @@ fn grouping_within_and_across_accounts_in_csv() {
     assert_eq!(
         lines[1..],
         [
-            "counterparty,,Globex,0,5000,0,0,25000,30000,0,30000",
-            "counterparty,,Initech,0,0,30000,0,15000,45000,0,45000",
-            "account,1110,,0,0,30000,0,25000,55000,0,55000",
-            "account,1120,,0,5000,0,0,15000,20000,0,20000",
-            "total,,,0,5000,30000,0,40000,75000,0,75000",
+            "counterparty,,Globex,0,5000,0,0,25000,30000,0,30000,0,0,2,18000",
+            "counterparty,,Initech,0,0,30000,0,15000,45000,0,45000,1,10000,0,0",
+            "account,1110,,0,0,30000,0,25000,55000,0,55000,0,0,1,15000",
+            "account,1120,,0,5000,0,0,15000,20000,0,20000,1,10000,1,3000",
+            "total,,,0,5000,30000,0,40000,75000,0,75000,1,10000,2,18000",
         ],
         "{csv}"
     );
@@ -1469,7 +1501,14 @@ fn filter_shows_disputed_items_at_original_age_net_of_payments() {
     );
     l.post("2026-06-25", "1000", "1100", "50", Some(GLOBEX));
 
-    let fifo = l.aging(&["--account", "1100", "--filter-metadata", "status=disputed"]);
+    let fifo = l.aging(&[
+        "--account",
+        "1100",
+        "--method",
+        "fifo",
+        "--filter-metadata",
+        "status=disputed",
+    ]);
     let data = &fifo["data"];
     assert_eq!(
         data["metadata_filters"],
