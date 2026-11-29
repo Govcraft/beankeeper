@@ -528,7 +528,7 @@ fn assert_marked_original(
         .and_then(|shown| shown.remove("recategorized"))
         .ok_or("missing recategorized mark")?;
     assert_eq!(marks[0]["correction_id"], result["id"]);
-    assert_eq!(marks[0]["to_account"], "4100");
+    assert_eq!(marks[0]["to_accounts"], json!(["4100"]));
     assert_eq!(moved, *before);
     Ok(())
 }

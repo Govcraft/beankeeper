@@ -106,7 +106,8 @@ fn assert_moved(shown: &Value, to: &str, correction: &Value) -> TestResult {
         .ok_or("missing recategorized")?;
     assert_eq!(marks.len(), 1, "{shown}");
     assert_eq!(marks[0]["from_account"], "4000");
-    assert_eq!(marks[0]["to_account"], to);
+    assert_eq!(marks[0]["to_accounts"], json!([to]));
+    assert_eq!(marks[0]["split"], false);
     assert_eq!(marks[0]["correction_id"], correction["id"]);
     assert_eq!(marks[0]["receipt_id"], correction["receipt_id"]);
     assert_eq!(marks[0]["entry_id"], correction["entry_id"]);
@@ -289,5 +290,514 @@ fn net_activity_keeps_moves_that_cross_the_report_window() -> TestResult {
     assert_eq!(balance["credit_total"], 1250);
     assert_eq!(balance["net_credit_total"], 1250);
     assert_eq!(balance["net_debit_total"], 0);
+    Ok(())
+}
+
+/// Table output of a CLI command for the given credential.
+fn table_output(books: &Books, args: &[&str]) -> Result<String, Box<dyn Error>> {
+    let output = super::bk(&books.fixture.path)?
+        .arg("--passphrase-file")
+        .arg(&books.fixture.passphrase)
+        .env(
+            "BK_AGENT_TOKEN",
+            books.credential["token"]
+                .as_str()
+                .ok_or("missing credential")?,
+        )
+        .args(["--company", "acme"])
+        .args(args)
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    Ok(String::from_utf8(output.stdout)?)
+}
+
+#[test]
+fn text_filters_find_a_moved_line_through_its_original() -> TestResult {
+    let mut books = Books::new()?;
+    let [a, b, c] = books.sales;
+    let moved = recategorize(&mut books.agent, &json!({"id":a,"to_account":"4100"}))?;
+    let ma = id(&moved["id"])?;
+    let agent = &mut books.agent;
+
+    for text in [
+        json!({"meta":["invoice=one"]}),
+        json!({"description":"MCP sale"}),
+        json!({"reference":"sale-a"}),
+        json!({"metadata":"one"}),
+        json!({"description":"MCP sale","meta":["invoice=one"],"reference":"sale-a"}),
+    ] {
+        let mut destination = text.clone();
+        destination["account"] = json!("4100");
+        assert_account(agent, &destination, &[ma])?;
+        let mut source = text.clone();
+        source["account"] = json!("4000");
+        let expected: &[i64] = if text.get("reference").is_some() {
+            &[]
+        } else {
+            &[b, c]
+        };
+        assert_account(agent, &source, expected)?;
+    }
+    // The correction matches only through its own original.
+    assert_account(agent, &json!({"account":"4100","reference":"sale-b"}), &[])?;
+    assert_account(
+        agent,
+        &json!({"account":"4100","meta":["invoice=two"]}),
+        &[],
+    )?;
+    // Its own description still matches.
+    assert_account(
+        agent,
+        &json!({"account":"4100","description":"Recategorize #"}),
+        &[ma],
+    )?;
+    // Without an entry filter nothing is hidden and the original matches as stored.
+    assert_account(agent, &json!({"meta":["invoice=one"]}), &[a, b, c])?;
+    assert_account(
+        agent,
+        &json!({"account":"4100","meta":["invoice=one"],"include_recategorized":true}),
+        &[],
+    )?;
+
+    let rows = agent.success(
+        "txn_list",
+        &json!({"company":"acme","account":"4100","meta":["invoice=one"]}),
+    )?;
+    assert_eq!(rows[0]["recategorizes"], a);
+    let all = agent.success("txn_list", &json!({"company":"acme"}))?;
+    let originals: Vec<&Value> = all
+        .as_array()
+        .ok_or("missing rows")?
+        .iter()
+        .map(|row| &row["recategorizes"])
+        .collect();
+    assert_eq!(
+        originals,
+        [&Value::Null, &Value::Null, &Value::Null, &json!(a)]
+    );
+    let cli = books.cli(&[
+        "txn",
+        "list",
+        "--account",
+        "4100",
+        "--filter-metadata",
+        "invoice=one",
+    ])?;
+    assert_eq!(cli, rows);
+    let table = table_output(&books, &["txn", "list", "--account", "4100"])?;
+    assert!(
+        table.contains(&format!("Transaction {ma} recategorizes transaction {a}.")),
+        "{table}"
+    );
+    Ok(())
+}
+
+fn windowed_balance(
+    agent: &mut Client,
+    code: &str,
+    window: &Value,
+) -> Result<(Value, Value, Value, Value), Box<dyn Error>> {
+    let balance = agent.success(
+        "report",
+        &with_company(window, &json!({"kind":"balance","account":code}))?,
+    )?;
+    Ok((
+        balance["debit_total"].clone(),
+        balance["credit_total"].clone(),
+        balance["net_debit_total"].clone(),
+        balance["net_credit_total"].clone(),
+    ))
+}
+
+#[test]
+fn period_listings_follow_the_window_of_a_cross_period_move() -> TestResult {
+    let mut books = Books::new()?;
+    let [a, b, c] = books.sales;
+    let moved = recategorize(
+        &mut books.agent,
+        &json!({"id":a,"to_account":"4100","date":"2026-03-10"}),
+    )?;
+    let ma = id(&moved["id"])?;
+    let agent = &mut books.agent;
+
+    // Before the correction the sale is still in 4000, as the balance says.
+    let before = json!({"to":"2026-03-05"});
+    let mut filter = before.clone();
+    filter["account"] = json!("4000");
+    assert_account(agent, &filter, &[a, b, c])?;
+    assert_eq!(
+        windowed_balance(agent, "4000", &before)?,
+        (json!(0), json!(3750), json!(0), json!(3750))
+    );
+    filter["account"] = json!("4100");
+    assert_account(agent, &filter, &[])?;
+    assert_eq!(
+        windowed_balance(agent, "4100", &before)?,
+        (json!(0), json!(0), json!(0), json!(0))
+    );
+
+    // After the original date only the offset is in 4000, as the ledger says.
+    let after = json!({"from":"2026-03-05"});
+    let mut filter = after.clone();
+    filter["account"] = json!("4000");
+    assert_account(agent, &filter, &[ma])?;
+    assert_eq!(
+        windowed_balance(agent, "4000", &after)?,
+        (json!(1250), json!(0), json!(1250), json!(0))
+    );
+    let ledger = agent.success(
+        "report",
+        &json!({"company":"acme","kind":"ledger","account":["4000"],"from":"2026-03-05"}),
+    )?;
+    assert_eq!(
+        ledger["accounts"][0]["entries"].as_array().map(Vec::len),
+        Some(1)
+    );
+    filter["account"] = json!("4100");
+    assert_account(agent, &filter, &[ma])?;
+
+    // A window holding both sides hides the pair, and nets it out of the totals.
+    let both = json!({"from":"2026-03-01","to":"2026-03-31"});
+    let mut filter = both.clone();
+    filter["account"] = json!("4000");
+    assert_account(agent, &filter, &[b, c])?;
+    assert_eq!(
+        windowed_balance(agent, "4000", &both)?,
+        (json!(1250), json!(3750), json!(0), json!(2500))
+    );
+    filter["include_recategorized"] = json!(true);
+    assert_account(agent, &filter, &[a, b, c, ma])?;
+    // Without a window the listing is unchanged from before this fix.
+    assert_account(agent, &json!({"account":"4000"}), &[b, c])?;
+    Ok(())
+}
+
+#[test]
+fn entry_filters_without_an_account_also_follow_the_move() -> TestResult {
+    let mut books = Books::new()?;
+    let [a, b, c] = books.sales;
+    let mut tagged = posting("sale-tagged");
+    tagged["tax"] = json!(["4000=old-tax"]);
+    let t = id(&books.agent.success("txn_post", &tagged)?["id"])?;
+    let ma = id(&recategorize(&mut books.agent, &json!({"id":a,"to_account":"4100"}))?["id"])?;
+    let mt = id(&recategorize(&mut books.agent, &json!({"id":t,"to_account":"4200"}))?["id"])?;
+    let agent = &mut books.agent;
+
+    // Before the PR a credit listing returned both sales; now each moved
+    // credit is listed through its correction.
+    assert_account(agent, &json!({"direction":"credit"}), &[b, c, ma, mt])?;
+    assert_account(agent, &json!({"direction":"debit"}), &[a, b, c, t])?;
+    assert_account(
+        agent,
+        &json!({"direction":"credit","include_recategorized":true}),
+        &[a, b, c, t, ma, mt],
+    )?;
+    assert_account(agent, &json!({"tax_category":"old-tax"}), &[mt])?;
+    assert_account(
+        agent,
+        &json!({"tax_category":"old-tax","include_recategorized":true}),
+        &[t, mt],
+    )?;
+    assert_account(
+        agent,
+        &json!({"amount_eq":"12.50","direction":"credit","currency":"USD"}),
+        &[b, c, ma, mt],
+    )?;
+    assert_account(
+        agent,
+        &json!({"amount_gt":"10.00","currency":"USD"}),
+        &[a, b, c, t, ma, mt],
+    )?;
+    Ok(())
+}
+
+#[test]
+fn moves_in_another_company_do_not_change_this_listing() -> TestResult {
+    let mut books = Books::new()?;
+    let [a, b, c] = books.sales;
+    let mut owner = books.fixture.client(&books.fixture.owner)?;
+    owner.success("company_create", &json!({"slug":"beta","name":"Beta"}))?;
+    for (code, kind) in [("1000", "asset"), ("4000", "revenue"), ("4100", "revenue")] {
+        owner.success(
+            "account_create",
+            &json!({"company":"beta","code":code,"name":code,"account_type":kind}),
+        )?;
+    }
+    let mut beta_sale = posting("sale-a");
+    beta_sale["company"] = json!("beta");
+    let beta = id(&books.agent.success("txn_post", &beta_sale)?["id"])?;
+    let moved = books.agent.success(
+        "txn_recategorize",
+        &json!({"company":"beta","id":beta,"to_account":"4100"}),
+    )?;
+    let agent = &mut books.agent;
+
+    assert_account(agent, &json!({"account":"4000"}), &[a, b, c])?;
+    assert_account(agent, &json!({"account":"4100"}), &[])?;
+    assert_account(agent, &json!({"account":"4100","reference":"sale-a"}), &[])?;
+    assert_net_activity(agent, "4000", (0, 3750))?;
+    assert!(show(agent, a)?[0].get("recategorized").is_none());
+
+    let beta_list = |agent: &mut Client, account: &str| -> Result<Ids, Box<dyn Error>> {
+        ids(&agent.success(
+            "txn_list",
+            &json!({"company":"beta","account":account,"reference":"sale-a"}),
+        )?)
+    };
+    assert_eq!(beta_list(agent, "4000")?, Ids::new());
+    assert_eq!(beta_list(agent, "4100")?, vec![id(&moved["id"])?]);
+    Ok(())
+}
+
+#[test]
+fn reversing_the_correction_restores_the_listing() -> TestResult {
+    let mut books = Books::new()?;
+    let [a, b, c] = books.sales;
+    let moved = recategorize(&mut books.agent, &json!({"id":a,"to_account":"4100"}))?;
+    let ma = id(&moved["id"])?;
+    let agent = &mut books.agent;
+    let reversal = agent.success("txn_reverse", &json!({"company":"acme","id":ma}))?;
+    let r = id(&reversal["id"])?;
+
+    assert_account(agent, &json!({"account":"4000"}), &[a, b, c])?;
+    assert_account(agent, &json!({"account":"4100"}), &[])?;
+    assert_account(
+        agent,
+        &json!({"account":"4100","include_reversed":true}),
+        &[ma, r],
+    )?;
+    assert_net_activity(agent, "4000", (0, 3750))?;
+    assert_net_activity(agent, "4100", (0, 0))?;
+    assert!(show(agent, a)?[0].get("recategorized").is_none());
+    Ok(())
+}
+
+#[test]
+fn a_second_line_on_the_source_account_stays_listed() -> TestResult {
+    let mut books = Books::new()?;
+    let [a, b, c] = books.sales;
+    let agent = &mut books.agent;
+    let original = id(&agent.success(
+        "txn_post",
+        &json!({
+            "company":"acme","description":"Two lines","date":"2026-03-01","currency":"USD",
+            "reference":"two-lines",
+            "debits":[{"account":"1000","amount":"20.00"}],
+            "credits":[{"account":"4000","amount":"12.50"},{"account":"4000","amount":"7.50"}]
+        }),
+    )?["id"])?;
+    let shown = show(agent, original)?;
+    let line = |amount: i64| -> Result<Value, Box<dyn Error>> {
+        shown[0]["entries"]
+            .as_array()
+            .ok_or("missing lines")?
+            .iter()
+            .find(|line| line["amount"] == amount)
+            .map(|line| line["id"].clone())
+            .ok_or_else(|| format!("no {amount} line").into())
+    };
+    let small = recategorize(
+        agent,
+        &json!({"id":original,"entry_id":line(750)?,"to_account":"4100"}),
+    )?;
+    let ms = id(&small["id"])?;
+
+    assert_account(agent, &json!({"account":"4000"}), &[a, b, c, original])?;
+    assert_account(agent, &json!({"account":"4100"}), &[ms])?;
+    assert_net_activity(agent, "4000", (0, 5000))?;
+
+    let large = recategorize(
+        agent,
+        &json!({"id":original,"entry_id":line(1250)?,"to_account":"4200"}),
+    )?;
+    let ml = id(&large["id"])?;
+    assert_account(agent, &json!({"account":"4000"}), &[a, b, c])?;
+    assert_account(agent, &json!({"account":"4200"}), &[ml])?;
+    assert_net_activity(agent, "4000", (0, 3750))?;
+    let marks = show(agent, original)?[0]["recategorized"].clone();
+    assert_eq!(marks.as_array().map(Vec::len), Some(2), "{marks}");
+    Ok(())
+}
+
+/// Sum each account's stored debits and credits from every listed transaction.
+fn stored_totals(
+    agent: &mut Client,
+) -> Result<std::collections::BTreeMap<String, (i64, i64)>, Box<dyn Error>> {
+    let rows = agent.success(
+        "txn_list",
+        &json!({"company":"acme","limit":-1,"include_reversed":true,"include_recategorized":true}),
+    )?;
+    let mut totals = std::collections::BTreeMap::<String, (i64, i64)>::new();
+    for row in rows.as_array().ok_or("missing rows")? {
+        for line in row["entries"].as_array().ok_or("missing lines")? {
+            let account = line["account_code"].as_str().ok_or("missing account")?;
+            let amount = line["amount"].as_i64().ok_or("missing amount")?;
+            let total = totals.entry(account.to_owned()).or_default();
+            if line["direction"] == "debit" {
+                total.0 += amount;
+            } else {
+                total.1 += amount;
+            }
+        }
+    }
+    Ok(totals)
+}
+
+#[test]
+fn statements_count_every_stored_line_whatever_the_listing_hides() -> TestResult {
+    let mut books = Books::new()?;
+    let [a, b, _] = books.sales;
+    recategorize(&mut books.agent, &json!({"id":a,"to_account":"4100"}))?;
+    recategorize(&mut books.agent, &json!({"id":b,"to_account":"4200"}))?;
+    let agent = &mut books.agent;
+    let stored = stored_totals(agent)?;
+
+    let trial = agent.success("report", &json!({"company":"acme","kind":"trial-balance"}))?;
+    let reported: std::collections::BTreeMap<String, (i64, i64)> = trial["accounts"]
+        .as_array()
+        .ok_or("missing accounts")?
+        .iter()
+        .filter(|row| row["debit_total"] != 0 || row["credit_total"] != 0)
+        .map(|row| {
+            (
+                row["code"].as_str().unwrap_or_default().to_owned(),
+                (
+                    row["debit_total"].as_i64().unwrap_or_default(),
+                    row["credit_total"].as_i64().unwrap_or_default(),
+                ),
+            )
+        })
+        .collect();
+    assert_eq!(reported, stored, "{trial}");
+
+    let revenue: i64 = ["4000", "4100", "4200"]
+        .iter()
+        .filter_map(|code| stored.get(*code))
+        .map(|(debits, credits)| credits - debits)
+        .sum();
+    let income = agent.success(
+        "report",
+        &json!({"company":"acme","kind":"income-statement"}),
+    )?;
+    assert_eq!(income["net_income"], revenue, "{income}");
+    assert_eq!(revenue, 3750);
+    assert_eq!(
+        books.cli(&["report", "trial-balance"])?,
+        trial,
+        "CLI and MCP agree"
+    );
+    Ok(())
+}
+
+fn create_split_accounts(books: &Books) -> TestResult {
+    let mut owner = books.fixture.client(&books.fixture.owner)?;
+    for (code, name, kind) in [
+        ("5100", "Supplies", "expense"),
+        ("6100", "Processor fees", "expense"),
+    ] {
+        owner.success(
+            "account_create",
+            &json!({"company":"acme","code":code,"name":name,"account_type":kind}),
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_split_keeping_part_on_the_source_lists_and_nets_that_part() -> TestResult {
+    let mut books = Books::new()?;
+    create_split_accounts(&books)?;
+    let agent = &mut books.agent;
+    let order = id(&agent.success(
+        "txn_post",
+        &json!({
+            "company":"acme","description":"Office order","date":"2026-03-01","currency":"USD",
+            "reference":"office-order",
+            "debits":[{"account":"5100","amount":"100.00"}],
+            "credits":[{"account":"1000","amount":"100.00"}]
+        }),
+    )?["id"])?;
+    let split = recategorize(
+        agent,
+        &json!({"id":order,"split":[
+            {"account":"5100","amount":"60.00"},
+            {"account":"6100","amount":"40.00"}
+        ]}),
+    )?;
+    let ms = id(&split["id"])?;
+
+    assert_account(agent, &json!({"account":"5100"}), &[ms])?;
+    assert_account(agent, &json!({"account":"6100"}), &[ms])?;
+    assert_account(
+        agent,
+        &json!({"account":"5100","reference":"office-order"}),
+        &[ms],
+    )?;
+    assert_account(
+        agent,
+        &json!({"account":"5100","include_recategorized":true}),
+        &[order, ms],
+    )?;
+    assert_pages(agent, "5100", &[ms])?;
+    assert_net_activity(agent, "5100", (6000, 0))?;
+    assert_net_activity(agent, "6100", (4000, 0))?;
+    let ledger = ledger_account(agent, "5100")?;
+    assert_eq!(
+        (&ledger["total_debits"], &ledger["total_credits"]),
+        (&json!(16000), &json!(10000))
+    );
+    assert_eq!(ledger["closing_balance"], 6000);
+
+    let marks = show(agent, order)?[0]["recategorized"].clone();
+    assert_eq!(marks[0]["to_accounts"], json!(["5100", "6100"]), "{marks}");
+    assert_eq!(marks[0]["split"], true);
+    assert_eq!(marks[0]["correction_id"], ms);
+    let table = table_output(&books, &["txn", "show", &order.to_string()])?;
+    assert!(table.contains("split from 5100 into 5100, 6100"), "{table}");
+
+    books.agent.success(
+        "audit_undo",
+        &json!({"company":"acme","receipt":split["receipt_id"]}),
+    )?;
+    let agent = &mut books.agent;
+    assert_account(agent, &json!({"account":"5100"}), &[order])?;
+    assert_account(agent, &json!({"account":"6100"}), &[])?;
+    assert_net_activity(agent, "5100", (10000, 0))?;
+    Ok(())
+}
+
+#[test]
+fn a_split_off_the_source_account_drains_it() -> TestResult {
+    let mut books = Books::new()?;
+    create_split_accounts(&books)?;
+    let [a, b, c] = books.sales;
+    let agent = &mut books.agent;
+    let gross = recategorize(
+        agent,
+        &json!({"id":a,"split":[
+            {"account":"4100","amount":"13.00"},
+            {"account":"6100","amount":"-0.50"}
+        ]}),
+    )?;
+    let ma = id(&gross["id"])?;
+    assert_account(agent, &json!({"account":"4000"}), &[b, c])?;
+    assert_account(agent, &json!({"account":"4100"}), &[ma])?;
+    assert_account(agent, &json!({"account":"6100"}), &[ma])?;
+    assert_net_activity(agent, "4000", (0, 2500))?;
+    assert_net_activity(agent, "4100", (0, 1300))?;
+
+    // A split line on the source account on the opposite side is retained money.
+    let reduced = recategorize(
+        agent,
+        &json!({"id":b,"split":[
+            {"account":"4000","amount":"-0.50"},
+            {"account":"4100","amount":"13.00"}
+        ]}),
+    )?;
+    let mb = id(&reduced["id"])?;
+    assert_account(agent, &json!({"account":"4000"}), &[c, mb])?;
+    assert_account(agent, &json!({"account":"4000","direction":"debit"}), &[mb])?;
+    assert_net_activity(agent, "4000", (50, 1250))?;
+    assert_account(agent, &json!({"account":"4100"}), &[ma, mb])?;
     Ok(())
 }

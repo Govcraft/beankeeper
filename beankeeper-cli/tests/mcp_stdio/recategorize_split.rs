@@ -101,6 +101,17 @@ fn assert_split_result(result: &Value, original: &Value) {
     assert!(result["desktop_path"].is_string());
 }
 
+/// The original as shown, without the split marker that an active split adds.
+fn unmarked(agent: &mut Client, selector: &Value) -> Result<Value, Box<dyn Error>> {
+    let mut shown = agent.success("txn_show", selector)?;
+    let marks = shown[0]
+        .as_object_mut()
+        .and_then(|original| original.remove("recategorized"))
+        .ok_or("missing split marker")?;
+    assert_eq!(marks[0]["split"], true, "{marks}");
+    Ok(shown)
+}
+
 fn count(agent: &mut Client, include_reversed: bool) -> Result<Value, Box<dyn Error>> {
     agent.success(
         "txn_list",
@@ -132,7 +143,7 @@ fn split_recategorization_grosses_up_a_deposit_and_undoes_as_one_receipt() -> Te
     assert_eq!(result["skipped"], false);
     assert_split_entries(&mut agent, &result["id"])?;
     // The bank line keeps its clearing and the original keeps its statement reference.
-    assert_eq!(agent.success("txn_show", &original_selector)?, before);
+    assert_eq!(unmarked(&mut agent, &original_selector)?, before);
 
     let receipts = agent.success("audit_receipts", &json!({"company":"acme"}))?;
     let receipt = receipts["receipts"]
@@ -405,7 +416,7 @@ fn split_keeps_an_imported_statement_row_tied_to_its_bank_line() -> TestResult {
     request["split"][0]["tax_category"] = Value::Null;
     let result = agent.success("txn_recategorize", &request)?;
     assert_eq!(result["from_account"], "9000");
-    assert_eq!(agent.success("txn_show", &selector)?, cleared);
+    assert_eq!(unmarked(&mut agent, &selector)?, cleared);
 
     import()?;
     assert_eq!(
