@@ -751,3 +751,51 @@ fn a_typed_payment_link_to_a_non_charge_keeps_the_settlement_unmatched() {
     assert_eq!(row["links"][0]["reason"], "not_a_charge");
     assert_eq!(row["charge_transaction_ids"], serde_json::json!([]));
 }
+
+#[test]
+fn a_payment_link_reversed_on_the_statement_account_has_its_own_reason() {
+    let l = Ledger::new(false);
+    l.ok(&["account", "create", "1300", "1300", "--type", "asset"]);
+    l.post("P1", "100", false, "", "2026-10-01");
+    // A transfer between two receivables and its return: T settles 1200 and
+    // charges 1300; S charges 1200 and settles 1300.
+    let transfer = |reference: &str, debit: &str, credit: &str, date: &str| {
+        let text = l.ok(&[
+            "--json",
+            "txn",
+            "post",
+            "-d",
+            reference,
+            "--date",
+            date,
+            "--debit",
+            &format!("{debit}:50"),
+            "--credit",
+            &format!("{credit}:50"),
+            "--reference",
+            reference,
+        ]);
+        let json: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("post: {e}"));
+        json["data"]["id"]
+            .as_i64()
+            .unwrap_or_else(|| panic!("post id: {json}"))
+    };
+    let t = transfer("XFER-T", "1300", "1200", "2026-10-10");
+    let s = transfer("XFER-S", "1200", "1300", "2026-10-11");
+    // Correct on 1300 (S pays T), so `txn link` accepts it.
+    l.link_payment(s, t);
+    l.clear("XFER-T", "50", "S1", "2026-10-31");
+    let d = l.report("50", &[]);
+    let row = d["unmatched_settlements"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .find(|s| s["reference"] == "XFER-T")
+        .unwrap_or_else(|| panic!("XFER-T unmatched: {d}"));
+    assert_eq!(row["reasons"], serde_json::json!(["reversed_direction"]));
+    assert_eq!(row["links"][0]["source"], "payment_link");
+    assert_eq!(row["links"][0]["link"], format!("txn:{s}"));
+    assert_eq!(row["links"][0]["reason"], "reversed_direction");
+    assert_eq!(row["charge_transaction_ids"], serde_json::json!([]));
+}

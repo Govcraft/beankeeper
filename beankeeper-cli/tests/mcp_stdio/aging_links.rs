@@ -512,3 +512,116 @@ fn txn_link_refuses_a_reversed_payment_link_and_warns_when_direction_is_unknown(
     assert!(related.get("warnings").is_none(), "{related}");
     Ok(())
 }
+
+/// `(open transaction, open amount)` of every open item in an aging report.
+fn open_amounts(report: &Value) -> Vec<(i64, i64)> {
+    report["groups"][0]["open_items"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .map(|i| {
+                    (
+                        i["transaction_id"].as_i64().unwrap_or_default(),
+                        i["open_amount"].as_i64().unwrap_or_default(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn a_payment_link_counts_from_its_receipt_date_and_an_undone_link_never_counts() -> TestResult {
+    use beankeeper_cli::db::{self, Actor, Db};
+
+    let dir = tempdir()?;
+    let path = dir.path().join("undo.db");
+    let passphrase_file = dir.path().join("passphrase");
+    super::identity_ledger(&path, &passphrase_file)?;
+    let db = Db::open_existing(&path, Some(&"mcp-test-passphrase".into()))?;
+    super::Granted::<super::Admin>::with_db(&db, &Actor::new("fixture".parse()?), |grant| {
+        db::create_account(
+            grant,
+            &super::CreateAccountParams {
+                company_slug: &"acme".parse()?,
+                code: "1200",
+                name: "Receivables",
+                account_type: beankeeper::types::AccountType::Asset,
+                default_tax_category: None,
+            },
+        )
+    })?;
+    let identity = super::proposal_identity(
+        &db,
+        "bookkeeper",
+        &["ledger/read", "ledger/post", "ledger/reverse"],
+    )?;
+    let token = identity["token"].as_str().ok_or("missing credential")?;
+    let mut client = super::identity_client(&path, &passphrase_file, Some(token), false)?;
+
+    let old = id(&client.success("txn_post", &charge("INV-1", "400.00", "2026-01-01"))?)?;
+    let recent = id(&client.success("txn_post", &charge("INV-2", "300.00", "2026-05-01"))?)?;
+    let mut paid = payment("PAY-1", "100.00", "2026-06-01", "");
+    paid.as_object_mut().map(|fields| fields.remove("meta"));
+    let pay = id(&client.success("txn_post", &paid)?)?;
+    // Recorded today, after the 2026-06-30 period end.
+    let link = client.success(
+        "txn_link",
+        &json!({"company":"acme", "source_id":pay, "target_id":recent, "kind":"payment"}),
+    )?;
+    let aging = |client: &mut Client, as_of: &str| {
+        client.success(
+            "report",
+            &json!({"company":"acme", "kind":"aging", "account":["1200"], "as_of":as_of}),
+        )
+    };
+
+    let past = aging(&mut client, "2026-06-30")?;
+    assert_eq!(past["unmatched_links"][0]["reason"], "link_after_as_of");
+    assert_eq!(past["unmatched_links"][0]["source"], "payment_link");
+    assert_eq!(past["unmatched_links"][0]["fallback"], "fifo");
+    assert_eq!(past["unmatched_links"][0]["link"], format!("txn:{recent}"));
+    assert_eq!(open_amounts(&past), vec![(old, 30_000), (recent, 30_000)]);
+    let later = aging(&mut client, "2099-12-31")?;
+    assert_eq!(later["unmatched_links"], json!([]));
+    assert_eq!(open_amounts(&later), vec![(old, 40_000), (recent, 20_000)]);
+
+    // Undone, the link counts at no date.
+    let undo = client.success(
+        "audit_undo",
+        &json!({"company":"acme", "receipt":link["receipt"]}),
+    )?;
+    assert_eq!(undo["kind"], "transaction_link_undone");
+    for as_of in ["2026-06-30", "2099-12-31"] {
+        let report = aging(&mut client, as_of)?;
+        assert_eq!(report["unmatched_links"], json!([]), "{as_of}");
+        assert_eq!(
+            open_amounts(&report),
+            vec![(old, 30_000), (recent, 30_000)],
+            "{as_of}"
+        );
+        assert_eq!(report["matching"]["fifo"]["amount"], 10_000, "{as_of}");
+        assert_eq!(report["matching"]["linked"]["amount"], 0, "{as_of}");
+    }
+    // The CLI agrees.
+    let cli = bk(&path)?
+        .arg("--passphrase-file")
+        .arg(&passphrase_file)
+        .env("BK_AGENT_TOKEN", token)
+        .args([
+            "--json",
+            "--company",
+            "acme",
+            "report",
+            "aging",
+            "--account",
+            "1200",
+        ])
+        .args(["--as-of", "2099-12-31"])
+        .assert()
+        .success();
+    let cli: Value = serde_json::from_slice(&cli.get_output().stdout)?;
+    assert_eq!(cli["data"], aging(&mut client, "2099-12-31")?);
+    Ok(())
+}
