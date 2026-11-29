@@ -8,12 +8,13 @@ releases use `beankeeper-cli-vX.Y.Z`; library releases have independent versions
 
 ### Added
 
-- Link a payment to a transaction ID unambiguously with `"applies_to":"txn:122"`. Posting, proposal and import results report in `settlement_link` what an `applies_to` value resolves to now, with warnings, and never reject the write. ([#387](https://github.com/Govcraft/beankeeper/issues/387))
+- Link a payment to a transaction ID unambiguously with `"applies_to":"txn:122"`. Posting, proposal and import results report in `settlement_link` what an `applies_to` value resolves to now, with warnings, and never reject the write. A dry-run import names a target in the same batch by its row and reference, a credential that may post but not read transactions sees only how each target resolved, and table output writes the notes to stderr. ([#387](https://github.com/Govcraft/beankeeper/issues/387))
 - Let a local agent preview or import a statement by naming a file saved in the `imports` folder beside the ledger, instead of pasting its contents. Links, paths and remote connections are refused with a typed `STATEMENT_FILE` error, previews report `row_count`, and `bk setup statement-import` accepts a file path. ([#379](https://github.com/Govcraft/beankeeper/issues/379))
 
 ### Changed
 
 - Aging and settlement reconciliation name the transaction each link resolved to and how (`reference`, `explicit_id` or `integer_fallback`). A digits-only link now matches a reference anywhere in the company before falling back to a transaction ID. ([#387](https://github.com/Govcraft/beankeeper/issues/387))
+- Reserve the `txn:` reference prefix. Posting, proposing, JSON and CSV imports, statement imports and their MCP tools reject a new transaction reference that starts with `txn:` in any case, so a `txn:<id>` link cannot collide with a reference created from this release on. Existing references are unchanged, and a stored reference that equals a link string exactly still wins over the transaction ID. ([#387](https://github.com/Govcraft/beankeeper/issues/387))
 
 ### Fixed
 
@@ -21,6 +22,7 @@ releases use `beankeeper-cli-vX.Y.Z`; library releases have independent versions
 - Stop marking the optional MCP `txn_list` `direction` filter as required. (#382)
 - Describe the MCP `txn_list` `limit` bounds and default instead of storage-engine behavior. (#382)
 - Aging, settlement reconciliation and summary attention no longer read a `#`-prefixed link such as `"#122"` as a transaction ID; it is only a reference. ([#387](https://github.com/Govcraft/beankeeper/issues/387))
+- A zero-padded link such as `"0122"` is only a reference and never falls back to a transaction ID. ([#387](https://github.com/Govcraft/beankeeper/issues/387))
 
 ## [0.43.0] - 2026-11-28
 

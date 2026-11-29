@@ -612,6 +612,45 @@ mod tests {
     }
 
     #[test]
+    fn aged_attention_reads_links_by_the_explicit_rules() -> TestResult {
+        // Transaction 2 is the recent invoice INV-2. Only `txn:2` names it:
+        // `#2` and the zero-padded `02` are references that match nothing, so
+        // the payment goes FIFO to the old invoice and leaves 20.00 aged.
+        for (link, aged_total) in [("#2", 2000), ("02", 2000), ("txn:2", 10000)] {
+            let db = setup()?;
+            post(
+                &db,
+                "2024-01-01",
+                ("1100", "4000"),
+                10000,
+                Some("INV-1"),
+                None,
+            )?;
+            post(
+                &db,
+                "2024-01-25",
+                ("1100", "4000"),
+                8000,
+                Some("INV-2"),
+                None,
+            )?;
+            let metadata = serde_json::json!({ "applies_to": link }).to_string();
+            post(
+                &db,
+                "2024-02-01",
+                ("1000", "1100"),
+                8000,
+                None,
+                Some(&metadata),
+            )?;
+            let facts = attention(&db, "2024-02-01")?;
+            assert_eq!(facts["aged_receivables"]["count"], 1, "{link}");
+            assert_eq!(facts["aged_receivables"]["total"], aged_total, "{link}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn unreconciled_includes_cleared_items_until_reconciliation_date() -> TestResult {
         let db = setup()?;
         let id = post(&db, "2024-01-01", ("1000", "4000"), 10000, None, None)?;

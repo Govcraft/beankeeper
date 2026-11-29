@@ -27,22 +27,27 @@
 //! target resolves against every posted transaction in the company
 //! ([`find_link_target`], [`LinkTarget::resolve_with`]):
 //!
-//! - `"txn:<id>"` (prefix in any case, a positive integer without sign or
-//!   leading zeros) or a JSON positive integer is a transaction id
-//!   ([`LinkResolution::ExplicitId`]). A malformed `txn:` string is invalid,
-//!   never a reference.
-//! - Any other string is a reference ([`LinkResolution::Reference`]),
-//!   including `#`-prefixed strings such as `"#122"`.
-//! - Only when no transaction in the company has that reference and the string
-//!   is all ASCII digits (`"122"`) is it used as a transaction id
-//!   ([`LinkResolution::IntegerFallback`]). Prefer `txn:<id>` or the charge's
-//!   reference: invoice numbers look exactly like this fallback.
+//! - A string resolves first to the transaction whose reference equals it
+//!   exactly ([`LinkResolution::Reference`]), including `#`-prefixed strings
+//!   such as `"#122"`.
+//! - Otherwise `"txn:<id>"` (prefix in any case, a positive integer without
+//!   sign or leading zeros) or a JSON positive integer is a transaction id
+//!   ([`LinkResolution::ExplicitId`]). New references may not start with
+//!   `txn:` ([`super::reference::check_new`]), so only a reference stored
+//!   before that rule can take precedence. Any other `txn:` string that
+//!   matches no reference is invalid ([`LinkTarget::Reserved`]).
+//! - Otherwise a canonical positive integer string (`"122"`, never `"0122"`)
+//!   is used as a transaction id ([`LinkResolution::IntegerFallback`]).
+//!   Prefer `txn:<id>` or the charge's reference: invoice numbers look
+//!   exactly like this fallback.
 //!
 //! Every unmatched link names the transaction it resolved to, if any, with
 //! how it was resolved ([`ResolvedLink`]). Writing the `applies_to` key
 //! (posting or import) reports what the value resolves to now ([`LinkNote`]),
-//! without rejecting the write. Settlement-mode reconciliation and the
-//! summary's aged-balance attention items use the same rules.
+//! without rejecting the write; a dry-run import names a row of its own batch
+//! by position and reference, and a caller without read access sees only how
+//! each target resolved. Settlement-mode reconciliation and the summary's
+//! aged-balance attention items use the same rules.
 //!
 //! A settlement larger than the open charges becomes an *unapplied credit*,
 //! which is consumed by later charges before they open. Credit-side entries
@@ -237,21 +242,29 @@ impl MatchMethod {
 
 /// Prefix of the explicit transaction-ID form of a link string, `txn:<id>`.
 ///
-/// The prefix is matched without regard to ASCII case. A string with this
-/// prefix is never a reference: it is an id, or an invalid link.
-pub const EXPLICIT_ID_PREFIX: &str = "txn:";
+/// The prefix is matched without regard to ASCII case and is reserved: new
+/// transaction references may not start with it
+/// ([`super::reference::RESERVED_PREFIX`]). A reference stored before it was
+/// reserved still wins when it equals the link string exactly.
+pub const EXPLICIT_ID_PREFIX: &str = super::reference::RESERVED_PREFIX;
 
 /// A reference from a settlement to the charge it pays.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum LinkTarget {
     /// The charge's `reference`, given as any other string. Only when no
-    /// transaction in the company has this reference and the string is all
-    /// ASCII digits is it used as a transaction id (an *integer fallback*).
+    /// transaction in the company has this reference and the string is a
+    /// canonical positive integer (no sign or leading zeros) is it used as a
+    /// transaction id (an *integer fallback*).
     Reference(String),
     /// The charge's transaction id, given as a JSON integer.
     TransactionId(TransactionId),
-    /// The charge's transaction id, given as a `txn:<id>` string.
-    ExplicitId(TransactionId),
+    /// The charge's transaction id, given as a canonical `txn:<id>` string
+    /// (`raw`, trimmed). A stored reference equal to `raw` wins.
+    ExplicitId { raw: String, id: TransactionId },
+    /// A string with the reserved `txn:` prefix that is not a canonical id.
+    /// It resolves only to a stored reference equal to it, and is otherwise
+    /// an invalid link.
+    Reserved(String),
 }
 
 /// How a link target was resolved to a transaction.
@@ -286,39 +299,63 @@ pub struct ResolvedTarget {
 }
 
 impl LinkTarget {
-    /// The link as it appears in metadata (string or number); `txn:` ids are
-    /// shown in their canonical lowercase form.
+    /// The link as it appears in metadata (string or number), trimmed.
     #[must_use]
     pub fn to_json(&self) -> Value {
         match self {
-            Self::Reference(s) => Value::String(s.clone()),
+            Self::Reference(s) | Self::ExplicitId { raw: s, .. } | Self::Reserved(s) => {
+                Value::String(s.clone())
+            }
             Self::TransactionId(id) => Value::from(id.get()),
-            Self::ExplicitId(id) => Value::String(format!("{EXPLICIT_ID_PREFIX}{id}")),
         }
     }
 
-    /// Parse one string link value. `None` for an empty string or a `txn:`
-    /// string that is not followed by a positive integer without sign or
-    /// leading zeros.
+    /// Parse one string link value (`None` for an empty string).
+    ///
+    /// A string with the `txn:` prefix (any ASCII case) followed by a
+    /// positive integer without sign or leading zeros is an explicit id; any
+    /// other `txn:` string is [`LinkTarget::Reserved`]. Everything else is a
+    /// reference.
     #[must_use]
     pub fn parse_str(raw: &str) -> Option<Self> {
         let value = raw.trim();
         if value.is_empty() {
             return None;
         }
-        match value.get(..EXPLICIT_ID_PREFIX.len()) {
-            Some(prefix) if prefix.eq_ignore_ascii_case(EXPLICIT_ID_PREFIX) => {
-                canonical_id(&value[EXPLICIT_ID_PREFIX.len()..]).map(Self::ExplicitId)
+        let target = if super::reference::is_reserved(value) {
+            match canonical_id(&value[EXPLICIT_ID_PREFIX.len()..]) {
+                Some(id) => Self::ExplicitId {
+                    raw: value.to_string(),
+                    id,
+                },
+                None => Self::Reserved(value.to_string()),
             }
-            _ => Some(Self::Reference(value.to_string())),
+        } else {
+            Self::Reference(value.to_string())
+        };
+        Some(target)
+    }
+
+    /// Why a target that names no transaction is not honoured: a reserved
+    /// `txn:` string that is not a canonical id is [`UnmatchedReason::Invalid`],
+    /// anything else [`UnmatchedReason::NotFound`].
+    #[must_use]
+    pub const fn unresolved_reason(&self) -> UnmatchedReason {
+        match self {
+            Self::Reserved(_) => UnmatchedReason::Invalid,
+            Self::Reference(_) | Self::TransactionId(_) | Self::ExplicitId { .. } => {
+                UnmatchedReason::NotFound
+            }
         }
     }
 
     /// Apply the resolution rule using the given lookups.
     ///
-    /// An explicit id resolves when that transaction exists. A reference
-    /// string resolves to the transaction with that reference; only if there
-    /// is none and the string is all ASCII digits is it tried as an id.
+    /// A string resolves first to the transaction whose reference equals it
+    /// exactly. Otherwise a canonical `txn:<id>` (or a JSON integer) resolves
+    /// when that transaction exists, and a canonical positive integer string
+    /// is tried as an id (integer fallback). A JSON integer is never looked
+    /// up as a reference.
     ///
     /// # Errors
     ///
@@ -332,36 +369,34 @@ impl LinkTarget {
             transaction_id: id,
             resolution,
         };
-        match self {
-            Self::TransactionId(id) | Self::ExplicitId(id) => {
-                Ok(exists(*id)?.then(|| found(*id, LinkResolution::ExplicitId)))
+        let (reference, by_id) = match self {
+            Self::TransactionId(id) => {
+                return Ok(exists(*id)?.then(|| found(*id, LinkResolution::ExplicitId)));
             }
-            Self::Reference(reference) => {
-                if let Some(id) = by_reference(reference)? {
-                    return Ok(Some(found(id, LinkResolution::Reference)));
-                }
-                match integer_fallback(reference) {
-                    Some(id) => Ok(exists(id)?.then(|| found(id, LinkResolution::IntegerFallback))),
-                    None => Ok(None),
-                }
-            }
+            Self::ExplicitId { raw, id } => (raw, Some((*id, LinkResolution::ExplicitId))),
+            Self::Reserved(raw) => (raw, None),
+            Self::Reference(reference) => (
+                reference,
+                canonical_id(reference).map(|id| (id, LinkResolution::IntegerFallback)),
+            ),
+        };
+        if let Some(id) = by_reference(reference)? {
+            return Ok(Some(found(id, LinkResolution::Reference)));
+        }
+        match by_id {
+            Some((id, resolution)) => Ok(exists(id)?.then(|| found(id, resolution))),
+            None => Ok(None),
         }
     }
 }
 
-/// A positive id written without sign, leading zeros or other characters.
+/// A positive id written without sign, leading zeros or other characters,
+/// that fits the transaction id type.
 fn canonical_id(digits: &str) -> Option<TransactionId> {
     let canonical = !digits.is_empty()
         && !digits.starts_with('0')
         && digits.bytes().all(|b| b.is_ascii_digit());
     canonical.then(|| digits.parse().ok()).flatten()
-}
-
-/// The id a digits-only reference string falls back to.
-fn integer_fallback(reference: &str) -> Option<TransactionId> {
-    (!reference.is_empty() && reference.bytes().all(|b| b.is_ascii_digit()))
-        .then(|| reference.parse().ok())
-        .flatten()
 }
 
 /// Resolves link targets to transactions.
@@ -797,7 +832,7 @@ impl<'a> Matcher<'a> {
                 Some(resolver) => resolver.resolve(target),
                 None => index.resolve(target),
             };
-            let found = resolved.map_or(Err(UnmatchedReason::NotFound), |r| index.check(r, m));
+            let found = resolved.map_or(Err(target.unresolved_reason()), |r| index.check(r, m));
             let reason = match found {
                 Err(reason) => Some(reason),
                 Ok(t) => {
@@ -1774,13 +1809,195 @@ pub struct LinkNote {
     pub targets: Vec<LinkNoteTarget>,
     /// Problems a later report would show, in plain words.
     pub warnings: Vec<String>,
+    /// The caller may not read transactions, so the resolved transactions'
+    /// references, dates and amounts are left out ([`LinkNote::withhold_details`]).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub details_withheld: bool,
+    /// The value is not a valid link specification at all.
+    #[serde(skip)]
+    invalid: bool,
 }
 
 /// One target of a [`LinkNote`].
 #[derive(Debug, Clone, Serialize)]
 pub struct LinkNoteTarget {
     pub link: Value,
-    pub resolved: Option<ResolvedLink>,
+    pub resolved: Option<NoteResolution>,
+    #[serde(skip)]
+    target: LinkTarget,
+}
+
+/// What a [`LinkNote`] reports about the transaction one target resolves to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoteResolution {
+    /// A posted transaction, with its reference, date and amount.
+    Posted(ResolvedLink),
+    /// A row of the same uncommitted dry-run batch: its 1-based position and
+    /// reference. It has no transaction id, because none is kept.
+    BatchRow {
+        resolution: LinkResolution,
+        row: usize,
+        reference: String,
+    },
+    /// Details withheld from a caller without read access: how the target
+    /// resolved, and the transaction id only when the caller wrote it
+    /// (an explicit id or an integer fallback).
+    Withheld {
+        resolution: LinkResolution,
+        transaction_id: Option<TransactionId>,
+    },
+}
+
+impl NoteResolution {
+    /// How the target resolved.
+    #[must_use]
+    pub const fn resolution(&self) -> LinkResolution {
+        match self {
+            Self::Posted(r) => r.resolution,
+            Self::BatchRow { resolution, .. } | Self::Withheld { resolution, .. } => *resolution,
+        }
+    }
+
+    /// The transaction id this note may show, if any.
+    #[must_use]
+    pub const fn transaction_id(&self) -> Option<TransactionId> {
+        match self {
+            Self::Posted(r) => Some(r.transaction.transaction_id),
+            Self::BatchRow { .. } => None,
+            Self::Withheld { transaction_id, .. } => *transaction_id,
+        }
+    }
+
+    /// One-line description for text output.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Posted(r) => r.describe(),
+            Self::BatchRow {
+                resolution,
+                row,
+                reference,
+            } => format!(
+                "row {row} of this dry-run batch ({}; reference {reference}, not posted)",
+                resolution.describe()
+            ),
+            Self::Withheld {
+                resolution,
+                transaction_id,
+            } => {
+                let subject = transaction_id.map_or_else(
+                    || "a posted transaction".to_string(),
+                    |id| format!("transaction #{id}"),
+                );
+                format!(
+                    "{subject} ({}; details need read access)",
+                    resolution.describe()
+                )
+            }
+        }
+    }
+
+    /// The same resolution without details the caller did not write.
+    fn withheld(self) -> Self {
+        match self {
+            Self::Posted(r) => Self::Withheld {
+                resolution: r.resolution,
+                transaction_id: (r.resolution != LinkResolution::Reference)
+                    .then_some(r.transaction.transaction_id),
+            },
+            other @ (Self::BatchRow { .. } | Self::Withheld { .. }) => other,
+        }
+    }
+}
+
+impl Serialize for NoteResolution {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap as _;
+        match self {
+            Self::Posted(r) => r.serialize(serializer),
+            Self::BatchRow {
+                resolution,
+                row,
+                reference,
+            } => {
+                let mut map = serializer.serialize_map(Some(3))?;
+                map.serialize_entry("batch_row", row)?;
+                map.serialize_entry("reference", reference)?;
+                map.serialize_entry("resolved_by", resolution)?;
+                map.end()
+            }
+            Self::Withheld {
+                resolution,
+                transaction_id,
+            } => {
+                let mut map = serializer.serialize_map(None)?;
+                if let Some(id) = transaction_id {
+                    map.serialize_entry("transaction_id", id)?;
+                }
+                map.serialize_entry("resolved_by", resolution)?;
+                map.end()
+            }
+        }
+    }
+}
+
+/// The plain-words warnings a [`LinkNote`] carries for its targets.
+fn link_warnings(value: &Value, invalid: bool, targets: &[LinkNoteTarget]) -> Vec<String> {
+    let invalid_warning = |shown: &Value| {
+        format!(
+            "{DEFAULT_LINK_KEY} {shown} is invalid: {}; aging and settlement reports ignore it",
+            UnmatchedReason::Invalid.describe()
+        )
+    };
+    let mut warnings = Vec::new();
+    if invalid {
+        warnings.push(invalid_warning(value));
+    }
+    for t in targets {
+        let link = &t.link;
+        let Some(resolved) = &t.resolved else {
+            warnings.push(match &t.target {
+                LinkTarget::Reserved(_) => invalid_warning(link),
+                LinkTarget::Reference(_) => format!(
+                    "{DEFAULT_LINK_KEY} {link} matches no transaction yet; reports show \
+                     not_found until a transaction with that reference is posted"
+                ),
+                LinkTarget::TransactionId(_) | LinkTarget::ExplicitId { .. } => format!(
+                    "{DEFAULT_LINK_KEY} {link} names no transaction; reports show not_found"
+                ),
+            });
+            continue;
+        };
+        match (resolved, resolved.resolution()) {
+            (NoteResolution::BatchRow { row, reference, .. }, LinkResolution::IntegerFallback) => {
+                warnings.push(format!(
+                    "{DEFAULT_LINK_KEY} {link} matches no reference, so it was read as a \
+                     transaction ID (integer fallback) that in this dry run belongs to row \
+                     {row} (reference {reference}); write that row's reference \
+                     \"{reference}\" to link it"
+                ));
+            }
+            (NoteResolution::BatchRow { row, reference, .. }, LinkResolution::ExplicitId) => {
+                warnings.push(format!(
+                    "{DEFAULT_LINK_KEY} {link} names a transaction that exists only in this dry \
+                     run (row {row}, reference {reference}); the imported row may get another \
+                     ID, so write its reference \"{reference}\" to link it"
+                ));
+            }
+            (r, LinkResolution::IntegerFallback) => {
+                if let Some(id) = r.transaction_id() {
+                    warnings.push(format!(
+                        "{DEFAULT_LINK_KEY} {link} matches no reference, so it was read as \
+                         transaction ID {id} (integer fallback); write \
+                         \"{EXPLICIT_ID_PREFIX}{id}\" to link that transaction, or the \
+                         charge's reference to link the charge"
+                    ));
+                }
+            }
+            (_, LinkResolution::Reference | LinkResolution::ExplicitId) => {}
+        }
+    }
+    warnings
 }
 
 impl LinkNote {
@@ -1809,50 +2026,77 @@ impl LinkNote {
     }
 
     fn new(value: Value, spec: &LinkSpec, links: &CompanyLinks) -> Self {
-        let mut warnings = Vec::new();
-        if let LinkSpec::Invalid(_) = spec {
-            warnings.push(format!(
-                "{DEFAULT_LINK_KEY} {value} is invalid: {}; aging and settlement reports \
-                 ignore it",
-                UnmatchedReason::Invalid.describe()
-            ));
-        }
         let targets = spec
             .targets()
             .iter()
-            .map(|target| {
-                let link = target.to_json();
-                let resolved = links.describe_target(target);
-                match (&resolved, target) {
-                    (None, LinkTarget::Reference(_)) => warnings.push(format!(
-                        "{DEFAULT_LINK_KEY} {link} matches no transaction yet; reports show \
-                         not_found until a transaction with that reference is posted"
-                    )),
-                    (None, LinkTarget::TransactionId(_) | LinkTarget::ExplicitId(_)) => warnings
-                        .push(format!(
-                            "{DEFAULT_LINK_KEY} {link} names no transaction; reports show \
-                             not_found"
-                        )),
-                    (Some(r), _) if r.resolution == LinkResolution::IntegerFallback => {
-                        let id = r.transaction.transaction_id;
-                        warnings.push(format!(
-                            "{DEFAULT_LINK_KEY} {link} matches no reference, so it was read as \
-                             transaction ID {id} (integer fallback); write \
-                             \"{EXPLICIT_ID_PREFIX}{id}\" to link that transaction, or the \
-                             charge's reference to link the charge"
-                        ));
-                    }
-                    (Some(_), _) => {}
-                }
-                LinkNoteTarget { link, resolved }
+            .map(|target| LinkNoteTarget {
+                link: target.to_json(),
+                resolved: links.describe_target(target).map(NoteResolution::Posted),
+                target: target.clone(),
             })
             .collect();
         Self {
             key: DEFAULT_LINK_KEY,
             value,
             targets,
-            warnings,
+            warnings: Vec::new(),
+            details_withheld: false,
+            invalid: matches!(spec, LinkSpec::Invalid(_)),
         }
+        .with_warnings()
+    }
+
+    fn with_warnings(mut self) -> Self {
+        self.warnings = link_warnings(&self.value, self.invalid, &self.targets);
+        self
+    }
+
+    /// Report targets that resolve to a row of the same uncommitted dry-run
+    /// batch as that row (1-based position and reference), without the
+    /// transaction id the rolled-back row had.
+    #[must_use]
+    pub fn within_batch(mut self, rows: &HashMap<TransactionId, (usize, String)>) -> Self {
+        for t in &mut self.targets {
+            if let Some(NoteResolution::Posted(r)) = &t.resolved
+                && let Some((row, reference)) = rows.get(&r.transaction.transaction_id)
+            {
+                t.resolved = Some(NoteResolution::BatchRow {
+                    resolution: r.resolution,
+                    row: *row,
+                    reference: reference.clone(),
+                });
+            }
+        }
+        self.with_warnings()
+    }
+
+    /// Leave out what the caller did not write and may not read: the
+    /// resolved transactions' references, dates and amounts, and the id of a
+    /// transaction found by reference. Whether and how each target resolved
+    /// stays.
+    #[must_use]
+    pub fn withhold_details(mut self) -> Self {
+        for t in &mut self.targets {
+            t.resolved = t.resolved.take().map(NoteResolution::withheld);
+        }
+        self.details_withheld = true;
+        self.with_warnings()
+    }
+
+    /// The note as `actor` may see it: in full when it may read transactions,
+    /// otherwise with details withheld.
+    ///
+    /// # Errors
+    ///
+    /// Returns database errors from the authorization check.
+    pub fn for_reader(self, conn: ReadConn<'_>, actor: &db::Actor) -> Result<Self, CliError> {
+        Ok(
+            if crate::identity::may_perform(conn, actor, Operation::TxnShow)? {
+                self
+            } else {
+                self.withhold_details()
+            },
+        )
     }
 
     /// Text lines for CLI output: one per target, then the warnings.
@@ -3313,6 +3557,13 @@ mod tests {
         movement_with_links(id, date, amount, LinkSpec::Targets(targets))
     }
 
+    fn explicit(raw: &str) -> Result<LinkTarget, CliError> {
+        match LinkTarget::parse_str(raw) {
+            Some(target @ LinkTarget::ExplicitId { .. }) => Ok(target),
+            other => Err(CliError::Validation(format!("{raw:?} parsed as {other:?}"))),
+        }
+    }
+
     fn by_ref(r: &str) -> LinkTarget {
         LinkTarget::Reference(r.to_string())
     }
@@ -3723,12 +3974,7 @@ mod tests {
                 -100,
                 vec![LinkTarget::TransactionId(crate::db::ids::fixture_id(2)?)],
             )?,
-            linked(
-                5,
-                "2026-03-02",
-                -40,
-                vec![LinkTarget::ExplicitId(crate::db::ids::fixture_id(3)?)],
-            )?,
+            linked(5, "2026-03-02", -40, vec![explicit("txn:3")?])?,
             linked(6, "2026-03-03", -10, vec![by_ref("3")])?,
         ]);
         assert_eq!(open_of(&r), vec![(1, 100), (3, 50)]);
@@ -3793,32 +4039,139 @@ mod tests {
         assert_eq!(resolve(&by_ref("8")), None);
         // `#` never means an id.
         assert_eq!(resolve(&by_ref("#7")), None);
-        // Explicit ids skip references entirely.
-        for target in [
-            LinkTarget::ExplicitId(id(122)?),
-            LinkTarget::TransactionId(id(122)?),
-        ] {
+        // Explicit ids name a transaction when no reference equals the string.
+        for target in [explicit("txn:122")?, LinkTarget::TransactionId(id(122)?)] {
             assert_eq!(resolve(&target), found(122, LinkResolution::ExplicitId)?);
         }
-        assert_eq!(resolve(&LinkTarget::ExplicitId(id(8)?)), None);
+        assert_eq!(resolve(&explicit("txn:8")?), None);
+        Ok(())
+    }
+
+    #[test]
+    fn integer_fallback_requires_a_canonical_positive_integer() -> Result<(), CliError> {
+        let id = crate::db::ids::fixture_id;
+        let known = [id(7)?, id(122)?];
+        let resolve = |target: &LinkTarget| -> Option<ResolvedTarget> {
+            let r: Result<_, std::convert::Infallible> =
+                target.resolve_with(|_| Ok(None), |tid| Ok(known.contains(&tid)));
+            r.unwrap_or_else(|never| match never {})
+        };
+        assert_eq!(
+            resolve(&by_ref("122")),
+            Some(ResolvedTarget {
+                transaction_id: id(122)?,
+                resolution: LinkResolution::IntegerFallback,
+            })
+        );
+        // A zero-padded or signed number is an invoice number, never an id.
+        for raw in ["0122", "07", "0", "+7", "-7", "00", "99999999999999999999"] {
+            assert_eq!(resolve(&by_ref(raw)), None, "{raw:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_stored_txn_reference_wins_over_the_explicit_id() -> Result<(), CliError> {
+        // References stored before `txn:` was reserved: "txn:122" names
+        // transaction 5 and "TXN:INV-5" names transaction 9.
+        let id = crate::db::ids::fixture_id;
+        let refs: HashMap<&str, TransactionId> =
+            [("txn:122", id(5)?), ("TXN:INV-5", id(9)?)].into();
+        let known = [id(5)?, id(9)?, id(122)?, id(123)?];
+        let resolve = |target: &LinkTarget| -> Option<ResolvedTarget> {
+            let r: Result<_, std::convert::Infallible> = target.resolve_with(
+                |reference| Ok(refs.get(reference).copied()),
+                |tid| Ok(known.contains(&tid)),
+            );
+            r.unwrap_or_else(|never| match never {})
+        };
+        let found = |n, resolution| -> Result<Option<ResolvedTarget>, CliError> {
+            Ok(Some(ResolvedTarget {
+                transaction_id: id(n)?,
+                resolution,
+            }))
+        };
+        assert_eq!(
+            resolve(&explicit("txn:122")?),
+            found(5, LinkResolution::Reference)?
+        );
+        // The reference must equal the link string exactly.
+        assert_eq!(
+            resolve(&explicit("TXN:122")?),
+            found(122, LinkResolution::ExplicitId)?
+        );
+        assert_eq!(
+            resolve(&explicit("txn:123")?),
+            found(123, LinkResolution::ExplicitId)?
+        );
+        // A non-canonical `txn:` string resolves only by reference.
+        let reserved = LinkTarget::parse_str("TXN:INV-5");
+        assert_eq!(reserved, Some(LinkTarget::Reserved("TXN:INV-5".into())));
+        let reserved = reserved.unwrap_or_else(|| by_ref("unreachable"));
+        assert_eq!(resolve(&reserved), found(9, LinkResolution::Reference)?);
+        let unknown = LinkTarget::Reserved("txn:INV-6".into());
+        assert_eq!(resolve(&unknown), None);
+        assert_eq!(unknown.unresolved_reason(), UnmatchedReason::Invalid);
+        assert_eq!(
+            by_ref("INV-6").unresolved_reason(),
+            UnmatchedReason::NotFound
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_reserved_target_does_not_invalidate_its_array() -> Result<(), CliError> {
+        // INV-7 still applies; the unknown `TXN:INV-5` alone is invalid.
+        let mut c1 = mv(1, "2026-01-01", 100)?;
+        c1.reference = Some("INV-7".to_string());
+        let spec = parse_link_spec(
+            Some(r#"{"applies_to":["INV-7","TXN:INV-5"]}"#),
+            "applies_to",
+        );
+        assert_eq!(
+            spec,
+            LinkSpec::Targets(vec![
+                by_ref("INV-7"),
+                LinkTarget::Reserved("TXN:INV-5".into())
+            ])
+        );
+        let r = apply_specific(&[
+            c1,
+            mv(2, "2026-01-02", 100)?,
+            movement_with_links(3, "2026-02-01", -40, spec)?,
+        ]);
+        assert_eq!(open_of(&r), vec![(1, 60), (2, 100)]);
+        assert_eq!(r.unmatched_links.len(), 1);
+        assert_eq!(r.unmatched_links[0].reason, UnmatchedReason::Invalid);
+        assert_eq!(r.unmatched_links[0].link, Value::from("TXN:INV-5"));
         Ok(())
     }
 
     #[test]
     fn explicit_id_strings_parse_strictly() -> Result<(), CliError> {
         let id = crate::db::ids::fixture_id;
+        let explicit_id = |raw: &str, n| -> Result<Option<LinkTarget>, CliError> {
+            Ok(Some(LinkTarget::ExplicitId {
+                raw: raw.to_string(),
+                id: id(n)?,
+            }))
+        };
+        let reserved = |raw: &str| Some(LinkTarget::Reserved(raw.to_string()));
         for (raw, expected) in [
-            ("txn:122", Some(LinkTarget::ExplicitId(id(122)?))),
-            (" TXN:7 ", Some(LinkTarget::ExplicitId(id(7)?))),
-            ("Txn:7", Some(LinkTarget::ExplicitId(id(7)?))),
-            ("txn:", None),
-            ("txn:0", None),
-            ("txn:012", None),
-            ("txn:+5", None),
-            ("txn:-5", None),
-            ("txn: 5", None),
-            ("txn:5a", None),
-            ("txn:99999999999999999999", None),
+            ("txn:122", explicit_id("txn:122", 122)?),
+            (" TXN:7 ", explicit_id("TXN:7", 7)?),
+            ("Txn:7", explicit_id("Txn:7", 7)?),
+            ("txn:", reserved("txn:")),
+            ("txn:0", reserved("txn:0")),
+            ("txn:012", reserved("txn:012")),
+            ("txn:+5", reserved("txn:+5")),
+            ("txn:-5", reserved("txn:-5")),
+            ("txn: 5", reserved("txn: 5")),
+            ("txn:5a", reserved("txn:5a")),
+            (
+                "txn:99999999999999999999",
+                reserved("txn:99999999999999999999"),
+            ),
             ("", None),
             ("  ", None),
             ("#122", Some(by_ref("#122"))),
@@ -3828,10 +4181,8 @@ mod tests {
         ] {
             assert_eq!(LinkTarget::parse_str(raw), expected, "{raw:?}");
         }
-        assert_eq!(
-            LinkTarget::ExplicitId(id(7)?).to_json(),
-            Value::from("txn:7")
-        );
+        // The link is shown as written (trimmed).
+        assert_eq!(explicit(" TXN:7 ")?.to_json(), Value::from("TXN:7"));
         Ok(())
     }
 
@@ -3865,6 +4216,121 @@ mod tests {
                 resolution: LinkResolution::Reference,
             })
         );
+        Ok(())
+    }
+
+    /// Company links where each `(link, id, resolution, reference)` resolves
+    /// to a 2026-01-05 USD 300.00 transaction.
+    fn company_links(
+        resolved: &[(&str, i64, LinkResolution, &str)],
+    ) -> Result<(CompanyLinks, LinkSpec), CliError> {
+        let mut links = CompanyLinks::default();
+        let mut targets = Vec::new();
+        for &(link, n, resolution, reference) in resolved {
+            let target = LinkTarget::parse_str(link)
+                .ok_or_else(|| CliError::Validation(format!("bad link {link:?}")))?;
+            let transaction_id = crate::db::ids::fixture_id(n)?;
+            links.targets.insert(
+                target.clone(),
+                Some(ResolvedTarget {
+                    transaction_id,
+                    resolution,
+                }),
+            );
+            links.transactions.insert(
+                transaction_id,
+                LinkedTransaction {
+                    transaction_id,
+                    reference: Some(reference.to_string()),
+                    date: d("2026-01-05"),
+                    amount: Money::from_minor(30_000, Currency::USD),
+                },
+            );
+            targets.push(target);
+        }
+        Ok((links, LinkSpec::Targets(targets)))
+    }
+
+    fn note_json(note: &LinkNote) -> Result<Value, CliError> {
+        serde_json::to_value(note).map_err(|e| CliError::Validation(e.to_string()))
+    }
+
+    #[test]
+    fn dry_run_notes_name_the_batch_row_and_never_its_rolled_back_id() -> Result<(), CliError> {
+        let (links, spec) = company_links(&[
+            ("INV-9", 12, LinkResolution::Reference, "INV-9"),
+            ("12", 12, LinkResolution::IntegerFallback, "INV-9"),
+            ("txn:12", 12, LinkResolution::ExplicitId, "INV-9"),
+            ("INV-1", 3, LinkResolution::Reference, "INV-1"),
+        ])?;
+        let value = Value::from(vec!["INV-9", "12", "txn:12", "INV-1"]);
+        let full = LinkNote::new(value, &spec, &links);
+        // Before the batch mapping the fallback advises the id it found.
+        assert!(full.warnings.iter().any(|w| w.contains("\"txn:12\"")));
+        let rows = HashMap::from([(crate::db::ids::fixture_id(12)?, (2, "INV-9".to_string()))]);
+        let note = full.within_batch(&rows);
+        let json = note_json(&note)?;
+        for i in 0..3 {
+            let resolved = &json["targets"][i]["resolved"];
+            assert_eq!(resolved["batch_row"], 2, "{resolved}");
+            assert_eq!(resolved["reference"], "INV-9");
+            assert!(resolved.get("transaction_id").is_none(), "{resolved}");
+        }
+        assert_eq!(json["targets"][0]["resolved"]["resolved_by"], "reference");
+        assert_eq!(
+            json["targets"][1]["resolved"]["resolved_by"],
+            "integer_fallback"
+        );
+        // A committed transaction outside the batch keeps its id.
+        assert_eq!(json["targets"][3]["resolved"]["transaction_id"], 3);
+        // No warning tells the caller to write an id that will not exist.
+        assert_eq!(note.warnings.len(), 2, "{:?}", note.warnings);
+        assert!(
+            note.warnings
+                .iter()
+                .all(|w| !w.contains("write \"txn:") && !w.contains("ID 12")),
+            "{:?}",
+            note.warnings
+        );
+        assert!(note.warnings[0].contains("row 2 (reference INV-9)"));
+        assert!(note.lines()[0].contains("row 2 of this dry-run batch"));
+        Ok(())
+    }
+
+    #[test]
+    fn withheld_notes_keep_only_how_a_link_resolved() -> Result<(), CliError> {
+        let (links, spec) = company_links(&[
+            ("txn:57", 57, LinkResolution::ExplicitId, "INV-57"),
+            ("INV-9", 9, LinkResolution::Reference, "INV-9"),
+            ("12", 12, LinkResolution::IntegerFallback, "SECRET"),
+        ])?;
+        let value = Value::from(vec!["txn:57", "INV-9", "12"]);
+        let note = LinkNote::new(value, &spec, &links).withhold_details();
+        let json = note_json(&note)?;
+        assert_eq!(json["details_withheld"], true);
+        assert_eq!(
+            json["targets"][0]["resolved"],
+            serde_json::json!({"transaction_id": 57, "resolved_by": "explicit_id"})
+        );
+        // Found by reference: the caller did not write the id, so it is left out.
+        assert_eq!(
+            json["targets"][1]["resolved"],
+            serde_json::json!({"resolved_by": "reference"})
+        );
+        assert_eq!(
+            json["targets"][2]["resolved"],
+            serde_json::json!({"transaction_id": 12, "resolved_by": "integer_fallback"})
+        );
+        let text = format!("{json} {:?}", note.lines());
+        for secret in ["INV-57", "SECRET", "2026-01-05", "300.00", "30000", "USD"] {
+            assert!(!text.contains(secret), "{secret} leaked: {text}");
+        }
+        assert!(note.warnings[0].contains("\"txn:12\""));
+        // A full note says nothing about withholding.
+        let (links, spec) = company_links(&[("INV-9", 9, LinkResolution::Reference, "INV-9")])?;
+        let full = note_json(&LinkNote::new(Value::from("INV-9"), &spec, &links))?;
+        assert!(full.get("details_withheld").is_none());
+        assert_eq!(full["targets"][0]["resolved"]["reference"], "INV-9");
         Ok(())
     }
 
@@ -4045,9 +4511,13 @@ mod tests {
             LinkSpec::Targets(vec![
                 by_ref("A"),
                 LinkTarget::TransactionId(crate::db::ids::fixture_id(7)?),
-                LinkTarget::ExplicitId(crate::db::ids::fixture_id(8)?),
+                explicit("txn:8")?,
                 by_ref("#9"),
             ])
+        );
+        assert_eq!(
+            parse_link_spec(Some(r#"{"applies_to":["A","txn:x"]}"#), k),
+            LinkSpec::Targets(vec![by_ref("A"), LinkTarget::Reserved("txn:x".into())])
         );
         for none in [
             None,
@@ -4066,8 +4536,6 @@ mod tests {
             r#"{"applies_to":1.5}"#,
             r#"{"applies_to":{"x":1}}"#,
             r#"{"applies_to":["A",false]}"#,
-            r#"{"applies_to":"txn:0"}"#,
-            r#"{"applies_to":["A","txn:x"]}"#,
         ] {
             assert!(
                 matches!(parse_link_spec(Some(bad), k), LinkSpec::Invalid(_)),

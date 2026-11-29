@@ -446,10 +446,14 @@ impl PostingRequest {
     /// read without writing (`None` without such a link). The posting cannot
     /// be its own charge, so resolving first is exact and leaves a failed read
     /// unable to follow a committed write.
+    ///
+    /// A caller that may post but not read transactions learns only whether
+    /// and how each target resolved, never the target's details.
     fn settlement_link_note(
         &self,
         db: &Db,
         company: &CompanySlug,
+        actor: &db::Actor,
     ) -> Result<Option<super::report_aging::LinkNote>, CliError> {
         let metadata =
             db::metadata::build_post_metadata(self.0.metadata.as_deref(), &self.0.annotations)?;
@@ -457,7 +461,9 @@ impl PostingRequest {
             db.read(),
             company.as_str(),
             metadata.as_deref(),
-        )
+        )?
+        .map(|note| note.for_reader(db.read(), actor))
+        .transpose()
     }
 }
 
@@ -469,7 +475,7 @@ fn execute_linked_posting(
     actor: &db::Actor,
 ) -> Result<response::TxnData, CliError> {
     db::get_company(db.read(), company)?;
-    let note = request.settlement_link_note(db, company)?;
+    let note = request.settlement_link_note(db, company, actor)?;
     let outcome = execute_posting(db, company, request, actor)?;
     Ok(response::TxnData::Posted {
         status: request.0.status,
@@ -486,7 +492,7 @@ fn execute_linked_proposal(
     actor: &db::Actor,
 ) -> Result<response::TxnData, CliError> {
     db::get_company(db.read(), company)?;
-    let note = request.settlement_link_note(db, company)?;
+    let note = request.settlement_link_note(db, company, actor)?;
     let result = execute_proposal_posting(db, company, request, actor)?;
     Ok(response::TxnData::Proposed {
         settlement_link: note.filter(|_| matches!(result, proposals::ProposalCreation::Created(_))),

@@ -698,6 +698,7 @@ pub(super) fn reserve_in_scope(
         return Ok(ProposalCreation::Skipped(id));
     }
     if let Some(reference) = p.reference {
+        crate::commands::reference::check_new(reference)?;
         check_reference(reader, p.company_slug, reference)?;
     }
     let payload = PostingPayload {
@@ -756,6 +757,7 @@ fn reserve_prepared(
     reference: &str,
 ) -> Result<Proposal, CliError> {
     let reader = tx.read();
+    crate::commands::reference::check_new(reference)?;
     if let Some(id) = posted_reference(reader, company, reference)? {
         return Err(CliError::Validation(format!(
             "transaction with reference '{reference}' already exists (id: {id})"

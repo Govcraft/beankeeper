@@ -269,12 +269,20 @@ fn import_reports_links_resolved_after_the_whole_batch() -> TestResult {
     ]});
     let mut preview = batch.clone();
     preview["dry_run"] = json!(true);
-    for arguments in [preview, batch] {
+    for (arguments, dry_run) in [(preview, true), (batch, false)] {
         let result = client.success("txn_import", &arguments)?;
         let rows = result["transactions"].as_array().ok_or("rows")?;
         let note = &rows[0]["settlement_link"];
-        assert_eq!(note["targets"][0]["resolved"]["reference"], "INV-9");
-        assert_eq!(note["targets"][0]["resolved"]["resolved_by"], "reference");
+        let resolved = &note["targets"][0]["resolved"];
+        assert_eq!(resolved["reference"], "INV-9");
+        assert_eq!(resolved["resolved_by"], "reference");
+        if dry_run {
+            // The rolled-back invoice is named by its batch row, never an id.
+            assert_eq!(resolved["batch_row"], 2, "{resolved}");
+            assert!(resolved.get("transaction_id").is_none(), "{resolved}");
+        } else {
+            assert_eq!(resolved["transaction_id"], 2, "{resolved}");
+        }
         assert_eq!(note["warnings"], json!([]));
         assert!(rows[1].get("settlement_link").is_none(), "{}", rows[1]);
         let unknown = &rows[2]["settlement_link"];
@@ -283,5 +291,48 @@ fn import_reports_links_resolved_after_the_whole_batch() -> TestResult {
         let warning = unknown["warnings"][0].as_str().unwrap_or_default();
         assert!(warning.contains("names no transaction"), "{warning}");
     }
+    Ok(())
+}
+
+#[test]
+fn mcp_writes_refuse_new_references_with_the_reserved_prefix() -> TestResult {
+    let dir = tempdir()?;
+    let path = dir.path().join("reserved.db");
+    seed(&path)?;
+    let mut client = open_client(&path)?;
+    client.success(
+        "account_create",
+        &json!({"company":"acme", "code":"1200", "name":"Receivables", "account_type":"asset"}),
+    )?;
+    let expected = "reference 'TXN:7' starts with the reserved prefix 'txn:', which settlement \
+                    links use for transaction IDs; choose a reference that does not start with \
+                    'txn:'";
+    let posted = client.call("txn_post", &charge("TXN:7", "1.00", "2026-03-01"))?;
+    assert_eq!(posted["result"]["isError"], true, "{posted}");
+    let error = super::payload(&posted)?;
+    assert_eq!(error["code"], "VALIDATION");
+    assert!(
+        error["message"]
+            .as_str()
+            .is_some_and(|message| message.contains(expected)),
+        "{error}"
+    );
+    let imported = client.call(
+        "txn_import",
+        &json!({"company":"acme", "dry_run": true, "transactions":[
+            {"date":"2026-04-01", "description":"x", "currency":"USD", "reference":"TXN:7",
+             "entries":[{"account_code":"1200", "direction":"debit", "amount":"1"},
+                        {"account_code":"4000", "direction":"credit", "amount":"1"}]}]}),
+    )?;
+    assert_eq!(imported["result"]["isError"], true, "{imported}");
+    let error = super::payload(&imported)?;
+    assert!(
+        error["message"]
+            .as_str()
+            .is_some_and(|message| message.contains(expected)),
+        "{error}"
+    );
+    let listed = cli_json(&path, &["txn", "list", "--count"])?;
+    assert_eq!(listed["data"]["count"], 0);
     Ok(())
 }

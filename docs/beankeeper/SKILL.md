@@ -1106,14 +1106,22 @@ keep their original age; unapplied credit is not shown under a filter.
   links are warned about and listed in `data.unmatched_links`, each naming the
   transaction it `resolved` to and how (`resolved_by`).
 - Link by transaction id only with `"applies_to":"txn:57"` (or `--meta
-  applies_to=txn:57`). Any other string is a reference, so `"#122"` means the
-  reference `#122`. A digits-only string such as `"122"` matches a reference
-  first and falls back to transaction id 122 only when no transaction in the
-  company has that reference (`integer_fallback`); invoice numbers look like
-  this, so do not write bare numbers. Posting and import return
-  `settlement_link` with what the value resolves to now and `warnings` for a
-  link that matches nothing or falls back; check it before moving on. A link
-  may precede its charge, so the write is never rejected.
+  applies_to=txn:57`). The `txn:` prefix is reserved: posting, proposing and
+  importing reject a new reference that starts with it in any case, so
+  `txn:<id>` cannot collide with a reference created from this release on (an
+  older stored reference equal to the link string still wins, reported as
+  `reference`). Any other string is a reference, so `"#122"` means the
+  reference `#122`. A plain positive integer string such as `"122"` matches a
+  reference first and falls back to transaction id 122 only when no
+  transaction in the company has that reference (`integer_fallback`);
+  zero-padded `"0122"` never falls back. Invoice numbers look like this, so do
+  not write bare numbers. Posting and import return `settlement_link` with
+  what the value resolves to now and `warnings` for a link that matches nothing
+  or falls back; check it before moving on. A dry-run import names a target in
+  the same batch by `batch_row` and `reference`, without an id. With posting
+  but no read access the note keeps only `resolved_by` (and an id you wrote)
+  and sets `details_withheld`. A link may precede its charge, so the write is
+  never rejected.
 - Overpayments become unapplied credit: `net` is negative and `net_credit` is
   `true`. Refunds and chargebacks are charges that consume it.
 - `--as-of` ignores later-dated transactions, so past period ends are stable.

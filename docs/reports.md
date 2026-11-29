@@ -24,17 +24,28 @@ its `applies_to` metadata. Each target resolves against every posted
 transaction in the company:
 
 - `"txn:57"` names transaction 57. Use this form to link by ID, since `--meta`
-  and MCP `meta` values are strings. A malformed `txn:` value is invalid.
+  and MCP `meta` values are strings. The `txn:` prefix is reserved: from this
+  release on, no new transaction reference may start with it (in any case), so
+  `txn:<id>` cannot collide with a reference created from now on. A book may
+  still hold an older reference that starts with `txn:`; when a posted
+  transaction's reference equals the link string exactly, that reference wins
+  and reports say `resolved_by: "reference"`. Any other `txn:` value that is
+  not a positive ID without sign or leading zeros is invalid.
 - A JSON integer such as `57` also names transaction 57.
 - Any other string is a reference. `"#122"` is the reference `#122`, never
   transaction 122.
-- A digits-only string such as `"122"` is used as a transaction ID only when no
-  transaction in the company has that reference. Reports mark this as
-  `integer_fallback`. Invoice numbers look the same, so link an invoice by its
-  reference or by `txn:<id>`.
+- A string that is a plain positive integer such as `"122"` (no sign, no
+  leading zeros) is used as a transaction ID only when no transaction in the
+  company has that reference. Reports mark this as `integer_fallback`. A
+  zero-padded value such as `"0122"` is only ever a reference. Invoice numbers
+  look like these, so link an invoice by its reference or by `txn:<id>`.
 
 Every unmatched link names the transaction it resolved to in `resolved`, with
 `resolved_by`. Posting and import results include `settlement_link`, which
 shows what the value resolves to when it is written and warns about a link that
 matches nothing or falls back to an ID. The write still succeeds, because a
-payment may be recorded before its charge.
+payment may be recorded before its charge. A dry-run import names a target
+inside the same batch by its row and reference (`batch_row`), never by the
+transaction ID it would roll back. A credential that may post but not read
+transactions gets only `resolved_by`, plus the transaction ID when the link
+itself named one, and `details_withheld: true`.

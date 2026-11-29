@@ -2790,8 +2790,10 @@ MATCHING (--method):\n  \
     (default `applies_to`): the charge's reference (string, as given to\n  \
     `txn post -r`; \"#42\" is a reference too), its transaction id written\n  \
     \"txn:42\" (or the number 42), or an array of these (applied in order).\n  \
-    A digits-only string like \"42\" is used as an id only when no\n  \
-    transaction in the company has that reference (integer fallback). A\n  \
+    A plain integer string like \"42\" (no sign or leading zeros) is used as\n  \
+    an id only when no transaction in the company has that reference\n  \
+    (integer fallback). New references may not start with \"txn:\"; an older\n  \
+    reference equal to a \"txn:\" link still wins. A\n  \
     link to a missing transaction, to one that is not a charge on this\n  \
     account, to a later charge, or to another counterparty's charge is\n  \
     ignored with a warning naming the transaction it resolved to, the\n  \

@@ -341,9 +341,25 @@ never rejected; a skipped duplicate has no note.
 ```
 
 `resolved` is `null` when a target names no transaction. `resolved_by` is
-`reference`, `explicit_id` (a `txn:<id>` string or JSON integer) or
-`integer_fallback` (a digits-only string that matched no reference). `amount`
-is the resolved transaction's total (sum of its debits) in its own `currency`.
+`reference` (a stored reference equals the string, including an older
+reference that starts with `txn:`), `explicit_id` (a `txn:<id>` string or JSON
+integer) or `integer_fallback` (a positive integer string without sign or
+leading zeros that matched no reference). `amount` is the resolved
+transaction's total (sum of its debits) in its own `currency`.
+
+A caller that may post or propose but not read transactions gets
+`"details_withheld": true` and, for each target, only `resolved_by` plus
+`transaction_id` when the link itself named the id (`explicit_id`,
+`integer_fallback`):
+
+```json
+{"link": "txn:57", "resolved": {"transaction_id": 57, "resolved_by": "explicit_id"}}
+```
+
+New references that start with `txn:` (any case, after trimming) are rejected
+with a `VALIDATION` error: `reference 'txn:57' starts with the reserved prefix
+'txn:', which settlement links use for transaction IDs; choose a reference that
+does not start with 'txn:'`.
 
 ### `txn settle-hold` / `txn_settle_hold`
 
@@ -1297,7 +1313,7 @@ Top-level `totals` are the sums of the per-account totals, `account_balance` is 
 - `link_key` is the metadata key used for links with `"specific"` (default `"applies_to"`), `null` with `"fifo"`.
 - `net` is negative and `net_credit` is `true` when a group (or the totals) is in net credit, i.e. settlements exceed the open charges.
 - `open_items[].account` is the account the charge is on; `reference` is the charge's transaction reference, or `null`. `open_items` is always present (`--detail` only affects table and CSV output).
-- `unmatched_links` lists settlement links that were not honoured (always `[]` with `"fifo"`); each settlement was applied FIFO instead (`fallback: "fifo"`). `account` is the account the settlement is on. `link` is the value as found in metadata (string, number, or the raw invalid value; `txn:` ids in lowercase). `resolved` is the transaction the link resolved to, with the shape shown under `txn post` (`resolved_by` is `reference`, `explicit_id` or `integer_fallback`), or `null` when it names none. `reason` is one of `not_found`, `not_on_account`, `not_a_charge`, `charge_after_settlement`, `after_as_of`, `other_counterparty`, `other_account`, `invalid` (see `commands.md`). `counterparty` is the settlement's group (`null` when not grouping); `settlement_amount` is its full amount.
+- `unmatched_links` lists settlement links that were not honoured (always `[]` with `"fifo"`); each settlement was applied FIFO instead (`fallback: "fifo"`). `account` is the account the settlement is on. `link` is the value as found in metadata (string, trimmed, or number, or the raw invalid value). `resolved` is the transaction the link resolved to, with the shape shown under `txn post` (`resolved_by` is `reference`, `explicit_id` or `integer_fallback`), or `null` when it names none. `reason` is one of `not_found`, `not_on_account`, `not_a_charge`, `charge_after_settlement`, `after_as_of`, `other_counterparty`, `other_account`, `invalid` (see `commands.md`). `counterparty` is the settlement's group (`null` when not grouping); `settlement_amount` is its full amount.
 
 Two receivable accounts grouped by customer, filtered to disputed charges (the second account's section and the `Initech` group are elided):
 
@@ -1484,7 +1500,10 @@ CSV/JSON responses retain `dry_run`, `imported`, `skipped`, `errors`, and
 `amount` and `reason` fields because JSON journals can contain split entries.
 An imported JSON journal whose metadata carries `applies_to` adds
 `settlement_link` (shape under `txn post`), resolved after the whole batch so a
-payment may precede its charge in the file; dry runs report it too.
+payment may precede its charge in the file; dry runs report it too. In a dry
+run, a target that resolves to a row of the same batch is reported as
+`{"batch_row": 2, "reference": "INV-9", "resolved_by": "reference"}` with no
+`transaction_id`, because that row is rolled back.
 Use `txn show` to retrieve the posted entries and amounts.
 
 A CSV or OFX/QFX row that settles a hold returns the posted transaction `id`,

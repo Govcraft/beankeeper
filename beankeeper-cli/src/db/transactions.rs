@@ -383,6 +383,11 @@ fn post_with_receipt(
     if !matches!(posting, Posting::Approved(_))
         && let Some(reference) = p.reference
     {
+        // Reviewed proposals and statements were validated when they were
+        // staged; references stored before the prefix was reserved stay valid.
+        if !matches!(posting, Posting::ApprovedStatement(_)) {
+            crate::commands::reference::check_new(reference)?;
+        }
         super::proposals::check_reference(reader, p.company_slug, reference)?;
     }
     let reversal_fx = match posting {
