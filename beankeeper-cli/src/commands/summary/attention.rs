@@ -358,6 +358,7 @@ fn aged(
             Some(context.as_of),
         )?,
         allocations: report_aging::Allocations::load(context.conn, company, context.as_of)?,
+        reversals: report_aging::Reversals::load(context.conn, company)?,
     };
     for account in accounts {
         let movements = load_movements(context, account, payable, &sources)?;
@@ -406,6 +407,8 @@ fn aged(
 struct LinkSources {
     payment_links: report_aging::PaymentLinks,
     allocations: report_aging::Allocations,
+    /// Reversal pairs, which cancel out as in `report aging`.
+    reversals: report_aging::Reversals,
 }
 
 fn load_movements(
@@ -441,9 +444,14 @@ fn load_movements(
             ))
         },
     )?;
+    let rows = rows.collect::<Result<Vec<_>, _>>()?;
+    let reversed = sources
+        .reversals
+        .cancelled(&rows.iter().map(|row| row.0).collect());
     let mut movements = BTreeMap::<_, Vec<_>>::new();
-    for row in rows {
-        let (transaction_id, date, description, reference, metadata, debit, credit) = row?;
+    for (transaction_id, date, description, reference, metadata, debit, credit) in
+        rows.into_iter().filter(|row| !reversed.contains(&row.0))
+    {
         let group = context.parties.map(|parties| {
             let key = if payable { "vendor" } else { "customer" };
             parties.group_label(transaction_id, || {

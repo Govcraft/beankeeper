@@ -755,6 +755,52 @@ impl FromIterator<(TransactionId, Allocation)> for Allocations {
     }
 }
 
+/// Each transaction reversed by `txn reverse` (or a posting undo) paired
+/// with its reversal, both ways round.
+///
+/// A reversal mirrors every entry of its original, so on any account the
+/// two nets cancel exactly. Aging drops both when both are dated on or
+/// before the as-of date: the charge (or settlement) never happened. A
+/// reversal dated after the as-of date leaves the original standing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Reversals(HashMap<TransactionId, TransactionId>);
+
+impl Reversals {
+    /// Every reversal pair of `company`.
+    ///
+    /// # Errors
+    ///
+    /// Returns database errors.
+    pub fn load(conn: ReadConn<'_>, company: &str) -> Result<Self, CliError> {
+        Ok(db::audit::reversal_pairs(conn, company)?
+            .into_iter()
+            .collect())
+    }
+
+    /// The members of `present` whose original or reversal is also present:
+    /// the pairs that cancel out among these transactions.
+    #[must_use]
+    pub fn cancelled(&self, present: &HashSet<TransactionId>) -> HashSet<TransactionId> {
+        present
+            .iter()
+            .copied()
+            .filter(|id| self.0.get(id).is_some_and(|other| present.contains(other)))
+            .collect()
+    }
+}
+
+impl FromIterator<(TransactionId, TransactionId)> for Reversals {
+    /// From `(original, reversal)` pairs.
+    fn from_iter<I: IntoIterator<Item = (TransactionId, TransactionId)>>(pairs: I) -> Self {
+        let mut partner = HashMap::new();
+        for (original, reversal) in pairs {
+            partner.insert(original, reversal);
+            partner.insert(reversal, original);
+        }
+        Self(partner)
+    }
+}
+
 /// A link that was not honoured, before it is tied to a settlement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkProblem {
@@ -1235,6 +1281,9 @@ pub enum UnmatchedReason {
     AllocatedAfterAsOf,
     /// The document allocation was revoked on or before the as-of date.
     AllocationReversed,
+    /// The linked charge was reversed (`txn reverse`) on or before the
+    /// as-of date, so it is no longer open.
+    ChargeReversed,
 }
 
 impl UnmatchedReason {
@@ -1253,6 +1302,7 @@ impl UnmatchedReason {
             Self::LinkAfterAsOf => "link_after_as_of",
             Self::AllocatedAfterAsOf => "allocated_after_as_of",
             Self::AllocationReversed => "allocation_reversed",
+            Self::ChargeReversed => "charge_reversed",
         }
     }
 
@@ -1282,6 +1332,9 @@ impl UnmatchedReason {
             Self::LinkAfterAsOf => "the payment link was recorded after the as-of date",
             Self::AllocatedAfterAsOf => "the allocation takes effect after the as-of date",
             Self::AllocationReversed => "the allocation was revoked on or before the as-of date",
+            Self::ChargeReversed => {
+                "that charge was reversed (txn reverse) on or before the as-of date"
+            }
         }
     }
 }
@@ -3211,7 +3264,7 @@ impl LinkNote {
 fn classify_with_db(
     conn: ReadConn<'_>,
     company: &str,
-    account: &str,
+    (account, reversed): (&str, &HashSet<TransactionId>),
     scope: &AgingScope<'_>,
     unmatched: &mut [UnmatchedLink],
 ) -> Result<(), CliError> {
@@ -3222,6 +3275,10 @@ fn classify_with_db(
         let Some(id) = u.resolved.map(|r| r.transaction_id) else {
             continue;
         };
+        if reversed.contains(&id) {
+            u.reason = UnmatchedReason::ChargeReversed;
+            continue;
+        }
         let mut stmt = conn.prepare_cached(
             "SELECT DISTINCT e.account_code FROM entries e \
              JOIN posted_transactions t ON t.id = e.transaction_id \
@@ -3272,6 +3329,8 @@ struct AgingScope<'a> {
     payment_links: &'a PaymentLinks,
     /// Document allocations (empty with the FIFO method).
     allocations: &'a Allocations,
+    /// Reversal pairs, which cancel out under either method.
+    reversals: &'a Reversals,
     filters: &'a [MetadataFilter],
     /// Codes of every selected account.
     selected: &'a [String],
@@ -3286,9 +3345,12 @@ fn age_account(
     links: &mut CompanyLinks,
 ) -> Result<AccountAging, CliError> {
     let rows = load_account_transactions(conn, company, &account.code, scope)?;
+    let reversed = scope
+        .reversals
+        .cancelled(&rows.iter().map(|r| r.id).collect());
     let mut keep = HashSet::new();
     let mut grouped = Vec::with_capacity(rows.len());
-    for r in rows {
+    for r in rows.into_iter().filter(|r| !reversed.contains(&r.id)) {
         let date = r.date;
         if r.matches_filter {
             keep.insert(r.id);
@@ -3338,7 +3400,7 @@ fn age_account(
     classify_with_db(
         conn,
         company,
-        &account.code,
+        (&account.code, &reversed),
         scope,
         &mut report.unmatched_links,
     )?;
@@ -3686,6 +3748,7 @@ impl AgingRequest {
             ),
             MatchMethod::Fifo => (PaymentLinks::default(), Allocations::default()),
         };
+        let reversals = Reversals::load(reader, slug)?;
         let scope = AgingScope {
             kind,
             as_of,
@@ -3697,6 +3760,7 @@ impl AgingRequest {
             link_key: self.projection.matching.link_key(),
             payment_links: &payment_links,
             allocations: &allocations,
+            reversals: &reversals,
             filters: &self.projection.filters,
             selected: &selected,
         };
@@ -7114,5 +7178,16 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn a_reversal_cancels_its_original_only_when_both_are_present() {
+        // 2 reversed by 5, 3 reversed by 9.
+        let reversals: Reversals = [(id(2), id(5)), (id(3), id(9))].into_iter().collect();
+        let present: HashSet<_> = [1, 2, 3, 5].into_iter().map(id).collect();
+        // 9 is dated after the as-of date: 3 stands.
+        let expected: HashSet<_> = [id(2), id(5)].into_iter().collect();
+        assert_eq!(reversals.cancelled(&present), expected);
+        assert!(Reversals::default().cancelled(&present).is_empty());
     }
 }
