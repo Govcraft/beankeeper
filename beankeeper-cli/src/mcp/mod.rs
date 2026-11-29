@@ -817,7 +817,7 @@ mod tests {
         };
         assert!(
             described("ledger_setup_statement_preview")
-                .ends_with("in an active setup generation. Supply content.")
+                .contains("in an active setup generation. Supply content. ")
         );
         assert!(
             described("ledger_setup_statement_import")
