@@ -1342,11 +1342,11 @@ Top-level `totals` are the sums of the per-account totals, `account_balance` is 
 - `include_children` and `group_across_accounts` echo the flags.
 - `metadata_filters` lists the `--filter-metadata` pairs as `{ "key", "value" }` (`[]` without them). With a filter, groups and items contain only matching open charges (after every settlement was applied), groups without matching items are dropped, `unapplied_credit` is `0`, and `account_balance` stays unfiltered, so `totals.net` no longer equals it.
 - `method` is `"specific"` (the default) or `"fifo"`; `basis` is `"specific-then-fifo-by-transaction-date"` or `"fifo-by-transaction-date"` accordingly.
-- `link_key` is the metadata key used for links with `"specific"` (default `"applies_to"`), `null` with `"fifo"`. Typed `payment` links (`txn link PAYMENT CHARGE --kind payment`) are honoured with `"specific"` whatever the key.
-- `matching` (top level, per account and per group) says how settlements were applied: `linked` and `fifo`, each `{settlements, amount, amount_display}`. `settlements` counts the settlements with an amount applied that way (one applied partly each way counts in both); `amount` is the total applied that way, in minor units. Unapplied credit consumed by a later charge counts as `fifo`. It covers every settlement, also under a metadata filter. A non-zero `fifo.amount` means some ages assume oldest-first payment.
+- `link_key` is the metadata key used for links with `"specific"` (default `"applies_to"`), `null` with `"fifo"`. Document allocations and typed `payment` links (`txn link PAYMENT CHARGE --kind payment`) are honoured with `"specific"` whatever the key: allocations first, then payment links, then the metadata link, then FIFO.
+- `matching` (top level, per account and per group) says how settlements were applied: `scope`, then `allocated`, `linked` and `fifo`, each `{settlements, amount, amount_display}`. `settlements` counts the distinct settlements with an amount applied that way (one applied partly in several ways counts under each; one that is a settlement on two selected accounts counts once at the top level); `amount` is the total applied that way, in minor units, and `allocated.amount + linked.amount + fifo.amount` is the total applied. Unapplied credit consumed by a later charge counts as `fifo`. `scope` is `"all_settlements"` (every application, fully settled charges included) or, under a metadata filter, `"shown_items"` (only amounts applied to the open items shown, so each level sums its rows). A non-zero `fifo.amount` means some ages assume oldest-first payment.
 - `net` is negative and `net_credit` is `true` when a group (or the totals) is in net credit, i.e. settlements exceed the open charges.
-- `open_items[].account` is the account the charge is on; `reference` is the charge's transaction reference, or `null`. `open_items` is always present (`--detail` only affects table and CSV output). Each open item's `applied[]` lists the settlement amounts applied to it in order: `settlement_transaction_id`, `settlement_date`, `amount`, `amount_display` and `by` (`"link"` or `"fifo"`).
-- `unmatched_links` lists settlement links that were not honoured (always `[]` with `"fifo"`); each settlement was applied FIFO instead (`fallback: "fifo"`), except that a metadata link overridden by the settlement's payment links has `fallback: "payment_link"`. `account` is the account the settlement is on. `source` is `"payment_link"` or `"metadata"`. `link` is the value as found in metadata (string, trimmed, or number, or the raw invalid value), or `"txn:<id>"` for a payment link. `resolved` is the transaction the link resolved to, with the shape shown under `txn post` (`resolved_by` is `reference`, `explicit_id`, `integer_fallback` or `payment_link`), or `null` when it names none. `reason` is one of `not_found`, `not_on_account`, `not_a_charge`, `charge_after_settlement`, `after_as_of`, `other_counterparty`, `other_account`, `invalid`, `disagrees_with_payment_link` (see `commands.md`). `counterparty` is the settlement's group (`null` when not grouping); `settlement_amount` is its full amount.
+- `open_items[].account` is the account the charge is on; `reference` is the charge's transaction reference, or `null`. `open_items` is always present (`--detail` only affects table and CSV output). Each open item's `applied[]` lists the settlement amounts applied to it in order: `settlement_transaction_id`, `settlement_date`, `amount`, `amount_display` and `by` (`"allocation"`, `"link"` or `"fifo"`).
+- `unmatched_links` lists allocations and settlement links that were not honoured (always `[]` with `"fifo"`). `fallback` says what the settlement was applied by instead: `"allocation"` (its other allocations covered it), `"payment_link"`, `"metadata"` or `"fifo"`. `account` is the account the settlement is on. `source` is `"allocation"`, `"payment_link"` or `"metadata"`. `link` is the value as found in metadata (string, trimmed, or number, or the raw invalid value), `"txn:<id>"` for a payment link, or the document number for an allocation. `allocation` is `null` except for an allocation: `{id, document_id, document_number, charge_transaction_id, amount, amount_display, status}` with `status` `"active"`, `"after_as_of"` or `"reversed"`. `resolved` is the transaction the link resolved to, with the shape shown under `txn post` (`resolved_by` is `reference`, `explicit_id`, `integer_fallback`, `payment_link` or `allocation`), or `null` when it names none. `reason` is one of `not_found`, `not_on_account`, `not_a_charge`, `charge_after_settlement`, `after_as_of`, `other_counterparty`, `other_account`, `invalid`, `disagrees_with_payment_link`, `reversed_direction`, `link_after_as_of`, `allocated_after_as_of`, `allocation_reversed`, `charge_reversed` (see `commands.md`). `counterparty` is the settlement's group (`null` when not grouping); `settlement_amount` is its full amount.
 
 Two receivable accounts grouped by customer, filtered to disputed charges (the second account's section and the `Initech` group are elided):
 
@@ -1364,6 +1364,8 @@ Two receivable accounts grouped by customer, filtered to disputed charges (the s
     "link_key": "applies_to",
     "basis": "specific-then-fifo-by-transaction-date",
     "matching": {
+      "scope": "shown_items",
+      "allocated": { "settlements": 0, "amount": 0, "amount_display": "0.00" },
       "linked": { "settlements": 0, "amount": 0, "amount_display": "0.00" },
       "fifo": { "settlements": 1, "amount": 2000, "amount_display": "20.00" }
     },
@@ -1390,6 +1392,8 @@ Two receivable accounts grouped by customer, filtered to disputed charges (the s
             "net": 10000,
             "net_credit": false,
             "matching": {
+              "scope": "shown_items",
+              "allocated": { "settlements": 0, "amount": 0, "amount_display": "0.00" },
               "linked": { "settlements": 0, "amount": 0, "amount_display": "0.00" },
               "fifo": { "settlements": 0, "amount": 0, "amount_display": "0.00" }
             },
@@ -1421,6 +1425,8 @@ Two receivable accounts grouped by customer, filtered to disputed charges (the s
           "net_credit": false
         },
         "matching": {
+          "scope": "shown_items",
+          "allocated": { "settlements": 0, "amount": 0, "amount_display": "0.00" },
           "linked": { "settlements": 0, "amount": 0, "amount_display": "0.00" },
           "fifo": { "settlements": 0, "amount": 0, "amount_display": "0.00" }
         },
@@ -1441,6 +1447,8 @@ Two receivable accounts grouped by customer, filtered to disputed charges (the s
         "net": 10000,
         "net_credit": false,
         "matching": {
+          "scope": "shown_items",
+          "allocated": { "settlements": 0, "amount": 0, "amount_display": "0.00" },
           "linked": { "settlements": 0, "amount": 0, "amount_display": "0.00" },
           "fifo": { "settlements": 0, "amount": 0, "amount_display": "0.00" }
         },
@@ -1491,7 +1499,8 @@ Two receivable accounts grouped by customer, filtered to disputed charges (the s
           "resolved_by": "reference"
         },
         "reason": "other_account",
-        "fallback": "fifo"
+        "fallback": "fifo",
+        "allocation": null
       }
     ]
   }

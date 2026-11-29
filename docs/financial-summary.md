@@ -127,8 +127,11 @@ of the payable selection.
   `count` and `total` both `null`. For overdue issued invoices and bills, run
   `bk document aging` or call MCP `document_aging`.
 - `aged_receivables` and `aged_payables` separately count open charges more than
-  30 days old by posting date, after specific `applies_to` links and FIFO
-  matching within each account. These totals do not establish payment deadlines.
+  30 days old by posting date, after document allocations, payment links,
+  `applies_to` links and FIFO matching within each account, exactly as
+  `report aging` does (links recorded after the end date are ignored, and a
+  reversed transaction cancels against its reversal). These totals do not
+  establish payment deadlines.
 
 - `stale_holds` counts open card authorizations strictly older than seven days
   as of the summary end date. Use `--stale-hold-age-days` on the CLI or

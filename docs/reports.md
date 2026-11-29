@@ -9,7 +9,8 @@ example commands and the three company slugs.
 Customer and supplier activity uses typed invoices and bills linked to
 fictional counterparties. Use `document aging` (MCP `document_aging`) for due
 dates and open balances, and `report aging --group-by-counterparty` to group the
-receivable account by customer. Invoices and bills post without a tax
+receivable account by customer. Both apply the demo payments by their
+allocations, so the partly paid invoice shows the same open amount in each. Invoices and bills post without a tax
 category, so `report tax-summary` and `report schedule-c` show the tagged
 journals instead: a gross-receipts retainer, a workshop fee, store sales and
 their cost, supplies, contractor payments and loan interest, all dated this
@@ -29,25 +30,37 @@ or MCP `audit_log` with `{"action":"demo_seed"}`. Inspect generated postings
 with `bk --db demo.db --company personal txn list --filter-metadata beankeeper_source=demo`
 or MCP `txn_list` with `{"company":"personal","meta":["beankeeper_source=demo"]}`.
 
-## Payment links in aging and settlement reports
+## Allocations and payment links in aging and settlement reports
 
-`bk report aging` (whose default method is `specific`), settlement-mode
-reconciliation and the summary's aged-balance attention items match a payment
-to the charge it is linked to. Link it with
-`bk txn link PAYMENT CHARGE --kind payment` (MCP `txn_link` with
-`kind: "payment"`) or name the charge in its `applies_to` metadata. The link
-points from the payment to its charge; a tag shared by both links nothing.
-Payment links get the same checks as metadata links and are used when present;
-a metadata link that names other transactions is reported as
-`disagrees_with_payment_link`. `bk report aging --method fifo` ignores every
-link.
+`bk report aging` (whose default method is `specific`) and the summary's
+aged-balance attention items apply each payment by its document allocations
+first, for their exact amounts, then by its payment links, then by its
+`applies_to` metadata, and anything left oldest-first. Settlement-mode
+reconciliation matches a payment to the charge its payment links or metadata
+name. Link a journal payment with `bk txn link PAYMENT CHARGE --kind payment`
+(MCP `txn_link` with `kind: "payment"`, `source_id` the payment and
+`target_id` the charge) or name the charge in its `applies_to` metadata. The
+link points from the payment to its charge; a tag shared by both links
+nothing, and a payment link recorded the other way round is refused.
+
+Payment links get the same checks as metadata links and apply only to the
+targets they validly resolve to. When one applies, a metadata link that names
+other transactions is reported as `disagrees_with_payment_link`; when none
+applies, each is reported with its own reason and the metadata link applies.
+An allocation or payment link that does not apply at the report date is
+reported too: `allocated_after_as_of`, `allocation_reversed`,
+`link_after_as_of` (the link was recorded after the as-of date),
+`reversed_direction` and `charge_reversed`. A transaction reversed with
+`txn reverse` and its reversal cancel out. `bk report aging --method fifo`
+ignores every allocation and link.
 
 Aging reports how the result was reached. `matching` gives the number of
-settlements and the amount applied by link and oldest-first (FIFO), at the top
-level, per account and per counterparty group, and every open item lists the
-settlements applied to it in `applied[]`. The table prints a `Matching:` line
-and a `Note:` when any amount was applied FIFO, since those ages assume the
-oldest charges were paid first. CSV adds the four matching columns, and an
+settlements and the amount applied by allocation, by link and oldest-first
+(FIFO), at the top level, per account and per counterparty group, with a
+`scope` that is `shown_items` under `--filter-metadata`. Every open item lists
+the settlements applied to it in `applied[]`. The table prints a `Matching:`
+line and a `Note:` when any amount was applied FIFO, since those ages assume
+the oldest charges were paid first. CSV adds six matching columns, and an
 `applied` column with `--detail`.
 
 Each metadata target resolves against every posted transaction in the company:
@@ -83,7 +96,8 @@ Choose the link by how the invoice was recorded:
 
 - A typed invoice or bill (`document draft` and `document issue`): allocate the
   payment with `document allocate` or MCP `document_allocate`, which applies it
-  to several documents in one call. `document aging` ages these by due date.
+  to several documents in one call. `document aging` ages these by due date,
+  and `report aging` applies the same allocations by posting date.
 - A journal-only charge: post the payment with `applies_to` in its metadata.
   `applies_to` is reserved, so `txn meta set` cannot add it later; link an
   already posted payment with `txn link PAYMENT CHARGE --kind payment`.

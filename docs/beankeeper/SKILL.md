@@ -157,7 +157,10 @@ with `{"company":"acme","source_id":43,"target_id":42,"kind":"refund"}`.
 Point a refund at its original charge or a payment at its invoice: the
 source is the refund or payment and the target is the charge. A `payment`
 link is honoured by `report aging`, settlement reconciliation and summary
-attention items. Other
+attention items, from the day it is recorded. A `payment` link the wrong way
+round (charge to payment) is refused with a `VALIDATION` error naming the
+order to use; one whose direction cannot be told is recorded with
+`warnings`, which you should pass on. Other
 kinds are `transfer`, `adjustment`, `recategorization`, and `related`.
 Use the `links` array from either transaction in `txn_show` or `txn_list`.
 Lists hide links to either side of a reversed pair unless you pass
@@ -179,16 +182,18 @@ link with the payment:
 - **Typed invoices and bills** (`document_draft` / `document_issue`): post the
   payment, then apply it to one or more documents in one `document_allocate`
   call (`bk document allocate`). `document_aging` then ages what is still open
-  by due date, per document and party.
+  by due date, per document and party, and `report` kind `aging` applies each
+  allocation exactly, so both reports agree on what each document still owes.
 - **Journal-only charges** (an invoice posted with `txn_post`): post the
   payment with `meta` `{"applies_to":"INV-102"}`, the charge's reference, or
   `"txn:<id>"` for its transaction ID. Check the result's `settlement_link`.
   For a payment already posted without one, use `txn_link` with kind
-  `payment`, the payment as `source_id` and the charge as `target_id`.
+  `payment`, the payment as `source_id` and the charge as `target_id`
+  (`bk txn link PAYMENT CHARGE --kind payment`).
   `applies_to` is reserved, so `txn_meta_set` cannot add it.
-- `report` kind `aging` ages journal charges on an account by posting date and
-  honours these links by default (`method: specific`). Do not combine its
-  totals with `document_aging`: invoice and bill postings appear in both.
+- `report` kind `aging` ages charges on an account by posting date and honours
+  allocations and these links by default (`method: specific`). Do not combine
+  its totals with `document_aging`: invoice and bill postings appear in both.
 
 ## Record first and inform the owner
 
@@ -773,7 +778,7 @@ older binaries. `verify` detects mismatched or missing cutoff state.
 | `bk report 1099` | Vendor debit totals from payee metadata, filtered by threshold |
 | `bk report budget-variance` | Budget vs actual comparison |
 | `bk report ledger` | General ledger / account statement with running balances |
-| `bk report aging` | Receivables/payables aging buckets (linked-invoice matching with oldest-first fallback by default, or FIFO; by transaction date) |
+| `bk report aging` | Receivables/payables aging buckets (allocations and links first with oldest-first fallback by default, or FIFO; by transaction date) |
 | `bk reconcile statement/list` | Match and lock monthly statements, get an undo receipt, and list account months that still need statements |
 | `bk report reconciliation` | Bank balances by default; `--mode settlement --statement ID` compares AR/AP charge applications with statement net, listing short pays, overpays and linked/unmatched credits. Supports metadata filters/grouping |
 | `bk contractor-tax review/worksheet/preview` | Review dated contractor payments and prepare or preview the redacted 2025 worksheet |
@@ -1200,22 +1205,33 @@ keep their original age; unapplied credit is not shown under a filter.
 - To age per customer or vendor, post with JSON metadata such as
   `-m '{"customer":"Globex"}'`. Missing keys and non-JSON metadata go to
   `(unassigned)`.
-- Linked settlements are applied to their charge by default (`method:
-  "specific"`). The link points from the payment to the charge; it is not a
-  tag both share. Link a payment, credit note or reversal to its invoice with
-  `bk txn link PAYMENT INVOICE --kind payment` (MCP `txn_link`), or post the
-  invoice with a reference (`-r INV-102`) and the payment with
-  `-m '{"applies_to":"INV-102"}'`. Excess and unlinked amounts fall back to
-  FIFO; `--method fifo` ignores every link. Broken links are warned about and
-  listed in `data.unmatched_links` (`source` is `payment_link` or `metadata`),
-  each naming the transaction it `resolved` to and how (`resolved_by`). When a
-  settlement has payment links they are used, and a metadata link that names
-  other transactions is listed as `disagrees_with_payment_link`.
-- Read `data.matching` before you report ages: `linked` and `fifo` give the
-  number of settlements and the amount applied each way. Any `fifo` amount
-  means some ages assume oldest-first payment; say so, and offer to link the
-  payments. Each open item's `applied[]` lists the settlements applied to it
-  with `by: "link"` or `"fifo"`; table output shows them with `--detail`.
+- By default (`method: "specific"`) each settlement is applied by its
+  document allocations first (exact amounts), then its payment links, then its
+  metadata link, then FIFO for anything left; `--method fifo` ignores
+  allocations and links. Typed invoices and bills: `document_allocate`.
+  Journal-only charges: `applies_to` when the payment is posted (`-r INV-102`
+  on the invoice, `-m '{"applies_to":"INV-102"}'` on the payment), or
+  `bk txn link PAYMENT INVOICE --kind payment` (MCP `txn_link`) afterwards. The
+  link points from the payment to the charge; it is not a tag both share. A
+  `txn reverse` reversal needs no link: it and its original cancel out.
+- Unused allocations and links are warned about and listed in
+  `data.unmatched_links` with `source` (`allocation`, `payment_link` or
+  `metadata`), `reason`, `fallback` (what applied instead) and, for
+  allocations, an `allocation` object; each names the transaction it
+  `resolved` to and how (`resolved_by`). A payment link applies only to a
+  target it validly resolves to; when one applies, a metadata link naming
+  other transactions is `disagrees_with_payment_link`, and when none does, the
+  metadata link applies. Reasons to explain to the owner include
+  `reversed_direction` (link recorded charge to payment: undo it and link
+  the other way), `link_after_as_of` (linked after the report date),
+  `allocated_after_as_of`, `allocation_reversed` and `charge_reversed`.
+- Read `data.matching` before you report ages: `allocated`, `linked` and
+  `fifo` give the number of settlements and the amount applied each way, and
+  `scope` is `shown_items` under `--filter-metadata`. Any `fifo` amount means
+  some ages assume oldest-first payment; say so, and offer to allocate or
+  link the payments. Each open item's `applied[]` lists the settlements
+  applied to it with `by: "allocation"`, `"link"` or `"fifo"`; table output
+  shows them with `--detail`.
 - Link by transaction id only with `"applies_to":"txn:57"` (or `--meta
   applies_to=txn:57`). The `txn:` prefix is reserved: posting, proposing and
   importing reject a new reference that starts with it in any case, so
@@ -1235,7 +1251,10 @@ keep their original age; unapplied credit is not shown under a filter.
   never rejected.
 - Overpayments become unapplied credit: `net` is negative and `net_credit` is
   `true`. Refunds and chargebacks are charges that consume it.
-- `--as-of` ignores later-dated transactions, so past period ends are stable.
+- `--as-of` ignores later-dated transactions, allocations not yet effective
+  or already revoked, and payment links recorded later, so past period ends
+  are stable. An `applies_to` link is part of its payment and counts whenever
+  the payment does.
 
 ### Reconcile an account against a statement
 
