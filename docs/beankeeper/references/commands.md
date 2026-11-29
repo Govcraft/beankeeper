@@ -931,7 +931,8 @@ bk --company acme txn list --count   # Count only, no rows
 - `--direction {debit|credit}`: Filter entry direction
 - `--limit N` (default: 50), `--offset N` (default: 0): Pagination. JSON includes `meta.pagination` with filtered totals and `has_more`; table output signals truncation on stderr unless quiet.
 - `--include-reversed`: Include both sides of reversed pairs in matching rows, counts, and pagination totals. MCP uses `"include_reversed": true`. Both sides are hidden by default.
-- `--include-recategorized`: Let `--account`, `--tax-category`, `--direction` and amount filters match lines that an active recategorization moved away, and the correction's offsetting lines. By default those lines are hidden, so an account listing shows only what the account holds now and a fully drained account lists nothing. Counts and pagination totals follow the same rule. MCP uses `"include_recategorized": true`.
+- `--include-recategorized`: Let `--account`, `--tax-category`, `--direction` and amount filters match lines that an active recategorization moved away, and the correction's offsetting lines. By default, whenever one of those entry filters is given, those lines are hidden, so an account listing shows only what the account holds now and a fully drained account lists nothing. Without an entry filter nothing is hidden. A split line kept on the source account is not hidden. While lines are hidden, a correction also matches `--description`, `--reference`, `--metadata` and `--filter-metadata` through the transaction it corrects. With `--from` or `--to`, a move is hidden only when the original and the correction both fall in the window; a move that crosses the window lists both lines as stored, matching `report balance` for the same dates. Counts and pagination totals follow the same rule. MCP uses `"include_recategorized": true`.
+- A recategorization correction in the results carries `recategorizes` with the ID of the transaction it corrects, and the table prints a "Transaction N recategorizes transaction M." line below the rows.
 - `--count`: Return count only
 
 ### `bk txn meta set/unset`
@@ -1050,8 +1051,9 @@ the source account, they hide the original while the move stands, along with
 the adjustment's offsetting line; filtered by the destination, they show the
 adjustment. Use `--include-recategorized` or MCP `"include_recategorized": true`
 to list every stored line. `txn show` on the original lists each active move
-in `recategorized` with `entry_id`, `from_account`, `to_account`,
-`correction_id`, `receipt_id` and `date`. After undo, lists hide the
+in `recategorized` with `entry_id`, `from_account`, `to_accounts` (every
+destination account, including the source account when a split keeps part
+of the line there), `split`, `correction_id`, `receipt_id` and `date`. After undo, lists hide the
 adjustment and its mirror by default and show the original under its source
 account again. Use `--include-reversed` or MCP `"include_reversed": true` to
 see the undone pair.

@@ -377,9 +377,14 @@ The atomic audit action is `reverse`, associated with the original ID;
 Results and pagination totals hide both sides of reversed pairs by default.
 Pass `--include-reversed` on the CLI or `"include_reversed": true` in MCP to
 include them. The same filter applies when requesting only the count.
-Account and other entry filters also skip lines an active recategorization
-moved away, with the correction's offsetting lines. Pass
-`--include-recategorized` or `"include_recategorized": true` to match them.
+Account, tax category, direction and amount filters also skip lines an active
+recategorization moved away, with the correction's offsetting lines, when
+the original and the correction both fall inside any `from`/`to` window. A
+correction then also matches description, reference and metadata filters
+through the transaction it corrects. Pass `--include-recategorized` or
+`"include_recategorized": true` to match every stored line. A row that is a
+recategorization correction carries `recategorizes`, the ID of the
+transaction it corrects; other rows omit the key.
 
 ```json
 {
@@ -1009,7 +1014,9 @@ entries and `attachments` included. Each entry also carries:
   `statement` (or `null`) and `status` (`cleared` or `reconciled`).
 
 When an active recategorization moved a line on this transaction,
-`recategorized` lists each move with `entry_id`, `from_account`, `to_account`,
+`recategorized` lists each move with `entry_id`, `from_account`,
+`to_accounts` (destination accounts in request order; a split lists each,
+including the source account if it keeps part of the line), `split`,
 `correction_id` (the correcting transaction), `receipt_id` (for `audit_undo`)
 and `date`. The key is omitted when nothing was moved, and stored entries
 are unchanged.
