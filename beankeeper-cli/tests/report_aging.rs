@@ -2775,9 +2775,18 @@ fn a_payment_link_reversed_on_one_account_is_reported_there_with_the_fix() {
     // and charges 1110; S charges 1100 and settles 1110.
     let t = l.post_id("2026-06-01", "1110", "1100", "50", Ref("XFER-T", None));
     let s = l.post_id("2026-06-02", "1100", "1110", "50", Ref("XFER-S", None));
-    // On 1110, S pays T: accepted without a warning.
+    // On 1110, S pays T; on 1100 the same link is reversed. It is recorded,
+    // with a warning that names both accounts.
     let link = l.link_payment_json(s, t);
-    assert!(link.get("warnings").is_none(), "{link}");
+    assert_eq!(
+        link["warnings"],
+        serde_json::json!([format!(
+            "payment link direction differs by account: #{s} settles #{t} on account 1110 but \
+             is the charge on account 1100; aging on 1100 reports this link as \
+             reversed_direction and matches #{t} oldest-first there"
+        )]),
+        "{link}"
+    );
 
     let east = l.aging(&["--account", "1110"]);
     assert!(unmatched_entries(&east).is_empty(), "{east}");
