@@ -6,6 +6,7 @@ use serde::{Serialize, Serializer, ser::Error as _};
 
 use super::super::{
     posting_output::{ProposalCreationJson, ProposalJson},
+    report_aging::LinkNote,
     txn_clear::ClearanceResponse,
 };
 use super::{PostingOutcome, describe_posting, orphaned_correlations};
@@ -26,6 +27,7 @@ use crate::db::{
     holds::{EntryStatus, SettlementOutcome, SettlementResult},
     ids::{EntryId, TransactionId},
     proposals::{Proposal, ProposalCreation},
+    recategorized::MovedLine,
     transactions::PostResult,
 };
 use crate::error::CliError;
@@ -40,6 +42,8 @@ pub(super) struct ListPage {
     pub rows: Vec<TransactionRow>,
     pub entries: HashMap<TransactionId, Vec<EntryRow>>,
     pub links: HashMap<TransactionId, Vec<TxnLink>>,
+    /// The original transaction each recategorization correction on the page corrects.
+    pub recategorizes: HashMap<TransactionId, TransactionId>,
     pub pagination: Pagination,
 }
 
@@ -49,6 +53,7 @@ pub(super) struct TransactionDetails {
     pub attachments: Vec<AttachmentRow>,
     pub clearings: HashMap<EntryId, Vec<Clearing>>,
     pub links: Vec<TxnLink>,
+    pub moved: Vec<MovedLine>,
 }
 
 pub(super) enum ReviewProposal {
@@ -85,13 +90,38 @@ impl Serialize for ReviewProposal {
     }
 }
 
+/// A stored line returned with a posting, for later project attribution.
+#[derive(Serialize)]
+pub(super) struct PostedEntry {
+    id: EntryId,
+    account_code: String,
+    direction: beankeeper::types::DebitOrCredit,
+}
+
+impl From<EntryRow> for PostedEntry {
+    fn from(row: EntryRow) -> Self {
+        Self {
+            id: row.id,
+            account_code: row.account_code,
+            direction: row.direction,
+        }
+    }
+}
+
 pub(super) enum TxnData {
     Posted {
         outcome: PostingOutcome,
         status: EntryStatus,
+        /// What a written `applies_to` link resolves to now.
+        settlement_link: Option<LinkNote>,
+        entries: Vec<PostedEntry>,
     },
     Settled(SettlementOutcome),
-    Proposed(ProposalCreation),
+    Proposed {
+        result: ProposalCreation,
+        /// What a written `applies_to` link resolves to now.
+        settlement_link: Option<LinkNote>,
+    },
     CorrectionProposed(PendingCorrection),
     Proposals(Vec<ReviewProposal>),
     Resolved(ReviewProposal),
@@ -117,6 +147,15 @@ pub struct TxnResponse {
     pub(super) data: TxnData,
 }
 
+/// A write result with the note on its settlement link, when one was written.
+#[derive(Serialize)]
+struct WithLinkNote<'a, T> {
+    #[serde(flatten)]
+    result: T,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    settlement_link: Option<&'a LinkNote>,
+}
+
 #[derive(Serialize)]
 struct RecategorizationJson<'a> {
     #[serde(flatten)]
@@ -139,6 +178,15 @@ struct TransactionWithLinks<'a, T> {
 }
 
 #[derive(Serialize)]
+struct DetailsJson<'a, T> {
+    #[serde(flatten)]
+    transaction: TransactionWithLinks<'a, T>,
+    /// Lines an active recategorization moved to another account.
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    recategorized: &'a [MovedLine],
+}
+
+#[derive(Serialize)]
 struct LinkJson<'a> {
     #[serde(flatten)]
     link: &'a TxnLink,
@@ -146,14 +194,67 @@ struct LinkJson<'a> {
     desktop_path: Option<String>,
 }
 
+#[derive(Serialize)]
+struct ListRowJson<'a, T> {
+    #[serde(flatten)]
+    transaction: TransactionWithLinks<'a, T>,
+    /// The original transaction, when this row is a recategorization correction.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recategorizes: Option<TransactionId>,
+}
+
+impl ListPage {
+    /// The rows as a table, then one line per correction naming its original.
+    fn write_table(&self, use_color: bool, out: &mut dyn Write) -> Result<(), CliError> {
+        writeln!(
+            out,
+            "{}",
+            table::render_transaction_list(&self.rows, use_color)
+        )?;
+        for row in &self.rows {
+            if let Some(original) = self.recategorizes.get(&row.id) {
+                writeln!(
+                    out,
+                    "Transaction {} recategorizes transaction {original}.",
+                    row.id
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One sentence describing an active move of a line on the shown transaction.
+fn write_moved_line(moved: &MovedLine, out: &mut dyn Write) -> Result<(), CliError> {
+    let (verb, preposition) = if moved.split {
+        ("split", "into")
+    } else {
+        ("moved", "to")
+    };
+    writeln!(
+        out,
+        "Entry {} {verb} from {} {preposition} {} by transaction {} on {}. Use receipt {} to undo it.",
+        moved.entry_id,
+        moved.from_account,
+        moved.to_accounts.join(", "),
+        moved.correction_id,
+        moved.date,
+        moved.receipt_id
+    )?;
+    Ok(())
+}
+
 impl Serialize for ListPage {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         json::transaction_list_data(&self.rows, &self.entries)
             .into_iter()
             .zip(&self.rows)
-            .map(|(transaction, row)| TransactionWithLinks {
-                transaction,
-                links: self.links.get(&row.id).map_or(&[], Vec::as_slice),
+            .map(|(transaction, row)| ListRowJson {
+                transaction: TransactionWithLinks {
+                    transaction,
+                    links: self.links.get(&row.id).map_or(&[], Vec::as_slice),
+                },
+                recategorizes: self.recategorizes.get(&row.id).copied(),
             })
             .collect::<Vec<_>>()
             .serialize(serializer)
@@ -169,11 +270,48 @@ impl Serialize for TransactionDetails {
             &self.clearings,
         )
         .map_err(S::Error::custom)?;
-        TransactionWithLinks {
-            transaction,
-            links: &self.links,
+        DetailsJson {
+            transaction: TransactionWithLinks {
+                transaction,
+                links: &self.links,
+            },
+            recategorized: &self.moved,
         }
         .serialize(serializer)
+    }
+}
+
+/// A posting result, or the proposal it created, with its settlement link note.
+fn serialize_posting<S: Serializer>(
+    outcome: &PostingOutcome,
+    status: EntryStatus,
+    settlement_link: Option<&LinkNote>,
+    entries: &[PostedEntry],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    struct PostingJson<'a, T> {
+        #[serde(flatten)]
+        result: T,
+        status: EntryStatus,
+        #[serde(skip_serializing_if = "<[PostedEntry]>::is_empty")]
+        entries: &'a [PostedEntry],
+    }
+    match outcome {
+        PostingOutcome::Posted(result) => WithLinkNote {
+            result: PostingJson {
+                result: json::post_result_payload(*result),
+                status,
+                entries,
+            },
+            settlement_link,
+        }
+        .serialize(serializer),
+        PostingOutcome::Proposed(result) => WithLinkNote {
+            result: ProposalCreationJson(result),
+            settlement_link,
+        }
+        .serialize(serializer),
     }
 }
 
@@ -181,21 +319,17 @@ impl Serialize for TxnResponse {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match &self.data {
             TxnData::Posted {
-                outcome: PostingOutcome::Posted(result),
+                outcome,
                 status,
-            } => {
-                #[derive(Serialize)]
-                struct PostingJson<T> {
-                    #[serde(flatten)]
-                    result: T,
-                    status: EntryStatus,
-                }
-                PostingJson {
-                    result: json::post_result_payload(*result),
-                    status: *status,
-                }
-                .serialize(serializer)
-            }
+                settlement_link,
+                entries,
+            } => serialize_posting(
+                outcome,
+                *status,
+                settlement_link.as_ref(),
+                entries,
+                serializer,
+            ),
             TxnData::Reversed { result, .. } => {
                 #[derive(Serialize)]
                 struct ReversalJson<T> {
@@ -214,12 +348,17 @@ impl Serialize for TxnResponse {
                 }
                 .serialize(serializer)
             }
-            TxnData::Posted {
-                outcome: PostingOutcome::Proposed(result),
-                ..
+            TxnData::Proposed {
+                result,
+                settlement_link,
+            } => WithLinkNote {
+                result: ProposalCreationJson(result),
+                settlement_link: settlement_link.as_ref(),
             }
-            | TxnData::Settled(SettlementOutcome::Proposed(result))
-            | TxnData::Proposed(result) => ProposalCreationJson(result).serialize(serializer),
+            .serialize(serializer),
+            TxnData::Settled(SettlementOutcome::Proposed(result)) => {
+                ProposalCreationJson(result).serialize(serializer)
+            }
             TxnData::Settled(SettlementOutcome::Posted(result)) => {
                 #[derive(Serialize)]
                 struct SettlementJson<'a> {
@@ -357,7 +496,7 @@ impl TxnResponse {
     ) -> Result<(), CliError> {
         match &self.data {
             TxnData::Settled(SettlementOutcome::Proposed(_))
-            | TxnData::Proposed(_)
+            | TxnData::Proposed { .. }
             | TxnData::CorrectionProposed(_)
             | TxnData::Proposals(_)
             | TxnData::Resolved(_) => {
@@ -368,13 +507,7 @@ impl TxnResponse {
             TxnData::List(page) if format == OutputFormat::Csv => {
                 write!(out, "{}", csv::render_transactions(&page.rows)?)?;
             }
-            TxnData::List(page) => {
-                writeln!(
-                    out,
-                    "{}",
-                    table::render_transaction_list(&page.rows, use_color)
-                )?;
-            }
+            TxnData::List(page) => page.write_table(use_color, out)?,
             TxnData::Count(count) => writeln!(out, "{count}")?,
             TxnData::Details(details) if format == OutputFormat::Csv => {
                 write!(
@@ -393,6 +526,9 @@ impl TxnResponse {
                 writeln!(out, "{rendered}")?;
                 for link in &details.links {
                     writeln!(out, "{}", link.spec())?;
+                }
+                for moved in &details.moved {
+                    write_moved_line(moved, out)?;
                 }
                 if !details.attachments.is_empty() {
                     writeln!(
@@ -442,7 +578,18 @@ impl TxnResponse {
 
     fn describe(&self, format: OutputFormat) {
         match &self.data {
-            TxnData::Posted { outcome, status } => describe_posting(outcome, *status),
+            TxnData::Posted {
+                outcome,
+                status,
+                settlement_link,
+                ..
+            } => {
+                describe_posting(outcome, *status);
+                describe_link_note(settlement_link.as_ref());
+            }
+            TxnData::Proposed {
+                settlement_link, ..
+            } => describe_link_note(settlement_link.as_ref()),
             TxnData::Settled(SettlementOutcome::Posted(result)) => {
                 eprintln!(
                     "Hold #{} settled as transaction #{}. The posted amount differs by {}.",
@@ -493,6 +640,13 @@ impl TxnResponse {
             }
             _ => {}
         }
+    }
+}
+
+/// Print what a written settlement link resolves to, one line per target and warning.
+fn describe_link_note(note: Option<&LinkNote>) {
+    for line in note.map(LinkNote::lines).unwrap_or_default() {
+        eprintln!("{line}");
     }
 }
 

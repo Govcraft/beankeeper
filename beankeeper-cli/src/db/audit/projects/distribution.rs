@@ -2,7 +2,7 @@
 
 use beankeeper::types::{AccountType, DebitOrCredit};
 use chrono::NaiveDate;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::params;
 
 use crate::{
     db::{
@@ -12,7 +12,8 @@ use crate::{
         periods,
         projects::{
             BillableState, EntryDistribution, ProfitEntry, ProjectError, ProjectId, ProjectSplit,
-            ProjectSplitId, SplitInput, check_splits, decode, find_project, get_entry,
+            ProjectSplitId, SplitInput, check_splits, current_distribution, decode, find_project,
+            get_entry,
         },
     },
     error::CliError,
@@ -36,7 +37,7 @@ pub(in crate::db::audit) fn set_splits(
         return Err(ProjectError::InvalidDate.into());
     }
     periods::ensure_open(company.read(), company.slug(), day)?;
-    let before = latest(company, entry_id)?;
+    let before = current_distribution(company, entry_id)?;
     if before
         .as_ref()
         .is_some_and(|previous| previous.effective_on >= day)
@@ -64,14 +65,6 @@ pub(in crate::db::audit) fn set_splits(
         }
     }
     persist(tx, actor, company, &entry, day, splits)
-}
-
-fn latest(company: &Company<'_>, entry: EntryId) -> Result<Option<EntryDistribution>, CliError> {
-    let previous: Option<String> = company.read().query_row(
-        "SELECT data FROM project_distributions WHERE company_slug=?1 AND entry_id=?2 ORDER BY effective_on DESC LIMIT 1",
-        params![company.slug(), entry], |row| row.get(0),
-    ).optional()?;
-    previous.as_deref().map(decode).transpose()
 }
 
 fn ensure_not_billed(

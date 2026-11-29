@@ -10,10 +10,14 @@ use crate::error::CliError;
 const INITIAL_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(1);
 const RESTORE_VERSION_NUMBER: i64 = 38;
 const STATEMENT_CORRECTIONS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(53);
-const LATEST_VERSION: i64 = 57;
+const LATEST_VERSION: i64 = 58;
 const MAINTENANCE_PROPOSALS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(55);
-const BULK_CORRECTIONS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(56);
-pub(super) const RULE_CONDITIONS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(57);
+/// Split recategorization receipts and proposals that older readers cannot decode.
+const SPLIT_RECATEGORIZATION_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(56);
+/// Batch receipts and frozen bulk proposals that older readers cannot undo or decode.
+const BULK_CORRECTIONS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(57);
+/// Rules with direction, amount and counterparty conditions and optional actions.
+pub(super) const RULE_CONDITIONS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(58);
 pub(super) const STRIPE_AGENT_EVIDENCE_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(54);
 const BOOKKEEPING_PROPOSALS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(52);
 pub(super) const PROJECT_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(48);
@@ -466,6 +470,13 @@ fn apply_subledger_migrations(conn: &Connection, version: SchemaVersion) -> Resu
             Ok(())
         })?;
     }
+    if version < SPLIT_RECATEGORIZATION_SCHEMA_VERSION {
+        migrate_with_writer(
+            conn,
+            SPLIT_RECATEGORIZATION_SCHEMA_VERSION,
+            apply_split_recategorization_schema,
+        )?;
+    }
     if version < BULK_CORRECTIONS_SCHEMA_VERSION {
         migrate_with_writer(
             conn,
@@ -480,6 +491,29 @@ fn apply_subledger_migrations(conn: &Connection, version: SchemaVersion) -> Resu
             apply_rule_conditions_schema,
         )?;
     }
+    Ok(())
+}
+
+/// Mark the ledger as able to hold split recategorization receipts.
+///
+/// A split receipt or proposal records `split` lines in place of `to_account`.
+/// Readers built before splits fail to decode it and lose their receipt
+/// listing, so the version step makes them refuse the book instead. The step
+/// changes no tables, so it can be renumbered freely when branches merge.
+fn apply_split_recategorization_schema(conn: &Connection) -> Result<(), CliError> {
+    conn.execute(
+        "INSERT INTO schema_version (version) VALUES (?1)",
+        [SPLIT_RECATEGORIZATION_SCHEMA_VERSION],
+    )?;
+    Ok(())
+}
+
+/// Reject older readers that cannot undo batch receipts or decode bulk proposals.
+fn apply_bulk_corrections_schema(conn: &Connection) -> Result<(), CliError> {
+    conn.execute(
+        "INSERT INTO schema_version (version) VALUES (?1)",
+        [BULK_CORRECTIONS_SCHEMA_VERSION],
+    )?;
     Ok(())
 }
 
@@ -516,15 +550,6 @@ fn apply_rule_conditions_schema(conn: &Connection) -> Result<(), CliError> {
         )?;
         Ok(())
     })
-}
-
-/// Reject older readers that cannot undo batch receipts or decode bulk proposals.
-fn apply_bulk_corrections_schema(conn: &Connection) -> Result<(), CliError> {
-    conn.execute(
-        "INSERT INTO schema_version (version) VALUES (?1)",
-        [BULK_CORRECTIONS_SCHEMA_VERSION],
-    )?;
-    Ok(())
 }
 
 fn apply_stripe_agent_evidence_schema(conn: &Connection) -> Result<(), CliError> {
@@ -3030,6 +3055,51 @@ mod tests {
     }
 
     #[test]
+    fn bulk_corrections_gate_upgrades_v55_and_v56_books() -> Result<(), CliError> {
+        use crate::db::{Actor, Db, create_company};
+
+        assert_eq!(i64::from(BULK_CORRECTIONS_SCHEMA_VERSION), 57);
+        assert_eq!(i64::from(RULE_CONDITIONS_SCHEMA_VERSION), 58);
+        assert_eq!(CURRENT_VERSION, RULE_CONDITIONS_SCHEMA_VERSION);
+        for from in [
+            MAINTENANCE_PROPOSALS_SCHEMA_VERSION,
+            SPLIT_RECATEGORIZATION_SCHEMA_VERSION,
+        ] {
+            let directory = tempfile::tempdir()?;
+            let path = directory.path().join("books.db");
+            let db = Db::open(&path, None)?;
+            Granted::<Admin>::with_db(&db, &Actor::new("fixture".parse()?), |grant| {
+                create_company(grant, &"acme".parse()?, &"Acme".parse()?, None)
+            })?;
+            db.conn()
+                .execute("DELETE FROM schema_version WHERE version > ?1", [from])?;
+            assert_eq!(stored_schema(db.read())?, from);
+            drop(db);
+
+            let migrated = upgrade_plaintext_fixture(&path)?;
+            assert_eq!(stored_schema(migrated.read())?, CURRENT_VERSION);
+            let mut added = migrated
+                .conn()
+                .prepare("SELECT version FROM schema_version WHERE version > ?1 ORDER BY rowid")?;
+            let added = added
+                .query_map([from], |row| row.get(0))?
+                .collect::<Result<Vec<i64>, _>>()?;
+            let expected: Vec<i64> = [
+                SPLIT_RECATEGORIZATION_SCHEMA_VERSION,
+                BULK_CORRECTIONS_SCHEMA_VERSION,
+                RULE_CONDITIONS_SCHEMA_VERSION,
+            ]
+            .into_iter()
+            .filter(|version| *version > from)
+            .map(i64::from)
+            .collect();
+            assert_eq!(added, expected);
+            crate::db::verification::VerifiedLedger::read(&migrated)?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn summary_reads_a_v22_snapshot_without_migration() -> Result<(), CliError> {
         use crate::commands::setup::{StatementImportSummary, statement_import_summary};
         use crate::db::{Actor, Db, create_company};
@@ -3659,7 +3729,7 @@ mod tests {
     }
 
     #[test]
-    fn v57_keeps_description_rules_matching_and_requires_a_condition() -> Result<(), CliError> {
+    fn v58_keeps_description_rules_matching_and_requires_a_condition() -> Result<(), CliError> {
         use super::super::{audit, companies::Company, rules};
 
         let conn = v17_connection()?;
@@ -3798,6 +3868,7 @@ mod tests {
                 STATEMENT_CORRECTIONS_SCHEMA_VERSION,
                 STRIPE_AGENT_EVIDENCE_SCHEMA_VERSION,
                 MAINTENANCE_PROPOSALS_SCHEMA_VERSION,
+                SPLIT_RECATEGORIZATION_SCHEMA_VERSION,
                 BULK_CORRECTIONS_SCHEMA_VERSION,
                 RULE_CONDITIONS_SCHEMA_VERSION,
             ]

@@ -102,8 +102,21 @@ pub struct StatementReview {
     batch_id: StatementBatchId,
     #[serde(with = "hash_text")]
     preview_sha256: Sha256Hex,
+    /// Number of statement rows, to confirm the source matches the owner's export.
+    row_count: usize,
     #[serde(flatten)]
     batch: FrozenBatch,
+}
+
+impl StatementReview {
+    fn new(batch_id: StatementBatchId, preview_sha256: Sha256Hex, batch: FrozenBatch) -> Self {
+        Self {
+            batch_id,
+            preview_sha256,
+            row_count: batch.rows.len(),
+            batch,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -348,11 +361,7 @@ fn load(
         return Err(corrupted(batch_id));
     }
     Ok(StoredPreview {
-        review: StatementReview {
-            batch_id,
-            preview_sha256: stamp.preview_sha256.clone(),
-            batch,
-        },
+        review: StatementReview::new(batch_id, stamp.preview_sha256.clone(), batch),
         stamp,
         setup_jti,
         setup_uri,
@@ -430,11 +439,7 @@ fn reserve(
         |row| row.get(0),
     )?;
     record_event(conn, session.actor(), company, id, PREVIEW_EVENT, &stamp)?;
-    Ok(StatementReview {
-        batch_id: id,
-        preview_sha256: stamp.preview_sha256,
-        batch,
-    })
+    Ok(StatementReview::new(id, stamp.preview_sha256, batch))
 }
 
 pub(crate) fn preview(

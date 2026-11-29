@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use super::{
     Actor, AuditAction, AuditChange, AuditEntity, Company, ReadConn, ReversalSource,
     ReverseTransactionParams,
-    bulk::{BulkKind, BulkOutcome, BulkRequest},
+    bulk::{BulkKind, BulkOutcome, BulkRequest, FrozenSelection},
     grant::{
         AgentUndo, Approve, CorrectionApprove, CorrectionPropose, Granted, OwnerUndo, PostingGrant,
         ResolveProposal, Reverse,
@@ -97,19 +97,36 @@ impl Reversal {
 enum Correction {
     Reverse(Reversal),
     Recategorize(Recategorization),
-    Undo { receipt: ReceiptId },
-    Bookkeeping { change: Bookkeeping },
-    Reconciliation { change: Box<ReconciliationChange> },
-    Bulk { request: Box<BulkRequest> },
+    Undo {
+        receipt: ReceiptId,
+    },
+    Bookkeeping {
+        change: Bookkeeping,
+    },
+    Reconciliation {
+        change: Box<ReconciliationChange>,
+    },
+    Bulk {
+        request: Box<BulkRequest>,
+        /// The exact lines, count and totals the approver approves.
+        selection: Box<FrozenSelection>,
+    },
 }
 
 impl Correction {
     fn same_intent(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Recategorize(left), Self::Recategorize(right)) => left.same_intent(right),
-            (Self::Bulk { request: left }, Self::Bulk { request: right }) => {
-                left.same_intent(right)
-            }
+            (
+                Self::Bulk {
+                    request: left,
+                    selection: left_lines,
+                },
+                Self::Bulk {
+                    request: right,
+                    selection: right_lines,
+                },
+            ) => left.same_intent(right) && left_lines.lines() == right_lines.lines(),
             _ => self == other,
         }
     }
@@ -237,7 +254,9 @@ pub(crate) enum BulkSubmission {
 ///
 /// A dry run validates the whole batch in a discarded savepoint. Under
 /// propose-only access the batch is validated the same way and stored as one
-/// pending proposal, unless nothing matches or an exact retry is recorded.
+/// pending proposal that freezes the exact matched lines, unless nothing
+/// matches. A retry whose reference is already recorded reports the recorded
+/// batch as skipped in every mode and files no proposal.
 pub(crate) fn bulk(
     db: &Db,
     actor: &Actor,
@@ -256,12 +275,21 @@ pub(crate) fn bulk(
     };
     let propose = |tx: &AuditedTx<'_>, actor: &Actor| {
         let scope = Company::bind(tx.read(), company.clone())?;
+        if let Some(recorded) = request.recorded(&scope)? {
+            let recorded = if dry_run {
+                recorded.into_dry_run()
+            } else {
+                recorded
+            };
+            return Ok(BulkSubmission::Applied(recorded));
+        }
         let preview = request.preview(tx, actor, &scope)?;
         if dry_run || preview.matched() == 0 {
             return Ok(BulkSubmission::Applied(preview));
         }
         let correction = Correction::Bulk {
             request: Box::new(request.clone()),
+            selection: Box::new(FrozenSelection::of(&preview)),
         };
         reserve(tx, actor, &scope, &correction.into()).map(BulkSubmission::Proposed)
     };
@@ -458,7 +486,7 @@ impl CorrectionProposal {
             Correction::Recategorize(_) => "Recategorize a transaction",
             Correction::Undo { .. } => "Undo a recorded change",
             Correction::Reconciliation { change } => change.title(),
-            Correction::Bulk { request } => match request.kind() {
+            Correction::Bulk { request, .. } => match request.kind() {
                 BulkKind::Recategorize => "Recategorize matched lines",
                 BulkKind::Associate => "Link a customer or vendor to matched transactions",
                 BulkKind::Attribute => "Allocate matched entries to a project",
@@ -725,15 +753,15 @@ pub fn approve(
                 Correction::Recategorize(request) => {
                     Applied::Recategorized(Box::new(request.apply(tx, actor, &scope)?))
                 }
-                Correction::Bulk { request } => {
-                    if !request.posts() && actor.agent_uri() == Some(proposal.proposer_uri.as_str())
-                    {
+                Correction::Bulk { request, selection } => {
+                    // A batch is approved independently, whatever its kind.
+                    if actor.agent_uri() == Some(proposal.proposer_uri.as_str()) {
                         return Err(CliError::Forbidden(
-                            "a proposer cannot approve their bookkeeping request".into(),
+                            "a proposer cannot approve their own bulk correction".into(),
                         ));
                     }
                     let active = Company::bind(tx.read(), company.clone())?;
-                    let outcome = request.apply(tx, actor, &active)?;
+                    let outcome = request.apply_frozen(tx, actor, &active, selection)?;
                     Applied::Bulk {
                         receipt_id: outcome.receipt(),
                         result: serde_json::to_value(&outcome).map_err(|error| {

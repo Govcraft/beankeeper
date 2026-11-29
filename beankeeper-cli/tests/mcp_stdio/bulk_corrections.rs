@@ -18,6 +18,9 @@ use super::{
     tool_names,
 };
 
+#[path = "bulk_review.rs"]
+mod review;
+
 const BULK_TOOLS: [&str; 3] = [
     "txn_bulk_recategorize",
     "txn_bulk_associate",
@@ -237,8 +240,18 @@ fn bulk_recategorization_previews_applies_retries_and_undoes_as_one_receipt() ->
     assert_eq!(preview["matched"], 3);
     assert_eq!(
         preview["totals"],
-        json!([{"currency":"USD","amount":3750,"amount_display":"37.50"}])
+        json!([{
+            "currency":"USD","amount":3750,"amount_display":"37.50",
+            "debit":0,"debit_display":"0.00","credit":3750,"credit_display":"37.50",
+            "net":-3750,"net_display":"-37.50"
+        }])
     );
+    assert!(
+        preview["selection_token"]
+            .as_str()
+            .is_some_and(|token| token.starts_with("3-"))
+    );
+    assert_eq!(preview["excluded"], json!([]));
     assert!(preview.get("receipt_id").is_none());
     assert_eq!(preview["lines"].as_array().map(Vec::len), Some(3));
     assert_eq!(preview["lines"][0]["transaction_id"], originals[0]);

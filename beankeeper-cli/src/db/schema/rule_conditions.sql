@@ -1,4 +1,4 @@
-CREATE TABLE categorization_rules_v57 (
+CREATE TABLE categorization_rules_v58 (
     id TEXT PRIMARY KEY NOT NULL,
     company_slug TEXT NOT NULL REFERENCES companies(slug),
     contains TEXT CHECK(contains IS NULL OR length(trim(contains)) > 0),
@@ -20,10 +20,10 @@ CREATE TABLE categorization_rules_v57 (
     FOREIGN KEY (company_slug, account_code) REFERENCES accounts(company_slug, code)
 );
 
-INSERT INTO categorization_rules_v57 (id, company_slug, contains, account_code, priority, supersedes)
+INSERT INTO categorization_rules_v58 (id, company_slug, contains, account_code, priority, supersedes)
     SELECT id, company_slug, contains, account_code, priority, supersedes FROM categorization_rules;
 
 DROP TABLE categorization_rules;
-ALTER TABLE categorization_rules_v57 RENAME TO categorization_rules;
+ALTER TABLE categorization_rules_v58 RENAME TO categorization_rules;
 CREATE INDEX idx_rules_company_priority
     ON categorization_rules(company_slug, priority DESC, id ASC);

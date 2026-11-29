@@ -530,11 +530,18 @@ fn dispatch_local(cli: &Cli, meta: Option<Meta>) -> Result<(), CliError> {
             force,
             demo,
             profile,
+            as_of,
         } => init::run_selected(
             cli,
             *encrypt,
             path.as_deref(),
-            (*demo, *force, profile.as_deref()).try_into()?,
+            init::DemoFlags {
+                demo: *demo,
+                force: *force,
+                profile: profile.as_deref(),
+                as_of: *as_of,
+            }
+            .try_into()?,
         ),
 
         Command::Export { format, output, .. } => export::run(cli, *format, output.as_deref()),

@@ -4,8 +4,10 @@
 //! validated and persisted by the shared transaction writer.
 //! Dry runs exercise that same path inside a transaction that is rolled back.
 
+mod replay;
+
 use crate::operation::Operation;
-use std::{collections::HashMap, io};
+use std::{collections::HashMap, fmt::Write as _, io};
 
 use beankeeper::types::{Currency, DebitOrCredit, Money, PositiveMoney};
 use chrono::NaiveDate;
@@ -17,11 +19,15 @@ use sha2::{Digest, Sha256};
 use super::reference::TransactionReference;
 use super::statement_source::SourceRow;
 use crate::cli::{Cli, ImportFormat, OnConflictArg, OutputFormat, TxnImportArgs};
+use crate::db::audit::corrections::bookkeeping::{Project as ProjectWrite, Submission};
+use crate::db::audit::projects::ProjectChange;
 use crate::db::holds::matching::{BankLine, HoldMatchOptions, match_bank_import};
+use crate::db::projects::{BillableState, ProjectId, SplitInput};
 use crate::db::{self, accounts, transactions};
 use crate::db::{
     companies::{Company, CompanySlug},
     connection::Db,
+    ids::{EntryId, TransactionId},
 };
 use crate::error::CliError;
 use crate::identity::{Granted, Post};
@@ -114,6 +120,13 @@ struct InputEntry {
     memo: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tax_category: Option<String>,
+    /// Project receiving the full amount of this revenue or expense line,
+    /// recorded in the same atomic import.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project: Option<ProjectId>,
+    /// Billable state of the project split. Defaults to internal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    billable: Option<BillableState>,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -237,6 +250,30 @@ struct PreparedEntry {
     amount: db::amounts::PositiveMinorUnits,
     memo: Option<String>,
     tax_category: Option<String>,
+    // Attribution never changes the derived source reference of a journal.
+    #[serde(skip)]
+    project: Option<LineProject>,
+}
+
+/// The project that receives a whole imported line.
+struct LineProject {
+    project: ProjectId,
+    billable: BillableState,
+}
+
+impl TryFrom<(Option<ProjectId>, Option<BillableState>)> for LineProject {
+    type Error = CliError;
+
+    fn try_from(
+        (project, billable): (Option<ProjectId>, Option<BillableState>),
+    ) -> Result<Self, Self::Error> {
+        project
+            .map(|project| Self {
+                project,
+                billable: billable.unwrap_or_default(),
+            })
+            .ok_or_else(|| invalid("billable requires a project on the same entry"))
+    }
 }
 
 #[derive(Serialize)]
@@ -269,12 +306,17 @@ fn prepare_json(
         .entries
         .into_iter()
         .map(|entry| {
+            let project = match (entry.project, entry.billable) {
+                (None, None) => None,
+                attribution => Some(LineProject::try_from(attribution)?),
+            };
             Ok(PreparedEntry {
                 amount: entry.amount.minor_units(currency)?.try_into()?,
                 account_code: entry.account_code,
                 direction: entry.direction,
                 memo: entry.memo,
                 tax_category: entry.tax_category,
+                project,
             })
         })
         .collect::<Result<_, CliError>>()?;
@@ -287,8 +329,14 @@ fn prepare_json(
             .metadata
             .map(db::metadata::UserAnnotations::from_fields)
             .transpose()?,
-        reference: input.reference.as_deref().map(str::parse).transpose()?,
+        reference: input.reference.as_deref().map(new_reference).transpose()?,
     })
+}
+
+/// A reference for a new transaction: nonempty and without the reserved prefix.
+fn new_reference(raw: &str) -> Result<TransactionReference, CliError> {
+    super::reference::check_new(raw)?;
+    Ok(raw.parse()?)
 }
 
 fn prepare_json_batch(
@@ -368,18 +416,23 @@ fn prepare_csv(
         amount,
         memo: None,
         tax_category: None,
+        project: None,
     })
     .collect();
+    // Blank CSV cells mean the source row has no explicit reference.
+    let reference = columns
+        .reference
+        .map(|index| &record[index])
+        .filter(|cell| !cell.trim().is_empty())
+        .map(new_reference)
+        .transpose()?;
     Ok(PreparedTransaction {
         date: parse_date(&record[columns.date], &mapping.date_format)?,
         description: record[columns.description].to_string(),
         currency,
         entries,
         metadata: None,
-        // Blank CSV cells mean the source row has no explicit reference.
-        reference: columns
-            .reference
-            .and_then(|index| record[index].parse().ok()),
+        reference,
     })
 }
 
@@ -519,6 +572,10 @@ pub struct BatchResult {
 struct ImportOutcome {
     #[serde(skip_serializing_if = "Option::is_none")]
     id: Option<crate::db::ids::TransactionId>,
+    /// The row's transaction in this batch, kept even in a dry run (where
+    /// `id` is withheld because the row is rolled back).
+    #[serde(skip)]
+    batch_transaction: Option<crate::db::ids::TransactionId>,
     date: String,
     description: String,
     reference: String,
@@ -528,6 +585,30 @@ struct ImportOutcome {
     /// The categorization rule that chose this line's contra account.
     #[serde(skip_serializing_if = "Option::is_none")]
     rule: Option<db::rules::RuleId>,
+    /// What an imported `applies_to` link resolves to after the whole batch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    settlement_link: Option<super::report_aging::LinkNote>,
+    /// Existing transaction that a skipped replay matched.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    existing_id: Option<TransactionId>,
+    /// Stored lines of a committed posting, or of the existing transaction of
+    /// a skipped replay, in posting order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    entries: Vec<ImportedEntry>,
+    /// For a skipped replay, each submitted line that named a project and
+    /// whether the existing line already carries that attribution.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    project_attribution: Vec<replay::ReplayAttribution>,
+}
+
+/// A stored line and its project split, when the import named one.
+#[derive(Serialize)]
+struct ImportedEntry {
+    id: EntryId,
+    account_code: String,
+    direction: DebitOrCredit,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project_split: Option<Submission<ProjectChange>>,
 }
 
 #[derive(Serialize)]
@@ -559,8 +640,17 @@ impl ImportContext<'_> {
             errors: 0,
             transactions: Vec::with_capacity(prepared.len()),
         };
+        // Every transaction this batch creates gets a larger id than any
+        // before it; a matched hold may name an earlier, committed one.
+        let last_before: i64 = self.db.read().query_row(
+            "SELECT COALESCE(MAX(id), 0) FROM transactions",
+            [],
+            |row| row.get(0),
+        )?;
         let mut occurrences = HashMap::new();
+        let mut metadata = Vec::with_capacity(prepared.len());
         for (index, prepared) in prepared.into_iter().enumerate() {
+            metadata.push(prepared.metadata.as_ref().map(|m| m.as_str().to_owned()));
             let outcome = post_import(self, prepared, &mut occurrences)
                 .map_err(|error| import_error(index + 1, error))?;
             match outcome.status {
@@ -569,8 +659,54 @@ impl ImportContext<'_> {
             }
             result.transactions.push(outcome);
         }
+        // Resolve links after the whole batch, so a payment may precede its
+        // charge in the file. Reads see this batch's uncommitted postings; a
+        // dry run reports those rows by position and reference, never by the
+        // transaction id it is about to roll back.
+        let batch_rows = if self.dry_run {
+            dry_run_rows(&result.transactions, last_before)
+        } else {
+            HashMap::new()
+        };
+        let readable =
+            crate::identity::may_perform(self.db.read(), self.actor, Operation::TxnShow)?;
+        for (outcome, metadata) in result.transactions.iter_mut().zip(metadata) {
+            if matches!(outcome.status, ImportStatus::Imported) {
+                outcome.settlement_link = super::report_aging::LinkNote::for_metadata(
+                    self.db.read(),
+                    self.company.as_str(),
+                    metadata.as_deref(),
+                )?
+                .map(|note| {
+                    let note = note.within_batch(&batch_rows);
+                    if readable {
+                        note
+                    } else {
+                        note.withhold_details()
+                    }
+                });
+            }
+        }
         Ok(result)
     }
+}
+
+/// The transactions a dry run created (ids above `last_before`), by id: each
+/// row's 1-based position in the batch and its reference.
+fn dry_run_rows(
+    outcomes: &[ImportOutcome],
+    last_before: i64,
+) -> HashMap<crate::db::ids::TransactionId, (usize, String)> {
+    outcomes
+        .iter()
+        .enumerate()
+        .filter_map(|(index, outcome)| {
+            outcome
+                .batch_transaction
+                .filter(|id| id.get() > last_before)
+                .map(|id| (id, (index + 1, outcome.reference.clone())))
+        })
+        .collect()
 }
 
 fn import_error(row: usize, error: CliError) -> CliError {
@@ -616,10 +752,14 @@ fn post_import(
             let id = (!ctx.dry_run).then_some(matched.transaction_id);
             return Ok(ImportOutcome {
                 id,
+                batch_transaction: Some(matched.transaction_id),
                 date: prepared.date.to_string(),
                 description: prepared.description,
                 reference: reference.into(),
                 status: ImportStatus::Imported,
+                existing_id: None,
+                entries: Vec::new(),
+                project_attribution: Vec::new(),
                 settlement: Some(ImportSettlement::new(
                     matched.settlement,
                     ctx.company.as_str(),
@@ -628,6 +768,7 @@ fn post_import(
                     matched.date,
                 )),
                 rule: None,
+                settlement_link: None,
             });
         }
     }
@@ -667,29 +808,152 @@ fn post_import(
         on_conflict: ctx.strategy,
         actor: ctx.actor,
     };
-    let source = transactions::PostingSource::Import;
-    let (id, status) = if skip_source {
-        transactions::build_journal(ctx.db.read(), &params, source)?;
-        (None, ImportStatus::Skipped)
-    } else {
-        match Granted::<Post>::with_db(ctx.db, ctx.actor, |grant| {
-            db::audit::rule_actions::post_categorized(grant, &params, source, rule)
-        })? {
-            transactions::PostResult::Created(id) => {
-                ((!ctx.dry_run).then_some(id), ImportStatus::Imported)
-            }
-            transactions::PostResult::Skipped(_) => (None, ImportStatus::Skipped),
-        }
-    };
+    let committed = commit(ctx, skip_source, &params, &prepared, rule)?;
     Ok(ImportOutcome {
-        id,
+        id: committed.id,
+        batch_transaction: committed.batch_transaction,
         date: prepared.date.to_string(),
         description: prepared.description,
         reference: reference.into(),
-        status,
+        status: committed.status,
         settlement: None,
         rule: rule.map(|rule| rule.id().clone()),
+        settlement_link: None,
+        existing_id: committed.existing_id,
+        entries: committed.entries,
+        project_attribution: committed.project_attribution,
     })
+}
+
+/// The stored result of one journal in the batch.
+struct Committed {
+    id: Option<TransactionId>,
+    /// The transaction this batch created, kept even in a dry run.
+    batch_transaction: Option<TransactionId>,
+    existing_id: Option<TransactionId>,
+    status: ImportStatus,
+    entries: Vec<ImportedEntry>,
+    project_attribution: Vec<replay::ReplayAttribution>,
+}
+
+impl Committed {
+    /// A posting this batch created. A dry run withholds the rolled-back ID
+    /// and lines but still names the batch transaction for link notes.
+    fn imported(created: TransactionId, entries: Vec<ImportedEntry>, dry_run: bool) -> Self {
+        Self {
+            id: (!dry_run).then_some(created),
+            batch_transaction: Some(created),
+            existing_id: None,
+            status: ImportStatus::Imported,
+            entries: if dry_run { Vec::new() } else { entries },
+            project_attribution: Vec::new(),
+        }
+    }
+
+    /// A skipped replay writes nothing. It reports the existing transaction so
+    /// the caller can tell an attributed line from one that still needs a split.
+    fn skipped(
+        ctx: &ImportContext<'_>,
+        existing: TransactionId,
+        prepared: &PreparedTransaction,
+    ) -> Result<Self, CliError> {
+        let found = replay::describe(
+            &Company::bind(ctx.db.read(), ctx.company.clone())?,
+            existing,
+            &prepared.entries,
+        )?;
+        Ok(Self {
+            id: None,
+            batch_transaction: None,
+            existing_id: Some(existing),
+            status: ImportStatus::Skipped,
+            entries: found.entries,
+            project_attribution: found.attribution,
+        })
+    }
+}
+
+/// Post one journal, or validate a skipped replay, then record its project splits.
+fn commit(
+    ctx: &ImportContext<'_>,
+    skip_source: bool,
+    params: &transactions::PostTransactionParams<'_>,
+    prepared: &PreparedTransaction,
+    rule: Option<&db::rules::Rule>,
+) -> Result<Committed, CliError> {
+    let source = transactions::PostingSource::Import;
+    if skip_source {
+        transactions::build_journal(ctx.db.read(), params, source)?;
+        let reference = params.reference.unwrap_or_default();
+        let existing = transactions::find_reference(ctx.db.read(), ctx.company, reference)?
+            .ok_or_else(|| {
+                CliError::Database(format!(
+                    "skipped reference '{reference}' has no transaction"
+                ))
+            })?;
+        return Committed::skipped(ctx, existing, prepared);
+    }
+    let posted = Granted::<Post>::with_db(ctx.db, ctx.actor, |grant| {
+        db::audit::rule_actions::post_categorized(grant, params, source, rule)
+    })?;
+    match posted {
+        transactions::PostResult::Created(id) => {
+            // A dry run still validates the splits before its rollback.
+            let entries = record_lines(ctx, id, prepared)?;
+            Ok(Committed::imported(id, entries, ctx.dry_run))
+        }
+        transactions::PostResult::Skipped(existing) => Committed::skipped(ctx, existing, prepared),
+    }
+}
+
+/// Read the stored lines of a new posting and record any requested project splits.
+fn record_lines(
+    ctx: &ImportContext<'_>,
+    id: TransactionId,
+    prepared: &PreparedTransaction,
+) -> Result<Vec<ImportedEntry>, CliError> {
+    let stored = transactions::get_entries_for_transaction(
+        &Company::bind(ctx.db.read(), ctx.company.clone())?,
+        id,
+    )?;
+    let lines_match = stored.len() == prepared.entries.len()
+        && stored
+            .iter()
+            .zip(&prepared.entries)
+            .all(|(row, line)| row.account_code == line.account_code);
+    if !lines_match {
+        return Err(CliError::Database(format!(
+            "stored lines of transaction {id} do not match the imported journal"
+        )));
+    }
+    stored
+        .into_iter()
+        .zip(&prepared.entries)
+        .map(|(row, line)| {
+            let project_split = line
+                .project
+                .as_ref()
+                .map(|target| {
+                    ProjectWrite::Split {
+                        entry: row.id,
+                        date: prepared.date,
+                        splits: vec![SplitInput {
+                            project: target.project.clone(),
+                            amount_minor: row.amount,
+                            billable: target.billable,
+                        }],
+                    }
+                    .submit(ctx.db, ctx.actor, ctx.company)
+                })
+                .transpose()?;
+            Ok(ImportedEntry {
+                id: row.id,
+                account_code: row.account_code,
+                direction: row.direction,
+                project_split,
+            })
+        })
+        .collect()
 }
 
 fn load_csv_rules(
@@ -793,16 +1057,17 @@ pub fn run(
         let result = ctx.post_batch(prepared)?;
         // Render before committing, so a serialization failure cannot hide a commit.
         // A rendering error must leave the ledger untouched.
-        render_result(cli, company, &result)
+        Ok((
+            render_result(cli, company, &result)?,
+            link_note_lines(cli, &result),
+        ))
     };
-    let rendered = if *dry_run {
+    let (rendered, notes) = if *dry_run {
         db.preview_write_batch(import)?
     } else {
         db.in_write_batch(import)?
     };
-    if let Some(rendered) = rendered {
-        println!("{rendered}");
-    }
+    print_rendered(rendered.as_deref(), &notes);
     Ok(())
 }
 
@@ -840,8 +1105,126 @@ pub(crate) fn render_result(
         result.imported, result.skipped
     );
     if matched > 0 {
-        use std::fmt::Write as _;
         let _ = write!(summary, " Matched {matched} card holds to posted charges.");
     }
+    // A skipped duplicate records no project split. Say where each requested
+    // project stands on the existing transaction.
+    for row in &result.transactions {
+        if row.project_attribution.is_empty() {
+            continue;
+        }
+        let _ = write!(
+            summary,
+            "\nSkipped {}: no project split was recorded.",
+            row.reference
+        );
+        for line in &row.project_attribution {
+            let _ = write!(summary, "\n  {}", line.notice());
+        }
+    }
     Ok(Some(summary))
+}
+
+/// Table-mode `[note]`/`[warn]` lines for each row's settlement link, written
+/// to stderr like `txn post` so stdout stays parseable. None in JSON or quiet
+/// mode, where the notes are in the JSON result or suppressed.
+pub(crate) fn link_note_lines(cli: &Cli, result: &BatchResult) -> Vec<String> {
+    if crate::cli::resolve_format(None, cli) == OutputFormat::Json || cli.verbosity.quiet {
+        return Vec::new();
+    }
+    result
+        .transactions
+        .iter()
+        .flat_map(|row| {
+            row.settlement_link
+                .as_ref()
+                .map(super::report_aging::LinkNote::lines)
+                .unwrap_or_default()
+                .into_iter()
+                .map(move |line| format!("{}: {line}", row.reference))
+        })
+        .collect()
+}
+
+/// Print a rendered import result on stdout and its link notes on stderr.
+pub(crate) fn print_rendered(rendered: Option<&str>, notes: &[String]) {
+    if let Some(rendered) = rendered {
+        println!("{rendered}");
+    }
+    for line in notes {
+        eprintln!("{line}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dry_run_rows_are_only_transactions_the_batch_created() -> Result<(), CliError> {
+        let outcome = |id: Option<i64>, reference: &str| -> Result<ImportOutcome, CliError> {
+            Ok(ImportOutcome {
+                id: None,
+                batch_transaction: id.map(crate::db::ids::fixture_id).transpose()?,
+                date: "2026-01-01".into(),
+                description: "x".into(),
+                reference: reference.into(),
+                status: ImportStatus::Imported,
+                settlement: None,
+                rule: None,
+                settlement_link: None,
+                existing_id: None,
+                entries: Vec::new(),
+                project_attribution: Vec::new(),
+            })
+        };
+        // Row 1 settled a hold committed earlier (id 4); rows 2 and 4 are new.
+        let rows = dry_run_rows(
+            &[
+                outcome(Some(4), "HOLD")?,
+                outcome(Some(11), "INV-9")?,
+                outcome(None, "DUP")?,
+                outcome(Some(12), "PAY-9")?,
+            ],
+            10,
+        );
+        let id = crate::db::ids::fixture_id;
+        assert_eq!(
+            rows,
+            HashMap::from([
+                (id(11)?, (2, "INV-9".to_string())),
+                (id(12)?, (4, "PAY-9".to_string())),
+            ])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn statement_csv_rows_refuse_reserved_references_and_keep_blank_cells() {
+        let statement = |reference: &str| {
+            read_csv_statement(
+                &format!(
+                    "date,description,amount,reference\n2026-01-01,Coffee,-4.50,{reference}\n"
+                ),
+                &CsvMapping::default(),
+                Currency::USD,
+                "1000",
+                "5000",
+                10,
+            )
+        };
+        let error = statement("TXN:12").err().map(|error| error.to_string());
+        assert!(
+            error.as_deref().is_some_and(|message| message
+                .contains("CSV row 2: reference 'TXN:12' starts with the reserved prefix 'txn:'")),
+            "{error:?}"
+        );
+        let rows = statement("INV-12").unwrap_or_default();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].reference.as_str(), "INV-12");
+        // A blank cell still means "no reference": the row gets a content hash.
+        let rows = statement(" ").unwrap_or_default();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].reference.as_str().starts_with("csv:sha256:"));
+    }
 }

@@ -63,6 +63,9 @@ The `companies` array contains the exported companies with their accounts and tr
 | `UNDO_INELIGIBLE` | Current ledger state blocks the receipt's undo (exit 3) |
 | `UNAUTHORIZED` | Missing required, invalid, expired, revoked or untrusted agent token (exit 6) |
 | `FORBIDDEN` | Verified token lacks the required capability (exit 7) |
+| `BATCH_LIMIT_EXCEEDED` | A bulk correction matched more lines than one batch allows (exit 3). `error.details` has `limit` and `matched`. |
+| `SELECTION_CHANGED` | A bulk correction's lines differ from its dry run or frozen proposal, so nothing was written (exit 3). `error.details` has `previewed` and `current`, and `ineligible` lines for a proposal. |
+| `STATEMENT_FILE` | A named statement file cannot be used (exit 3). `error.details.reason` is `unavailable`, `folder_unavailable`, `missing`, `not_regular`, `too_large` or `unreadable`. Details may include `file`, `folder` and `max_bytes`, never file contents. |
 | `GENERAL` | Other error |
 | `IO` | File I/O error |
 
@@ -306,6 +309,60 @@ A `propose-only` grant returns the same pending proposal payload as
 returns `{"status":"skipped","transaction_id":42}`. MCP `txn_post` returns
 the same data payloads.
 
+When the stored metadata carries an `applies_to` link, a created posting or
+proposal (`txn post`, `txn propose`, MCP `txn_post`/`txn_propose`) adds
+`settlement_link`, resolved by the aging rules before the write. The write is
+never rejected; a skipped duplicate has no note.
+
+```json
+{
+  "data": {
+    "id": 43,
+    "created": true,
+    "skipped": false,
+    "status": "posted",
+    "settlement_link": {
+      "key": "applies_to",
+      "value": "122",
+      "targets": [{
+        "link": "122",
+        "resolved": {
+          "transaction_id": 122,
+          "reference": "PAY-7",
+          "date": "2026-01-03",
+          "amount": 30000,
+          "amount_display": "300.00",
+          "currency": "USD",
+          "resolved_by": "integer_fallback"
+        }
+      }],
+      "warnings": ["applies_to \"122\" matches no reference, so it was read as transaction ID 122 (integer fallback); write \"txn:122\" to link that transaction, or the charge's reference to link the charge"]
+    }
+  }
+}
+```
+
+`resolved` is `null` when a target names no transaction. `resolved_by` is
+`reference` (a stored reference equals the string, including an older
+reference that starts with `txn:`), `explicit_id` (a `txn:<id>` string or JSON
+integer) or `integer_fallback` (a positive integer string without sign or
+leading zeros that matched no reference). `amount` is the resolved
+transaction's total (sum of its debits) in its own `currency`.
+
+A caller that may post or propose but not read transactions gets
+`"details_withheld": true` and, for each target, only `resolved_by` plus
+`transaction_id` when the link itself named the id (`explicit_id`,
+`integer_fallback`):
+
+```json
+{"link": "txn:57", "resolved": {"transaction_id": 57, "resolved_by": "explicit_id"}}
+```
+
+New references that start with `txn:` (any case, after trimming) are rejected
+with a `VALIDATION` error: `reference 'txn:57' starts with the reserved prefix
+'txn:', which settlement links use for transaction IDs; choose a reference that
+does not start with 'txn:'`.
+
 ### `txn settle-hold` / `txn_settle_hold`
 
 A direct settlement returns the posted transaction ID, the original hold ID,
@@ -377,6 +434,14 @@ The atomic audit action is `reverse`, associated with the original ID;
 Results and pagination totals hide both sides of reversed pairs by default.
 Pass `--include-reversed` on the CLI or `"include_reversed": true` in MCP to
 include them. The same filter applies when requesting only the count.
+Account, tax category, direction and amount filters also skip lines an active
+recategorization moved away, with the correction's offsetting lines, when
+the original and the correction both fall inside any `from`/`to` window. A
+correction then also matches description, reference and metadata filters
+through the transaction it corrects. Pass `--include-recategorized` or
+`"include_recategorized": true` to match every stored line. A row that is a
+recategorization correction carries `recategorizes`, the ID of the
+transaction it corrects; other rows omit the key.
 
 ```json
 {
@@ -453,10 +518,16 @@ values: `"uncleared"`, `"cleared"`, `"reconciled"`.
     "type": "asset",
     "currency": "USD",
     "debit_total": 500000,
-    "credit_total": 250000
+    "credit_total": 250000,
+    "net_debit_total": 500000,
+    "net_credit_total": 250000
   }
 }
 ```
+
+`net_debit_total` and `net_credit_total` leave out reversed pairs and active
+recategorization moves whose lines all fall in the period. They always give
+the same balance as the gross totals.
 
 ### `report income-statement`
 
@@ -617,12 +688,17 @@ are on the account's `normal_balance` side (negative = abnormal side).
         ],
         "total_debits": 0,
         "total_credits": 250000,
+        "net_total_debits": 0,
+        "net_total_credits": 250000,
         "closing_balance": -150000
       }
     ]
   }
 }
 ```
+
+`net_total_debits` and `net_total_credits` leave out reversed pairs and active
+recategorization moves whose lines on the account all appear in the statement.
 
 `from`/`to` are `null` when not given. Omitting `--currency` when the company
 has transactions in several currencies returns a `VALIDATION` error
@@ -894,10 +970,13 @@ with a positive application on this statement, otherwise zero.
 
 Settlement rows have `entry_id`, `transaction_id`, `date`, `reference`,
 `description`, `metadata`, positive `amount`, `charge_transaction_ids` in link
-order, `excess`, and `reasons`. Reasons use aging's snake-case vocabulary:
+order, `excess`, `reasons`, and `links`: one `{link, resolved, reason}` per
+target in order, where `resolved` has the shape shown under `txn post` (or
+`null`) and `reason` is `null` for an applied link. Reasons use aging's snake-case vocabulary:
 `not_found`, `not_on_account`, `not_a_charge`, `charge_after_settlement`,
-`after_as_of`, `invalid`, plus `missing_link`. Links can be references, ids,
-or arrays, with the same reference-first resolution as aging. Arrays allocate
+`after_as_of`, `invalid`, plus `missing_link`. Links can be references,
+`txn:<id>` strings, JSON integer ids, or arrays, with the same company-wide
+resolution as aging. Arrays allocate
 in order; excess remains on the last valid charge and is counted in its overpay.
 Partially usable arrays appear in `applied_settlements` with their reasons.
 
@@ -993,6 +1072,14 @@ entries and `attachments` included. Each entry also carries:
 - `clearings`: the entry's clearings, oldest first, each with `id`, `amount`,
   `cleared_date`, `reconciled_date` (`null` unless `status` is `reconciled`),
   `statement` (or `null`) and `status` (`cleared` or `reconciled`).
+
+When an active recategorization moved a line on this transaction,
+`recategorized` lists each move with `entry_id`, `from_account`,
+`to_accounts` (destination accounts in request order; a split lists each,
+including the source account if it keeps part of the line), `split`,
+`correction_id` (the correcting transaction), `receipt_id` (for `audit_undo`)
+and `date`. The key is omitted when nothing was moved, and stored entries
+are unchanged.
 
 ```json
 {
@@ -1255,7 +1342,7 @@ Top-level `totals` are the sums of the per-account totals, `account_balance` is 
 - `link_key` is the metadata key used for links with `"specific"` (default `"applies_to"`), `null` with `"fifo"`.
 - `net` is negative and `net_credit` is `true` when a group (or the totals) is in net credit, i.e. settlements exceed the open charges.
 - `open_items[].account` is the account the charge is on; `reference` is the charge's transaction reference, or `null`. `open_items` is always present (`--detail` only affects table and CSV output).
-- `unmatched_links` lists settlement links that were not honoured (always `[]` with `"fifo"`); each settlement was applied FIFO instead (`fallback: "fifo"`). `account` is the account the settlement is on. `link` is the value as found in metadata (string, number, or the raw invalid value). `reason` is one of `not_found`, `not_on_account`, `not_a_charge`, `charge_after_settlement`, `after_as_of`, `other_counterparty`, `other_account`, `invalid` (see `commands.md`). `counterparty` is the settlement's group (`null` when not grouping); `settlement_amount` is its full amount.
+- `unmatched_links` lists settlement links that were not honoured (always `[]` with `"fifo"`); each settlement was applied FIFO instead (`fallback: "fifo"`). `account` is the account the settlement is on. `link` is the value as found in metadata (string, trimmed, or number, or the raw invalid value). `resolved` is the transaction the link resolved to, with the shape shown under `txn post` (`resolved_by` is `reference`, `explicit_id` or `integer_fallback`), or `null` when it names none. `reason` is one of `not_found`, `not_on_account`, `not_a_charge`, `charge_after_settlement`, `after_as_of`, `other_counterparty`, `other_account`, `invalid` (see `commands.md`). `counterparty` is the settlement's group (`null` when not grouping); `settlement_amount` is its full amount.
 
 Two receivable accounts grouped by customer, filtered to disputed charges (the second account's section and the `Initech` group are elided):
 
@@ -1371,6 +1458,15 @@ Two receivable accounts grouped by customer, filtered to disputed charges (the s
         "settlement_amount": 2000,
         "counterparty": "(unassigned)",
         "link": "INV-1",
+        "resolved": {
+          "transaction_id": 1,
+          "reference": "INV-1",
+          "date": "2026-01-05",
+          "amount": 10000,
+          "amount_display": "100.00",
+          "currency": "USD",
+          "resolved_by": "reference"
+        },
         "reason": "other_account",
         "fallback": "fifo"
       }
@@ -1431,6 +1527,12 @@ CSV/JSON responses retain `dry_run`, `imported`, `skipped`, `errors`, and
 `reference`, and `status` (`imported`/`skipped`). Newly posted outcomes include
 `id`; dry runs and skipped outcomes omit it. CSV/JSON outcomes omit OFX's
 `amount` and `reason` fields because JSON journals can contain split entries.
+An imported JSON journal whose metadata carries `applies_to` adds
+`settlement_link` (shape under `txn post`), resolved after the whole batch so a
+payment may precede its charge in the file; dry runs report it too. In a dry
+run, a target that resolves to a row of the same batch is reported as
+`{"batch_row": 2, "reference": "INV-9", "resolved_by": "reference"}` with no
+`transaction_id`, because that row is rolled back.
 Use `txn show` to retrieve the posted entries and amounts.
 
 A CSV or OFX/QFX row that settles a hold returns the posted transaction `id`,

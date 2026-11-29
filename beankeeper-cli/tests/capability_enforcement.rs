@@ -698,3 +698,90 @@ fn failed_restore_rolls_back_rows_and_keeps_live_enforcement_dependencies() -> T
     assert!(beankeeper_cli::db::policy::get(db.read())?.enforce);
     Ok(())
 }
+
+#[test]
+fn a_post_only_credential_learns_how_a_link_resolved_but_not_the_target() -> TestResult {
+    let ledger = Ledger::new()?;
+    ledger.run(
+        &[
+            "txn",
+            "post",
+            "-d",
+            "Invoice",
+            "--date",
+            "2026-01-05",
+            "--debit",
+            "1000:321.09",
+            "--credit",
+            "4000:321.09",
+            "--reference",
+            "INV-PRIVATE",
+        ],
+        None,
+    )?;
+    let writer = ledger.issue(&["ledger/post"])?;
+    let reader = ledger.issue(&["ledger/post", "ledger/read"])?;
+    ledger.enable()?;
+    // Posting rights do not include reading transactions.
+    denied(
+        &ledger.call(&["txn", "show", "1"], Some(&writer))?,
+        "FORBIDDEN",
+        7,
+        Some("ledger/read"),
+    )?;
+    let pay = |reference: &str, link: &str, token: &str| {
+        let meta = format!("applies_to={link}");
+        ledger.run(
+            &[
+                "txn",
+                "post",
+                "-d",
+                "Payment",
+                "--date",
+                "2026-02-01",
+                "--debit",
+                "1000:1",
+                "--credit",
+                "4000:1",
+                "--reference",
+                reference,
+                "--meta",
+                &meta,
+            ],
+            Some(token),
+        )
+    };
+    let by_id = pay("pay-1", "txn:1", &writer)?;
+    let note = &by_id["data"]["settlement_link"];
+    assert_eq!(note["details_withheld"], true);
+    assert_eq!(
+        note["targets"][0]["resolved"],
+        serde_json::json!({"transaction_id": 1, "resolved_by": "explicit_id"})
+    );
+    let by_reference = pay("pay-2", "INV-PRIVATE", &writer)?;
+    assert_eq!(
+        by_reference["data"]["settlement_link"]["targets"][0]["resolved"],
+        serde_json::json!({"resolved_by": "reference"})
+    );
+    // The caller wrote "INV-PRIVATE" itself; the target's details never appear.
+    for output in [&by_id, &by_reference] {
+        let resolved = output["data"]["settlement_link"]["targets"][0]["resolved"].to_string();
+        let data = output["data"].to_string();
+        assert!(!resolved.contains("INV-PRIVATE"), "{resolved}");
+        for detail in ["2026-01-05", "321.09", "32109"] {
+            assert!(!data.contains(detail), "{detail} leaked: {data}");
+        }
+    }
+    // A credential that may read sees the target in full.
+    let full = pay("pay-3", "txn:1", &reader)?;
+    let resolved = &full["data"]["settlement_link"]["targets"][0]["resolved"];
+    assert_eq!(resolved["reference"], "INV-PRIVATE");
+    assert_eq!(resolved["date"], "2026-01-05");
+    assert_eq!(resolved["amount_display"], "321.09");
+    assert!(
+        full["data"]["settlement_link"]
+            .get("details_withheld")
+            .is_none()
+    );
+    Ok(())
+}

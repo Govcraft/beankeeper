@@ -24,7 +24,7 @@
 
 use super::report::{AccountSelector, ChartRequest, ReportOutput, ReportPresentation};
 use crate::operation::Operation;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use beankeeper::types::{Amount, Currency, DebitOrCredit, Money};
 use chrono::NaiveDate;
@@ -107,6 +107,10 @@ pub struct LedgerAccount {
     pub entries: Vec<LedgerLine>,
     pub total_debits: i64,
     pub total_credits: i64,
+    /// Debits without reversed pairs and recategorization moves that cancel in the period.
+    pub net_total_debits: i64,
+    /// Credits without reversed pairs and recategorization moves that cancel in the period.
+    pub net_total_credits: i64,
     pub closing_balance: i64,
 }
 
@@ -145,6 +149,10 @@ struct LedgerAccountJson<'a> {
     total_debits: MoneyField,
     #[serde(flatten)]
     total_credits: MoneyField,
+    #[serde(flatten)]
+    net_total_debits: MoneyField,
+    #[serde(flatten)]
+    net_total_credits: MoneyField,
     #[serde(flatten)]
     closing_balance: MoneyField,
 }
@@ -199,6 +207,8 @@ impl Serialize for LedgerReport {
                         .collect(),
                     total_debits: money("total_debits", account.total_debits),
                     total_credits: money("total_credits", account.total_credits),
+                    net_total_debits: money("net_total_debits", account.net_total_debits),
+                    net_total_credits: money("net_total_credits", account.net_total_credits),
                     closing_balance: money("closing_balance", account.closing_balance),
                 })
                 .collect(),
@@ -333,11 +343,15 @@ fn build_report_for_request(
     };
 
     let company = company.slug().as_str();
+    // Read the correction pairs once for the whole report instead of joining
+    // the audit history once per account.
+    let pairs = db::recategorized::correction_pairs(conn, company)?;
     let scope = StatementScope {
         currency,
         from: request.from,
         to: request.to,
         filters: &request.filters,
+        pairs: &pairs,
     };
     let mut out = Vec::new();
     for acct in accounts {
@@ -408,6 +422,8 @@ struct StatementScope<'a> {
     from: Option<NaiveDate>,
     to: Option<NaiveDate>,
     filters: &'a [MetadataFilter],
+    /// Correction pair key for each paired entry in the company.
+    pairs: &'a HashMap<i64, String>,
 }
 
 /// Build the statement for a single account.
@@ -422,6 +438,7 @@ fn account_statement(
         from,
         to,
         filters,
+        pairs,
     } = *scope;
     // `?1..?4`: company, account, currency, and a date.
     let currency_code = currency.code();
@@ -471,7 +488,7 @@ fn account_statement(
             DebitOrCredit::Debit => (amount, 0),
             DebitOrCredit::Credit => (0, amount),
         };
-        Ok(LedgerLine {
+        let line = LedgerLine {
             date: db::calendar_date::read(row, 0)?,
             transaction_id: row.get(1)?,
             entry_id: row.get(2)?,
@@ -481,15 +498,18 @@ fn account_statement(
             debit,
             credit,
             balance: 0,
-        })
+        };
+        Ok(line)
     })?;
 
     let mut running = opening_balance;
     let mut total_debits = Amount::ZERO;
     let mut total_credits = Amount::ZERO;
     let mut entries = Vec::new();
+    let mut lines = Vec::new();
     for line in raw {
         let mut line = line?;
+        lines.push((pairs.get(&line.entry_id), line.debit, line.credit));
         total_debits = total_debits
             .checked_add(Amount::from(line.debit))
             .ok_or_else(balance_overflow)?;
@@ -501,6 +521,7 @@ fn account_statement(
         line.balance = report_amount(running)?;
         entries.push(line);
     }
+    let activity = db::recategorized::net_of_corrections(lines)?;
 
     Ok(LedgerAccount {
         code: acct.code.clone(),
@@ -511,6 +532,8 @@ fn account_statement(
         entries,
         total_debits: report_amount(total_debits)?,
         total_credits: report_amount(total_credits)?,
+        net_total_debits: activity.net_debits,
+        net_total_credits: activity.net_credits,
         closing_balance: report_amount(running)?,
     })
 }
@@ -523,8 +546,9 @@ fn account_statement(
 ///
 /// `data` is the [`LedgerReport`]: `currency`, `from`, `to`, and `accounts`,
 /// each with `code`, `name`, `type`, `normal_balance`, `opening_balance`,
-/// `entries[]`, `total_debits`, `total_credits`, `closing_balance`. All
-/// amounts are integers in minor units.
+/// `entries[]`, `total_debits`, `total_credits`, `net_total_debits`,
+/// `net_total_credits`, `closing_balance`. All amounts are integers in minor
+/// units.
 ///
 /// # Errors
 ///
@@ -760,31 +784,47 @@ pub fn render_table(report: &LedgerReport, use_color: bool) -> String {
                 right(fmt_amount(e.balance, report.currency, false)),
             ]);
         }
-        table.add_row(vec![
-            Cell::new(report.to.map_or_else(String::new, |date| date.to_string())),
-            Cell::new(""),
-            Cell::new(styled("Closing balance", bold, use_color)),
-            Cell::new(""),
-            right(styled(
-                &fmt_amount(a.total_debits, report.currency, false),
-                bold,
-                use_color,
-            )),
-            right(styled(
-                &fmt_amount(a.total_credits, report.currency, false),
-                bold,
-                use_color,
-            )),
-            right(styled(
-                &fmt_amount(a.closing_balance, report.currency, false),
-                bold,
-                use_color,
-            )),
-        ]);
+        for row in totals_rows(report, a, use_color) {
+            table.add_row(row);
+        }
         lines.push(table.to_string());
     }
 
     lines.join("\n")
+}
+
+/// The closing-balance row and the activity net of corrections for one account.
+fn totals_rows(report: &LedgerReport, a: &LedgerAccount, use_color: bool) -> [Vec<Cell>; 2] {
+    let bold = anstyle::Style::new().bold();
+    let dim = anstyle::Style::new().dimmed();
+    let right = |s: String| Cell::new(s).set_alignment(CellAlignment::Right);
+    let strong = |minor| {
+        right(styled(
+            &fmt_amount(minor, report.currency, false),
+            bold,
+            use_color,
+        ))
+    };
+    [
+        vec![
+            Cell::new(report.to.map_or_else(String::new, |date| date.to_string())),
+            Cell::new(""),
+            Cell::new(styled("Closing balance", bold, use_color)),
+            Cell::new(""),
+            strong(a.total_debits),
+            strong(a.total_credits),
+            strong(a.closing_balance),
+        ],
+        vec![
+            Cell::new(""),
+            Cell::new(""),
+            Cell::new(styled("Net of corrections", dim, use_color)),
+            Cell::new(""),
+            right(fmt_amount(a.net_total_debits, report.currency, false)),
+            right(fmt_amount(a.net_total_credits, report.currency, false)),
+            Cell::new(""),
+        ],
+    ]
 }
 
 #[cfg(test)]

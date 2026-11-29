@@ -26,13 +26,20 @@ bk init                          # Create beankeeper.db in current directory
 bk init --encrypt                # Create with passphrase encryption
 bk init --path /data/books.db    # Create at specific path
 bk init --demo                   # Populate with sample multi-company data
+bk init --demo --as-of 2027-01-01  # Sample data ending on a chosen date
 bk init --force                  # Overwrite existing database
 ```
 
-`init --demo` creates three companies with fixed Q1 2025 data, including budgets,
-a rule, a pending rent schedule, investment lots, tax tags and payee metadata,
-a funded loan with its first payment, and a short-pay settlement. Use explicit
-2025 report dates; see the README Demo Mode walkthrough.
+`init --demo` creates three companies dated over the current month and the two
+months before it, so this-month, prior-month and year-to-date reports work
+without date filters. It includes fictional customers and vendors, typed
+invoices (paid, overdue, partly paid and not yet due) and bills settled with
+`document allocate`, an office-supplies budget, a rule, a pending rent schedule,
+investment lots, tagged journals for the tax reports (documents carry no tax
+category) and payee metadata, a funded loan with its first payment, and a
+short-pay settlement linked by `applies_to`. No demo posting is dated after the
+day it was created, or after the `--as-of` date. See the README Demo Mode
+walkthrough.
 
 ### Backup and restore
 
@@ -297,24 +304,25 @@ rejected. See the [HTTP client example](../../../README.md#streamable-http) and
 | `document_draft`, `document_amend`, `document_issue`, `document_allocate`, `document_credit`, `document_revoke`, `document_approve`, `document_reject` | Draft, issue, settle and review invoices and bills |
 | `project_list`, `project_show`, `project_time`, `project_unbilled`, `project_report` | Read project history, budgets, profitability and unbilled work |
 | `project_create`, `project_archive`, `project_record`, `project_approve`, `project_split`, `project_budget`, `project_draft_invoice`, `project_cancel_invoice` | Set up projects, record and approve work, split journal entries, and prepare invoices |
+| `project_split` | `company`, `date`, and the line as `transaction_id` or `reference` plus `account`, or as `entry`. Add `entry` when the account repeats (`AMBIGUOUS_ENTRY` lists the candidates). Pass `project` (optional `billable`) for the full line amount, or `splits` with decimal `amount` strings in major units. `amount_minor` is deprecated but accepted |
 | `account_list`, `account_show` | `company`; list accepts `account_type` and `name`. Set `with_balances: true` for balances, with optional `from`, `to`, and `currency`; show accepts `code` |
 | `account_create` | `company`, `code`, `name`, `account_type`, optional `default_tax_category` |
 | `account_rename` | `company`, existing account `code`, and the new display `name` |
 | `account_classify` | `company`, existing account `code`, and `cash_class` (`non_cash`, `cash`, or `cash_equivalent`) |
 | `txn_link` | `company`, `source_id`, `target_id`, `kind` |
-| `txn_import` | Import balanced JSON journals into one company. Pass `transactions` and optionally `currency`, `on_conflict`, or `dry_run`. Requires Direct posting authority. |
-| `txn_post` | `company`, `description`, `debits`, `credits`; optional `status`, `date`, `currency`, `reference`, `on_conflict`, `metadata`, `meta`, `tax`, `correlate` |
+| `txn_import` | Import balanced JSON journals into one company. Pass `transactions` and optionally `currency`, `on_conflict`, or `dry_run`. An entry may set `project` (and `billable`) to split its full amount in the same batch. Results list each new transaction's entry IDs. A skipped duplicate records no split and returns `existing_id`, its `entries`, and `project_attribution` with each requested line's `state` and `entry`. Requires Direct posting authority. |
+| `txn_post` | `company`, `description`, `debits`, `credits`; optional `status`, `date`, `currency`, `reference`, `on_conflict`, `metadata`, `meta`, `tax`, `correlate`. Posted results include `entries` with each line's `id`, `account_code` and `direction` |
 | `txn_settle_hold` | `company`, `hold` as `{"id":42}` or `{"reference":"hold-1"}`, positive decimal `amount`, posting `date`, posted `reference` |
 | `txn_propose` | Same posting arguments as `txn_post`; requires a verified proposer, reserves the reference and waits for approval without posting |
 | `txn_proposals` | `company`, optional `include_rejected` (includes all resolved statuses); visibility follows identity and grants |
 | `txn_approve`, `txn_reject` | `company`, proposal `id`; reject accepts optional `reason`; approval applies a posting or rename atomically, rejection also serves proposer withdrawal |
 | `txn_meta_set`, `txn_meta_unset` | `company`, exactly one of `id` or `reference`; set takes `values: {"status":"pending"}` and accepts legacy `["status=pending"]`; unset takes `keys: ["status"]`. Both return `receipt` and `desktop_path` on changes. |
 | `txn_reverse` | `company`, original transaction `id`; optional `date`, `description`, `reference` |
-| `txn_recategorize` | `company`, exactly one of the original transaction's `id` or `reference`, and `to_account`; optional `from_account`, `entry_id`, `date`, `tax_category`, `description`, `posting_reference`, `on_conflict` |
-| `txn_bulk_recategorize` | `company`, source `account`, `to_account`; selector filters `from`, `to`, `description`, `amount_gt`, `amount_lt`, `amount_eq`, `currency`, `reference`, `metadata`, `meta`, `tax_category`, `direction`; optional `dry_run`, `date`, `to_tax_category`, `posting_description`, `posting_reference`, `on_conflict` |
-| `txn_bulk_associate` | `company`, `counterparty`; optional `account` and the same selector filters and `dry_run` |
-| `txn_bulk_attribute` | `company`, revenue or expense `account`, `project`; the same selector filters; optional `dry_run`, `date`, `billable` |
-| `txn_list`, `txn_show` | `company`; list accepts optional CLI filters in snake_case, including `direction`, `limit` (0 to 4294967295 rows or `-1` for every match; default 50), `offset`, `count`, `include_reversed`, and repeated `meta` filters; show accepts `id` |
+| `txn_recategorize` | `company`, exactly one of the original transaction's `id` or `reference`, and exactly one of `to_account` or `split` (2 to 100 lines of `account`, signed decimal `amount`, optional `tax_category` and `memo`); optional `from_account`, `entry_id`, `date`, `tax_category` (with `to_account` only), `description`, `posting_reference`, `on_conflict` |
+| `txn_list`, `txn_show` | `company`; list accepts optional CLI filters in snake_case, including `direction`, `limit` (0 to 4294967295 rows or `-1` for every match; default 50), `offset`, `count`, `include_reversed`, `include_recategorized`, and repeated `meta` filters; show accepts `id` |
+| `txn_bulk_recategorize` | `company`, source `account`, `to_account`; selector filters `from`, `to`, `description`, `amount_gt`, `amount_lt`, `amount_eq`, `currency`, `reference`, `metadata`, `meta`, `tax_category`, `direction`; optional `dry_run`, `selection_token`, `date`, `to_tax_category`, `posting_description`, `posting_reference`, `on_conflict` |
+| `txn_bulk_associate` | `company`, `counterparty`; optional `account`, the same selector filters, `dry_run`, `selection_token` and `replace_existing` |
+| `txn_bulk_attribute` | `company`, revenue or expense `account`, `project`; the same selector filters; optional `dry_run`, `selection_token`, `date`, `billable` |
 | `payroll_preview` | Preview aggregate payroll and return a reviewed import digest |
 | `payroll_import` | Post or propose the exact reviewed aggregate payroll journal |
 | `payroll_show` | Read the payroll liabilities and their reconciled withdrawals |
@@ -403,17 +411,40 @@ new transaction `id`, `original_id`, `receipt_id`, structured movement data,
 a plain-language summary, and a Desktop receipt path. An exact retry with the
 same `posting_reference` and `on_conflict: "skip"` returns the same IDs with
 `skipped: true`. Use `audit_undo` with `receipt_id` as its `receipt`.
-Propose-only bookkeepers use the existing proposal flow.
+Propose-only bookkeepers use the existing proposal flow. A split result
+replaces `to_account` with `split`, one entry per posted line with its
+`account`, `direction`, minor-unit `amount`, and any `tax_category` or `memo`.
 
 The `txn_bulk_*` tools return `action`, `dry_run`, `matched`, `changed`,
-`totals` (one row per currency with `amount` and `amount_display`), `skipped`,
-`lines`, `lines_truncated`, and `summary`. A dry run lists up to 10 sample
-lines and writes nothing. An applied recategorization also returns
-`receipt_id` and `desktop_path`, and each line carries its `posting_id` and
-`receipt_id`. `audit_undo` on any of those receipts returns
-`kind: "batch_reversed"` with one entry per reversed line. More than 500
-matches return `BATCH_LIMIT_EXCEEDED` with `details.limit` and
-`details.matched`.
+`totals`, `selection_token`, `excluded`, `skipped`, `lines`,
+`lines_truncated`, and `summary`. Each `totals` row has `currency` and minor
+units `amount`, `debit`, `credit` and `net` (debits less credits), each with a
+`_display` companion. `excluded` lists listed lines the call leaves out, each
+with `reason` (`pending_hold`, `recategorized` or `correction_posting`),
+`count` and `message`. `selection_token` reads `COUNT-SHA256` over the ordered
+matched lines. Pass it back as `selection_token` to apply exactly the
+previewed lines; otherwise the call returns `SELECTION_CHANGED` with
+`details.previewed` and `details.current` and writes nothing. A dry run lists
+up to 10 sample lines and writes nothing. An applied recategorization also
+returns `receipt_id` and `desktop_path`, and each line carries its
+`posting_id` and `receipt_id`. An exact retry by `posting_reference` with
+`on_conflict: "skip"` returns the recorded batch with `skipped: true` in every
+mode, including dry runs and propose-only calls, and adds
+`batch_undone: true` when that batch was undone. `txn_bulk_associate` adds
+`association` with `newly_linked`, `already_linked`, `replaced` and
+`skipped_linked_elsewhere`, each line carries `linked_counterparty` when it is
+already linked, and applied lines carry `link`. `audit_undo` on a batch
+receipt returns `kind: "batch_reversed"` with `reversals` for the moves it
+reversed and `already_reversed` (`transaction`, `reversal`, `receipt`,
+`reversal_receipt`) for moves reversed another way first. When every move was
+already reversed, it returns `UNDO_INELIGIBLE`. More than 500 matches return
+`BATCH_LIMIT_EXCEEDED` with `details.limit` and `details.matched`. Every bulk
+call needs a narrowing filter, and empty `description`, `metadata` or
+`tax_category` filters return `VALIDATION`. A propose-only call stores the
+matched lines with their count and totals in the proposal's `selection`.
+Approval applies exactly those lines, never new matches, and fails whole with
+`SELECTION_CHANGED` and `details.ineligible` if any is no longer eligible. The
+proposer cannot approve its own bulk proposal.
 
 MCP monetary results include the same `_display` companions as CLI JSON.
 `txn_list` and `audit_log` expose pagination in the tool result’s `_meta.pagination`
@@ -450,6 +481,20 @@ defaults to “Opening balances.”
 The optional `csv` field describes CSV headers and amount direction. Both
 write modes identify identical `preexisting` matches. Direct imports also
 return the `created` postings and Direct openings return a `transaction_id`.
+
+Instead of `content`, a local connection accepts `file`: the plain name of a
+statement the owner saved in the `imports` folder beside the ledger file, for
+example `~/books/imports/january.csv` for `~/books/beankeeper.db`. Supply
+exactly one of `content` and `file`. `ledger_setup_statement_preview` accepts
+the same choice. A file must be a regular file, not a link, within the same
+1 MiB bound and UTF-8 check as `content`, and both sources produce the same
+`source_sha256`. Paths, traversal and links are refused. A missing, oversized
+or unreadable file returns `STATEMENT_FILE` with `details.reason` and never
+echoes its contents. Stdio `bk mcp serve` and a loopback `--http` bind read
+files. A remote bind and a host-embedded server return `STATEMENT_FILE` with
+reason `unavailable`, so send `content` there. The preview includes
+`row_count` and `source_sha256` to confirm the file matches the owner's
+export. The CLI reads any local path: `bk setup statement-import home january.csv ...`.
 
 In propose-only mode, an opening returns `proposal_id` and an import returns
 `proposals` with a `reference` and `proposal_id` for each new row. The import
@@ -943,6 +988,8 @@ bk --company acme txn list --count   # Count only, no rows
 - `--direction {debit|credit}`: Filter entry direction
 - `--limit N` (default: 50), `--offset N` (default: 0): Pagination. JSON includes `meta.pagination` with filtered totals and `has_more`; table output signals truncation on stderr unless quiet.
 - `--include-reversed`: Include both sides of reversed pairs in matching rows, counts, and pagination totals. MCP uses `"include_reversed": true`. Both sides are hidden by default.
+- `--include-recategorized`: Let `--account`, `--tax-category`, `--direction` and amount filters match lines that an active recategorization moved away, and the correction's offsetting lines. By default, whenever one of those entry filters is given, those lines are hidden, so an account listing shows only what the account holds now and a fully drained account lists nothing. Without an entry filter nothing is hidden. A split line kept on the source account is not hidden. While lines are hidden, a correction also matches `--description`, `--reference`, `--metadata` and `--filter-metadata` through the transaction it corrects. With `--from` or `--to`, a move is hidden only when the original and the correction both fall in the window; a move that crosses the window lists both lines as stored, matching `report balance` for the same dates. Counts and pagination totals follow the same rule. MCP uses `"include_recategorized": true`.
+- A recategorization correction in the results carries `recategorizes` with the ID of the transaction it corrects, and the table prints a "Transaction N recategorizes transaction M." line below the rows.
 - `--count`: Return count only
 
 ### `bk txn meta set/unset`
@@ -1024,13 +1071,49 @@ the destination. Use `--tax-category` to override the destination tax
 category. The date defaults to the original transaction date. To correct a
 line again after an undo, choose an open date on or after that undo.
 
+To divide one line across several accounts, repeat
+`--split ACCOUNT:AMOUNT[:MEMO]` instead of `--to-account`, and set tax
+categories with `--tax ACCOUNT=CATEGORY`, the same forms `bk txn post` uses:
+
+```bash
+bk --company acme txn recategorize --reference PAYOUT-0301 \
+  --split 4000:100.00 --split '6100:-2.90:Processor fees: March' \
+  --split '6150:-12.10:Chargeback' --tax 4000=sched-c:1 \
+  --tax 6100=sched-c:10 --posting-reference SPLIT-0301
+```
+
+Everything after the second colon of `--split` is the memo and everything
+after the first `=` of `--tax` is the category, so both keep any colons
+exactly. A `--tax` value tags every split line on its account. Naming an
+account twice, or an account without a `--split` line, is refused. To give
+two lines on the same account different categories, use the MCP `split`
+lines, which carry `tax_category` per line.
+
+Decimal amounts are on the source line's side. A negative amount posts on
+the opposite side, so a net deposit can be grossed up into revenue less fees
+and chargebacks. The amounts must total the source line exactly, and a split
+needs 2 to 100 lines. Each line takes its own tax category, or the account's
+default, and its own memo, or the source line's memo. A line on the source
+account without a category keeps the source line's category, so the part left
+in place stays in the same tax bucket. `--tax-category` does
+not apply to a split. The split posts one journal that offsets the source
+line and adds every split line, returns one receipt, and undoes as a unit.
+A line on the source account is allowed, which leaves that part in place.
+
 The command refuses reconciled originals, reversals, pending holds,
 settlements, and investment trades. Use the returned receipt with
 `bk --company acme audit undo RECEIPT` to reverse the new posting in one step.
-Transaction lists show the original and the active adjustment. After undo,
-they hide the adjustment and its mirror by default and continue to show the
-original. Use `--include-reversed` or MCP `"include_reversed": true` to see the
-undone pair.
+Transaction lists show the original and the active adjustment. Filtered by
+the source account, they hide the original while the move stands, along with
+the adjustment's offsetting line; filtered by the destination, they show the
+adjustment. Use `--include-recategorized` or MCP `"include_recategorized": true`
+to list every stored line. `txn show` on the original lists each active move
+in `recategorized` with `entry_id`, `from_account`, `to_accounts` (every
+destination account, including the source account when a split keeps part
+of the line there), `split`, `correction_id`, `receipt_id` and `date`. After undo, lists hide the
+adjustment and its mirror by default and show the original under its source
+account again. Use `--include-reversed` or MCP `"include_reversed": true` to
+see the undone pair.
 
 ### `bk txn bulk`
 
@@ -1048,10 +1131,20 @@ bk --company acme txn bulk attribute --account 4000 --project project_01... \
 
 Every subcommand accepts `--from`, `--to`, `-d/--description`,
 `--amount-gt/lt/eq`, `--currency`, `--reference`, `--metadata`,
-`--filter-metadata KEY=VALUE`, `--tax-category`, `--direction`, and
-`--dry-run`. Reversed pairs, pending holds, and recategorization postings
-never match. A batch changes at most 500 lines. A larger match fails with
+`--filter-metadata KEY=VALUE`, `--tax-category`, `--direction`, `--dry-run`
+and `--selection-token`. At least one filter other than `--direction` and
+`--currency` is required, and empty text filters are refused. The selection
+matches what `bk txn list` shows for the same filters. Reversed pairs never
+match. Pending holds, lines superseded by an active recategorization, and for
+`recategorize` the lines of correction postings are left out and counted in
+`excluded`. A batch changes at most 500 lines. A larger match fails with
 `BATCH_LIMIT_EXCEEDED` and changes nothing.
+
+Run `--dry-run` first. It prints the matched count, debit, credit and net
+totals per currency, a sample and a `selection_token`. Pass that value as
+`--selection-token` to apply exactly the previewed lines. If the filters now
+match other lines, the command fails with `SELECTION_CHANGED` and changes
+nothing.
 
 `recategorize` requires `--account`, the source account, so the moved line is
 unambiguous in each transaction. Lines already moved by an active
@@ -1061,17 +1154,27 @@ batch. The batch returns one receipt. `bk audit undo` on that receipt, or on
 any line's receipt, reverses every line. With `--posting-reference`, the first
 posting uses the reference and later postings use `REFERENCE:ENTRY_ID`.
 Retrying with the same request and `--on-conflict skip` returns the recorded
-batch.
+batch as skipped, including with `--dry-run`, under propose-only access, after
+the batch was undone, and when new lines match. If any derived reference is
+already in use, the batch fails with `RECATEGORIZE_BLOCKED` and changes
+nothing. Undoing the batch reverses every move still in effect and reports
+moves already reversed another way as `already_reversed`.
 
-`associate` links each matched transaction to one customer or vendor and skips
-transactions already linked to it. `attribute` requires a revenue or expense
+`associate` links each matched transaction to one customer or vendor. It
+leaves transactions already linked to it unchanged and skips transactions
+linked to another customer or vendor unless `--replace-existing` is given. The
+result counts `newly_linked`, `already_linked`, `replaced` and
+`skipped_linked_elsewhere`. `attribute` requires a revenue or expense
 `--account` and attributes each matched entry in full to one project, skipping
-entries already attributed in full to it. Neither can be undone by receipt,
-matching their single forms.
+entries already attributed in full to it. Both select the live lines of
+standing recategorizations, including a split line kept on the source
+account. Neither can be undone by receipt, matching their single forms.
 
 Direct credentials apply the batch immediately. Propose-only credentials
-receive one pending proposal for the whole batch, which an approver applies
-with `bk txn approve`.
+receive one pending proposal that freezes the matched lines with their count
+and totals. An approver other than the proposer applies exactly those lines
+with `bk txn approve`, or the approval fails with `SELECTION_CHANGED` if any
+line is no longer eligible.
 
 ### `bk txn reverse ID`
 
@@ -1174,8 +1277,42 @@ JSON input is a bulk journal array, independent of the full-database export:
 
 Transaction `date` (`YYYY-MM-DD`), `description`, and `entries` are required.
 `currency`, `reference`, and object `metadata` are optional. Entries require
-`account_code`, `direction` (`debit`/`credit`), and positive `amount`; `memo` and
-`tax_category` are optional. Account tax defaults apply when a category is
+`account_code`, `direction` (`debit`/`credit`), and positive `amount`; `memo`,
+`tax_category`, `project` and `billable` are optional. A `project` on a revenue
+or expense entry records a split of that line's full amount in the same atomic
+batch, effective on the journal date. `billable` (`internal` or `billable`)
+needs a `project`. Projects do not change derived references, so a journal
+that differs from a posted one only by its projects is also a duplicate. The
+JSON result lists each new transaction's `entries` with `id`, `account_code`,
+`direction` and any `project_split` receipt.
+
+A replay skipped as a duplicate never writes and records no split, even when
+it now names a project. Its row reports `existing_id` and the existing
+transaction's `entries` (`id`, `account_code`, `direction`). If the replay
+named projects, `project_attribution` has one item per such line:
+
+```json
+{"status":"skipped","reference":"JOB-2","existing_id":42,
+ "entries":[{"id":101,"account_code":"5000","direction":"debit"},
+            {"id":102,"account_code":"1000","direction":"credit"}],
+ "project_attribution":[{"line":1,"account_code":"5000","project":"project_…",
+   "billable":"billable","state":"unattributed","transaction_id":42,"entry":101}]}
+```
+
+`line` is the entry's position in the submitted journal, starting at 1.
+`entry` is the stored line with the same account, direction and amount, and is
+omitted when there is none. `state` is one of these values:
+
+| `state` | Meaning |
+|---------|---------|
+| `attributed` | The stored line already gives its full amount to the project with the requested `billable` state |
+| `unattributed` | The stored line has no project split. Attribute it with `project_split` using `transaction_id`, `account_code` as `account`, and `entry` |
+| `different` | The stored line has another distribution, such as other projects, a partial share or another `billable` state. Review it before changing it |
+| `unmatched` | No stored line has this account, direction and amount |
+
+Table output prints the same facts after the summary, with the `bk project
+split` command for each `unattributed` line. With `--on-conflict error`, a
+replay fails the whole batch instead. Account tax defaults apply when a category is
 omitted. All entries share the transaction currency and must balance through
 the same journal validation as `txn post`. JSON decimal amounts must be
 strings; integer numbers are accepted as whole **major units**. Fractional
@@ -1472,6 +1609,13 @@ bk --company acme report balance --account 1000 --from 2026-01-01 --to 2026-03-3
 bk --company acme report balance --account 1000 --currency MXN
 ```
 
+`debit_total` and `credit_total` are gross activity. `net_debit_total` and
+`net_credit_total` remove reversed pairs and active recategorization moves
+whose lines all fall in the period, so a drained suspense account shows zero
+net activity. A correction with one side outside the period stays counted, and
+the net balance always equals the gross balance. The table prints the net
+totals below the balance.
+
 ### `bk group-report income-statement` and `bk group-report balance-sheet`
 
 Use this report to review companies together when they share a ledger and
@@ -1629,6 +1773,12 @@ bk --company acme --format csv report ledger --account 1000
   it in `metadata_filters`. Without `--account`, only accounts with matching
   activity are listed.
 
+JSON adds `net_total_debits` and `net_total_credits` beside `total_debits` and
+`total_credits` for each account, and the table adds a "Net of corrections"
+row. Net totals remove reversed pairs and active recategorization moves whose
+lines on the account all appear in the statement, so they never change the
+closing balance. CSV output is unchanged.
+
 **CSV:** one flat row per statement line. Columns: `account_code`,
 `account_name`, `account_type`, `currency`, `row_type`, `date`,
 `transaction_id`, `entry_id`, `description`, `reference`, `memo`, `debit`,
@@ -1678,19 +1828,26 @@ bk --company acme report aging --account 1100 --filter-metadata status=disputed
 - `fifo`: every settlement is applied to the oldest open charges.
 - `specific`: a settlement whose metadata links to a charge is applied to that charge first (up to its open amount); any excess, and settlements without a link, fall back to FIFO. Links are ignored on charges.
 
-**Links.** References are unique per company, so a payment cannot share its invoice's reference; instead the settlement's JSON metadata names the charge under the link key (default `applies_to`):
-- a string is the charge's `reference` (as posted with `txn post -r`); if no transaction has that reference and the string is an integer, optionally `#`-prefixed (`"42"`, `"#42"`), it is used as a transaction id;
-- a positive integer is the charge's transaction id;
-- an array of these is applied in order (one payment covering several invoices).
+**Links.** References are unique per company, so a payment cannot share its invoice's reference; instead the settlement's JSON metadata names the charge under the link key (default `applies_to`). Each target resolves against every posted transaction in the company:
+- `"txn:42"` names transaction id 42. The `txn:` prefix matches in any case and must be followed by a positive integer without sign, spaces or leading zeros. Prefer this form whenever you link by id, including through `--meta` and MCP `meta`, which carry only strings. The prefix is reserved: `txn post`, `txn propose`, `txn import` (JSON and CSV), statement imports and their MCP tools reject a new reference that starts with `txn:` in any case, so `txn:<id>` cannot collide with a reference created from this release on. References stored before this release are left alone: when a posted transaction's reference equals the link string exactly, that reference wins (`resolved_by: "reference"`). Any other `txn:` string that matches no stored reference is `invalid`; in an array only that target is invalid, and the others still apply.
+- a positive JSON integer (`42`) also names a transaction id; it is never looked up as a reference.
+- any other string is the charge's `reference` (as posted with `txn post -r`), including `#`-prefixed strings: `"#42"` is the reference `#42` and nothing else.
+- only when no transaction in the company has that reference and the string is a canonical positive integer (`"42"`: no sign, no leading zeros) is it used as a transaction id, reported as `integer_fallback`. A zero-padded `"042"` is only a reference. Invoice numbers look exactly like this, so link invoices by their reference or by `txn:<id>`.
+- an array of these is applied in order (one payment covering several invoices). A repeated target applies again only to what is still open on that charge.
 
 ```bash
 bk --company acme txn post -d "Invoice 102" -r INV-102 --debit 1100:300 --credit 4000:300 \
   -m '{"customer":"Globex"}'
 bk --company acme txn post -d "Globex payment" --debit 1000:100 --credit 1100:100 \
   -m '{"customer":"Globex","applies_to":"INV-102"}'
+# Or by transaction id:
+bk --company acme txn post -d "Globex payment" --debit 1000:100 --credit 1100:100 \
+  --meta applies_to=txn:57
 ```
 
-A link that cannot be honoured is ignored, the settlement is applied FIFO, a `[warn]` line is printed on stderr (unless `--quiet`), the table lists it under "Unmatched links", and JSON reports it in `unmatched_links` with one of these reasons: `not_found` (no transaction with that reference/id), `not_on_account` (the transaction has no entries on this account in this currency), `not_a_charge` (it is a settlement or nets to zero on this account), `charge_after_settlement` (the charge is dated after the settlement), `after_as_of` (the charge is dated after `--as-of`), `other_counterparty` (the charge belongs to another counterparty group), `other_account` (the charge is on another of the selected accounts), `invalid` (the value is not a non-empty string, a positive integer, or an array of those). A link to a charge that is already fully settled is not an error: the amount simply falls back to FIFO.
+Posting (`txn post`, `txn propose`, MCP `txn_post`/`txn_propose`) and JSON import (`txn import`, MCP `txn_import`) never reject an `applies_to` value, since a link may precede its charge. When the stored metadata carries one, the result adds `settlement_link`: `key`, the `value` as written, `targets[]` with each `link` and its `resolved` transaction (or `null`), and plain-language `warnings` for a target that matches nothing, an integer fallback, or an invalid value. Import resolves links after the whole batch, so a payment may come before its invoice in the file. In a dry run, a target that resolves to a row of the same batch is reported as that row, `{"batch_row": 2, "reference": "INV-9", "resolved_by": "reference"}`, with no transaction id and no advice naming one, because the row is rolled back. A credential that may post or propose but not read transactions (`txn.show`) gets each target's `resolved_by` only, with `transaction_id` kept when the link itself named the id (`explicit_id`, `integer_fallback`), and the note sets `details_withheld: true`; the target's reference, date and amount are left out. Table output prints the same as `[note]` and `[warn]` lines on stderr, for import as for posting, so stdout stays parseable. A skipped duplicate writes nothing and has no note. Custom `--link-key` keys are not checked at write time.
+
+A link that cannot be honoured is ignored, the settlement is applied FIFO, a `[warn]` line is printed on stderr (unless `--quiet`), the table lists it under "Unmatched links", and JSON reports it in `unmatched_links`. Each entry names the transaction the link resolved to in `resolved` (`transaction_id`, `reference`, `date`, `amount` with `amount_display` and `currency` for the transaction's total, and `resolved_by`: `reference`, `explicit_id` or `integer_fallback`), or `null` when it names none, so `not_a_charge` reads as "resolved to transaction 122, which is not a charge on this account". The reasons are: `not_found` (no transaction with that reference/id), `not_on_account` (the transaction has no entries on this account in this currency), `not_a_charge` (it is a settlement or nets to zero on this account), `charge_after_settlement` (the charge is dated after the settlement), `after_as_of` (the charge is dated after `--as-of`), `other_counterparty` (the charge belongs to another counterparty group), `other_account` (the charge is on another of the selected accounts), `invalid` (the value is not a non-empty string, a positive integer, or an array of those, or it is a `txn:` string that is neither a canonical id nor a stored reference). A link to a charge that is already fully settled is not an error: the amount simply falls back to FIFO.
 
 **Credits, refunds and reversals.** On a receivable, every credit-side net movement is a settlement: payments, credit notes, write-offs, and reversals of an invoice. Under `fifo` it reduces the oldest open charge; under `specific`, link it to the invoice (e.g. a credit note with `{"applies_to":"INV-102"}`) and it cancels that invoice. Every debit-side net movement is a charge: invoices, refunds paid out to the customer, and payment chargebacks (bounced payments). A charge first consumes any unapplied credit, so refunding an overpayment clears the credit; a chargeback that is not absorbed becomes a new open item aged from its own date. Payables mirror this with the sides swapped: bills and vendor refunds received are charges (credits), payments and vendor credit notes are settlements (debits).
 
@@ -1844,8 +2001,13 @@ lines above the charge applications leave a difference when included in the
 statement net.
 
 Payment links use aging's specific-identification syntax and resolution rules:
-reference strings first, then transaction ids (JSON integers or numeric strings,
-optionally prefixed with `#`), or arrays in link order. Links must name a charge
+`txn:<id>` strings and JSON integers are transaction ids (a stored reference
+equal to the `txn:` string wins), other strings are references (a `#` prefix is
+part of the reference), a canonical positive integer string falls back to an id
+only when no transaction in the company has that reference, and arrays apply in
+link order. Each applied or unmatched settlement lists its
+`links[]`, each with `link`, the `resolved` transaction (as in aging) and the
+`reason` it was not applied (`null` when it was). Links must name a charge
 on the same account/currency, dated no later than the payment and `--to`.
 Settlement mode does not apply unmatched payments or excess FIFO to unrelated
 charges. Missing/invalid links and unusable targets are listed with reasons in
@@ -2508,18 +2670,33 @@ Each `link_sources` string uses the same syntax as `--link-source`.
 
 ## Project accounting
 
-Projects belong to a company and an active customer. Report all amounts in
-integer minor units, and pass the same currency as the posting when allocating
-a line. The split amount belongs to one journal entry, so different lines on
-one transaction can have different allocations. Any remaining amount stays in
-the report's unallocated row.
+Projects belong to a company and an active customer. Reports, rates and
+budgets use integer minor units. Split amounts are decimal strings in the
+posting currency's major units. The project currency must match the posting.
+The split amount belongs to one journal entry, so different lines on one
+transaction can have different allocations. Any remaining amount stays in the
+report's unallocated row.
+
+Select the line with `--transaction-id` or `--reference` plus `--account`. If
+the account occurs on more than one line of that transaction, the command fails
+with `AMBIGUOUS_ENTRY`. The error's `details.entry_ids` lists the candidates.
+Repeat the command with one of them as the positional entry ID. An entry ID on
+its own still selects the line. Pass `--project` to attribute the full line
+amount, with optional `--billable billable`, or pass `--splits` for exact
+shares. A split amount with more decimal places than the currency allows is
+rejected rather than rounded. The deprecated `amount_minor` field is still
+accepted in place of `amount`.
 
 ```bash
 bk --company acme project create --terms '{
   "code":"oak","name":"Oak installation","customer":"party_…","currency":"USD"
 }'
-bk --company acme project split 42 --date 2026-01-14 --splits '[
-  {"project":"project_…","amount_minor":4200,"billable":"billable"}
+bk --company acme project split --reference INV-1042 --account 5000 \
+  --date 2026-01-14 --project project_… --billable billable
+bk --company acme project split 42 --transaction-id 17 --account 5000 \
+  --date 2026-01-14 --splits '[
+  {"project":"project_…","amount":"42.00","billable":"billable"},
+  {"project":"project_…","amount":"8.50"}
 ]'
 bk --company acme project record --work '{
   "project":"project_…","date":"2026-01-14","description":"Installation",

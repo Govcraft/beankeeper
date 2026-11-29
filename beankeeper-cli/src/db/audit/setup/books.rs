@@ -518,6 +518,31 @@ fn initialize_book(
     })
 }
 
+/// Record the first profile of a book that a trusted generator, such as the
+/// synthetic demo, created with the owner's administrative grant.
+///
+/// The profile is stored and audited exactly as setup records it. Without a
+/// profile, a book with postings in several currencies has no functional
+/// currency and refuses to issue documents.
+///
+/// # Errors
+/// Returns an error if the company is missing, already has a profile, or the
+/// write fails.
+pub(crate) fn initialize_as_admin(
+    grant: crate::identity::Granted<'_, crate::identity::Admin>,
+    company: &CompanySlug,
+    settings: BookSettings,
+) -> Result<BookProfile, CliError> {
+    grant.mutate("sp_generated_book_profile", |tx, actor| {
+        let writer = BookWriter {
+            tx,
+            actor,
+            generation: None,
+        };
+        initialize_book(&writer, company, settings).map(|book| book.profile)
+    })
+}
+
 pub(in crate::db::audit) fn current_profile(
     reader: ReadConn<'_>,
     company: &CompanySlug,

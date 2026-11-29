@@ -88,6 +88,14 @@ impl<T: TextValue> JsonSchema for Text<T> {
     }
 }
 
+impl TextValue for crate::db::audit::bulk::SelectionToken {
+    const NAME: &'static str = "selection token";
+
+    fn schema() -> Schema {
+        json_schema!({"type": "string", "pattern": "^[0-9]+-[a-f0-9]{64}$"})
+    }
+}
+
 impl TextValue for AccountCode {
     const NAME: &'static str = "account code";
 
@@ -396,6 +404,18 @@ impl TextValue for DecimalAmount {
 
     fn schema() -> Schema {
         json_schema!({"type": "string", "pattern": "^[+-]?[0-9]+(\\.[0-9]*)?$"})
+    }
+}
+
+impl TextValue for crate::db::audit::recategorize::SplitAmount {
+    const NAME: &'static str = "split amount";
+
+    fn schema() -> Schema {
+        json_schema!({
+            "type": "string",
+            "pattern": "^[+-]?[0-9]+(\\.[0-9]*)?$",
+            "description": "Nonzero decimal in major units on the source line's side. A minus sign posts on the opposite side."
+        })
     }
 }
 

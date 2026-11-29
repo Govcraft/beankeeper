@@ -14,7 +14,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{error::CliError, mcp::input_values::Text};
 
+mod anchor;
 mod country;
+pub use anchor::DemoAnchor;
 pub use country::{CountryCode, CountryCodeError};
 
 /// Owner's work shape. It selects a synthetic income scenario.

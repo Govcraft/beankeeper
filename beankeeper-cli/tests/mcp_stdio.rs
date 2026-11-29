@@ -2,6 +2,8 @@
 
 #[path = "mcp_stdio/account_rename.rs"]
 mod account_rename;
+#[path = "mcp_stdio/aging_links.rs"]
+mod aging_links;
 #[path = "mcp_stdio/audit_receipts.rs"]
 mod audit_receipts;
 #[path = "mcp_stdio/bank_feeds.rs"]
@@ -52,6 +54,9 @@ mod onboarding;
 
 #[path = "mcp_stdio/schema_compat.rs"]
 mod schema_compat;
+
+#[path = "mcp_stdio/statement_files.rs"]
+mod statement_files;
 
 #[path = "mcp_stdio/txn_links.rs"]
 mod txn_links;
@@ -4516,6 +4521,8 @@ fn assert_statement_import(
     assert_eq!(setup_audit_count(db)?, audit + 1);
     assert_cli_replays_statement_preview(path, passphrase, setup_token, &source, &preview)?;
     assert_eq!(setup_audit_count(db)?, audit + 1);
+    assert_file_replays_statement_preview(setup, path, &source, &preview)?;
+    assert_eq!(setup_audit_count(db)?, audit + 1);
     assert_eq!(preview["rows"][0]["entries"][0]["amount_minor"], "1234");
     assert_eq!(preview["rows"][1]["existing_transaction"], existing["id"]);
     let mut changed = source.clone();
@@ -4619,6 +4626,35 @@ fn assert_cli_replays_statement_preview(
     );
     let replay: Value = serde_json::from_slice(&replay.stdout)?;
     assert_eq!(&replay["data"], preview);
+    Ok(())
+}
+
+fn assert_file_replays_statement_preview(
+    setup: &mut Client,
+    path: &Path,
+    source: &Value,
+    preview: &Value,
+) -> TestResult {
+    assert_eq!(preview["row_count"], 2);
+    let imports = path
+        .parent()
+        .ok_or("missing ledger folder")?
+        .join(beankeeper_cli::mcp::IMPORT_FOLDER);
+    std::fs::create_dir_all(&imports)?;
+    let statement = source["content"]
+        .as_str()
+        .ok_or("missing statement content")?;
+    std::fs::write(imports.join("may.csv"), statement)?;
+    let mut by_file = source.clone();
+    by_file
+        .as_object_mut()
+        .ok_or("statement source must be an object")?
+        .remove("content");
+    by_file["file"] = json!("may.csv");
+    assert_eq!(
+        &setup.success("ledger_setup_statement_preview", &by_file)?,
+        preview
+    );
     Ok(())
 }
 
