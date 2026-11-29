@@ -19,7 +19,7 @@ use super::{
     connection::ReadConn,
     counterparties::{self, CounterpartyId},
     projects::{self, ProjectId},
-    schema::RULE_CONDITIONS_SCHEMA_VERSION,
+    schema::rules_store_conditions,
     transactions::TransactionValueFilter,
 };
 use crate::{error::CliError, output::amounts::MoneyField};
@@ -288,10 +288,43 @@ impl RuleConditions {
                 .is_none_or(|party| match line.counterparty {
                     Some(linked) => linked == party,
                     None => {
-                        party_name.is_some_and(|name| description().contains(&name.to_lowercase()))
+                        party_name.is_some_and(|name| name_in_description(name, line.description))
                     }
                 })
     }
+}
+
+/// The fewest letters or digits a counterparty name needs to match by name.
+///
+/// Shorter names, such as "BP" or "Co", match only through a counterparty link.
+pub const MIN_NAME_MATCH_CHARS: usize = 3;
+
+/// Split text into lowercase runs of letters and digits.
+fn name_tokens(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// Whether a counterparty name appears in a description as whole words.
+///
+/// Both sides are split on every character that is not a letter or digit and
+/// compared case-insensitively, so "Globex" matches "POS GLOBEX CORP" and
+/// "globex.com" but not "GLOBEXX", and "BP" never matches "COSTCO BP" by name.
+/// A name with fewer than [`MIN_NAME_MATCH_CHARS`] letters or digits never
+/// matches by name.
+#[must_use]
+pub fn name_in_description(name: &str, description: &str) -> bool {
+    let wanted = name_tokens(name);
+    let length: usize = wanted.iter().map(|token| token.chars().count()).sum();
+    if wanted.is_empty() || length < MIN_NAME_MATCH_CHARS {
+        return false;
+    }
+    let words = name_tokens(description);
+    words
+        .windows(wanted.len())
+        .any(|window| window == wanted.as_slice())
 }
 
 /// What a rule does when it fires.
@@ -671,8 +704,10 @@ const RULE_COLUMNS: &str = "id, company_slug, contains, account_code, priority, 
       WHERE party.company_slug = r.company_slug AND party.id = r.counterparty_id)";
 
 /// Whether the ledger stores rule conditions beyond the description.
+///
+/// Reads the table's shape, the same check the migration makes.
 pub(super) fn stores_conditions(scope: &Company<'_>) -> Result<bool, CliError> {
-    Ok(scope.read().schema_version()? >= RULE_CONDITIONS_SCHEMA_VERSION)
+    rules_store_conditions(scope.read().connection())
 }
 
 fn columns(scope: &Company<'_>) -> Result<&'static str, CliError> {
@@ -977,6 +1012,32 @@ mod tests {
             ..LineFacts::description("GLOBEX")
         };
         assert!(!rule.admits(&elsewhere));
+        Ok(())
+    }
+
+    #[test]
+    fn counterparty_names_match_whole_words_of_at_least_three_characters() -> TestResult {
+        assert!(name_in_description("Globex", "POS GLOBEX CORP 0042"));
+        assert!(name_in_description("Globex Corp", "pos globex-corp #12"));
+        assert!(name_in_description("Globex", "globex.com charge"));
+        assert!(!name_in_description("Globex", "GLOBEXX STORE"));
+        assert!(!name_in_description("Globex Corp", "GLOBEX INC CORP"));
+        // Short names never match by name, only through a link.
+        assert!(!name_in_description("BP", "BP GAS 1123"));
+        assert!(!name_in_description("Co", "COSTCO WHOLESALE"));
+        assert!(!name_in_description("Co.", "CO OP"));
+        assert!(name_in_description("Ace", "ACE HARDWARE"));
+        assert!(!name_in_description("Ace", "SPACE RENTAL"));
+        let id = party()?;
+        let conditions = RuleConditions::new(None, None, None, Some(id.clone()))?;
+        let short = rule(0, conditions, "5000", Some("Co"))?;
+        assert!(!short.admits(&LineFacts::description("COSTCO WHOLESALE")));
+        assert!(!short.admits(&LineFacts::description("CO")));
+        let linked = LineFacts {
+            counterparty: Some(&id),
+            ..LineFacts::description("COSTCO WHOLESALE")
+        };
+        assert!(short.admits(&linked));
         Ok(())
     }
 
