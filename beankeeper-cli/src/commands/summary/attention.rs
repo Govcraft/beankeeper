@@ -352,9 +352,16 @@ fn aged(
     let mut total = 0;
     for account in accounts {
         let movements = load_movements(context, account, payable)?;
+        // Links resolve company-wide, exactly as in `report aging`.
+        let mut links = report_aging::CompanyLinks::default();
+        links.add(
+            context.conn,
+            context.company.as_str(),
+            movements.values().flatten().filter_map(Movement::links),
+        )?;
         for item in movements
             .values()
-            .flat_map(|group| report_aging::apply_specific(group).open_items)
+            .flat_map(|group| report_aging::apply_specific_with(group, &links).open_items)
         {
             if (context.as_of - item.date).num_days() > 30 {
                 count += 1;

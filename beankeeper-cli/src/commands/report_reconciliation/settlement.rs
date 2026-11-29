@@ -10,7 +10,10 @@ use chrono::NaiveDate;
 use serde::{Serialize, Serializer, ser::SerializeMap};
 
 use super::{EntryQuery, EntryRow, ReconciliationReport, UnclearedEntry, minor, money, sum_money};
-use crate::commands::report_aging::{self, LinkSpec, Movement, TargetIndex, UnmatchedReason};
+use crate::commands::report_aging::{
+    self, CompanyLinks, LinkResolver as _, LinkSpec, Movement, ResolvedLink, TargetIndex,
+    UnmatchedReason,
+};
 use crate::db::{companies::Company, connection::ReadConn};
 use crate::error::CliError;
 use crate::output::amounts::{MoneyField, format_money_grouped};
@@ -61,6 +64,19 @@ pub struct Settlement {
     /// Unallocated amount, including excess on the last linked charge.
     pub excess: Money,
     pub reasons: Vec<SettlementReason>,
+    /// Each link target in order, with the transaction it resolved to.
+    pub links: Vec<SettlementLink>,
+}
+
+/// One link target of a settlement and what it resolved to.
+#[derive(Debug, Clone, Serialize)]
+pub struct SettlementLink {
+    /// The target as written (canonical form for `txn:` ids).
+    pub link: serde_json::Value,
+    /// The transaction it resolved to (`null` when it names none).
+    pub resolved: Option<ResolvedLink>,
+    /// Why it was not applied (`null` when it was).
+    pub reason: Option<UnmatchedReason>,
 }
 
 impl Serialize for Charge {
@@ -89,7 +105,7 @@ impl Serialize for Charge {
 
 impl Serialize for Settlement {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut row = serializer.serialize_map(Some(12))?;
+        let mut row = serializer.serialize_map(Some(13))?;
         row.serialize_entry("entry_id", &self.entry_id)?;
         row.serialize_entry("transaction_id", &self.transaction_id)?;
         row.serialize_entry("date", &self.date)?;
@@ -98,6 +114,7 @@ impl Serialize for Settlement {
         row.serialize_entry("metadata", &self.metadata)?;
         row.serialize_entry("charge_transaction_ids", &self.charge_transaction_ids)?;
         row.serialize_entry("reasons", &self.reasons)?;
+        row.serialize_entry("links", &self.links)?;
         MoneyField::new("amount", self.amount).write_to(&mut row)?;
         MoneyField::new("excess", self.excess).write_to(&mut row)?;
         row.end()
@@ -105,6 +122,18 @@ impl Serialize for Settlement {
 }
 
 impl Settlement {
+    /// `; link "X" -> transaction #N (by ...)` for each link, in order.
+    fn link_summary(&self) -> String {
+        self.links.iter().fold(String::new(), |mut out, l| {
+            let target = l
+                .resolved
+                .as_ref()
+                .map_or_else(|| "no transaction".to_string(), ResolvedLink::describe);
+            let _ = write!(out, "; link {} -> {target}", l.link);
+            out
+        })
+    }
+
     fn reason_codes(&self, separator: &str) -> String {
         self.reasons
             .iter()
@@ -268,6 +297,12 @@ pub(super) fn apply(
     let currency = report.currency;
     let (all, selected) = load_postings(conn, company.slug().as_str(), &report, link_key)?;
     let index = TargetIndex::new(all.iter().map(|p| &p.movement));
+    let mut links = CompanyLinks::default();
+    links.add(
+        conn,
+        company.slug().as_str(),
+        all.iter().filter_map(|p| p.movement.links()),
+    )?;
     let mut charges: BTreeMap<TransactionId, Charge> = all
         .iter()
         .filter(|p| p.row.amount > 0)
@@ -286,6 +321,7 @@ pub(super) fn apply(
         company: company.slug().as_str(),
         all: &all,
         index: &index,
+        links: &links,
         account: &report.code,
         currency: report.currency,
     };
@@ -389,6 +425,7 @@ struct MatchContext<'a> {
     company: &'a str,
     all: &'a [Posting],
     index: &'a TargetIndex<'a>,
+    links: &'a CompanyLinks,
     account: &'a str,
     currency: Currency,
 }
@@ -489,6 +526,7 @@ fn match_settlement(
         conn,
         company,
         index,
+        links,
         account,
         currency,
         ..
@@ -505,6 +543,7 @@ fn match_settlement(
         charge_transaction_ids: Vec::new(),
         excess: money(amount, currency),
         reasons: Vec::new(),
+        links: Vec::new(),
     };
     let targets = match link_spec {
         LinkSpec::None => {
@@ -521,19 +560,24 @@ fn match_settlement(
     };
     let mut found = Vec::new();
     for target in targets {
-        match index.resolve(target, &posting.movement) {
+        let resolved = links.resolve(target);
+        let checked = resolved.map_or(Err(UnmatchedReason::NotFound), |r| {
+            index.check(r, &posting.movement)
+        });
+        let reason = match checked {
             Ok(charge) => {
                 if !found.contains(&charge) {
                     found.push(charge);
                 }
+                None
             }
             Err(mut reason) => {
                 if reason == UnmatchedReason::NotFound
-                    && let Some(id) = report_aging::find_link_target(conn, company, target)?
+                    && let Some(r) = resolved
                 {
                     let on_account: bool = conn.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM entries e JOIN posted_transactions t ON t.id=e.transaction_id AND t.company_slug=e.company_slug WHERE t.id=?1 AND e.account_code=?2 AND t.currency=?3)",
-                        rusqlite::params![id, account, currency.code()],
+                        "SELECT EXISTS(SELECT 1 FROM entries e JOIN posted_transactions t ON t.id=e.transaction_id AND t.company_slug=e.company_slug WHERE t.id=?1 AND t.company_slug=?2 AND e.account_code=?3 AND t.currency=?4)",
+                        rusqlite::params![r.transaction_id, company, account, currency.code()],
                         |r| r.get(0),
                     )?;
                     reason = if on_account {
@@ -543,8 +587,14 @@ fn match_settlement(
                     };
                 }
                 result.reasons.push(SettlementReason::Unmatched(reason));
+                Some(reason)
             }
-        }
+        };
+        result.links.push(SettlementLink {
+            link: target.to_json(),
+            resolved: resolved.and_then(|r| links.describe(r)),
+            reason,
+        });
     }
     let mut excess = amount;
     for (pos, &charge) in found.iter().enumerate() {
@@ -598,13 +648,14 @@ impl SettlementDetails {
             for s in rows {
                 let _ = writeln!(
                     out,
-                    "{} {}: {} -> {:?}, excess {} {}",
+                    "{} {}: {} -> {:?}, excess {} {}{}",
                     s.date,
                     s.reference.as_deref().unwrap_or("(no reference)"),
                     format_money_grouped(s.amount),
                     s.charge_transaction_ids,
                     format_money_grouped(s.excess),
-                    s.reason_codes(", ")
+                    s.reason_codes(", "),
+                    s.link_summary()
                 );
             }
         }

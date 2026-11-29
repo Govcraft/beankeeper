@@ -525,6 +525,9 @@ struct ImportOutcome {
     status: ImportStatus,
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     settlement: Option<ImportSettlement>,
+    /// What an imported `applies_to` link resolves to after the whole batch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    settlement_link: Option<super::report_aging::LinkNote>,
 }
 
 #[derive(Serialize)]
@@ -557,7 +560,9 @@ impl ImportContext<'_> {
             transactions: Vec::with_capacity(prepared.len()),
         };
         let mut occurrences = HashMap::new();
+        let mut metadata = Vec::with_capacity(prepared.len());
         for (index, prepared) in prepared.into_iter().enumerate() {
+            metadata.push(prepared.metadata.as_ref().map(|m| m.as_str().to_owned()));
             let outcome = post_import(self, prepared, &mut occurrences)
                 .map_err(|error| import_error(index + 1, error))?;
             match outcome.status {
@@ -565,6 +570,17 @@ impl ImportContext<'_> {
                 ImportStatus::Skipped => result.skipped += 1,
             }
             result.transactions.push(outcome);
+        }
+        // Resolve links after the whole batch, so a payment may precede its
+        // charge in the file. Reads see this batch's uncommitted postings.
+        for (outcome, metadata) in result.transactions.iter_mut().zip(metadata) {
+            if matches!(outcome.status, ImportStatus::Imported) {
+                outcome.settlement_link = super::report_aging::LinkNote::for_metadata(
+                    self.db.read(),
+                    self.company.as_str(),
+                    metadata.as_deref(),
+                )?;
+            }
         }
         Ok(result)
     }
@@ -624,6 +640,7 @@ fn post_import(
                     matched.currency,
                     matched.date,
                 )),
+                settlement_link: None,
             });
         }
     }
@@ -682,6 +699,7 @@ fn post_import(
         reference: reference.into(),
         status,
         settlement: None,
+        settlement_link: None,
     })
 }
 
@@ -796,6 +814,7 @@ pub(crate) fn render_result(
     company: &str,
     result: &BatchResult,
 ) -> Result<Option<String>, CliError> {
+    use std::fmt::Write as _;
     if crate::cli::resolve_format(None, cli) == OutputFormat::Json {
         let envelope = json::Envelope {
             ok: true,
@@ -825,8 +844,17 @@ pub(crate) fn render_result(
         result.imported, result.skipped
     );
     if matched > 0 {
-        use std::fmt::Write as _;
         let _ = write!(summary, " Matched {matched} card holds to posted charges.");
+    }
+    for row in &result.transactions {
+        for line in row
+            .settlement_link
+            .as_ref()
+            .map(super::report_aging::LinkNote::lines)
+            .unwrap_or_default()
+        {
+            let _ = write!(summary, "\n{}: {line}", row.reference);
+        }
     }
     Ok(Some(summary))
 }

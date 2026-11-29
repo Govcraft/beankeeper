@@ -1623,9 +1623,11 @@ bk --company acme report aging --account 1100 --filter-metadata status=disputed
 - `fifo`: every settlement is applied to the oldest open charges.
 - `specific`: a settlement whose metadata links to a charge is applied to that charge first (up to its open amount); any excess, and settlements without a link, fall back to FIFO. Links are ignored on charges.
 
-**Links.** References are unique per company, so a payment cannot share its invoice's reference; instead the settlement's JSON metadata names the charge under the link key (default `applies_to`):
-- a string is the charge's `reference` (as posted with `txn post -r`); if no transaction has that reference and the string is an integer, optionally `#`-prefixed (`"42"`, `"#42"`), it is used as a transaction id;
-- a positive integer is the charge's transaction id;
+**Links.** References are unique per company, so a payment cannot share its invoice's reference; instead the settlement's JSON metadata names the charge under the link key (default `applies_to`). Each target resolves against every posted transaction in the company:
+- `"txn:42"` names transaction id 42. The `txn:` prefix matches in any case and must be followed by a positive integer without sign, spaces or leading zeros; any other `txn:` string is `invalid`, never a reference. Prefer this form whenever you link by id, including through `--meta` and MCP `meta`, which carry only strings.
+- a positive JSON integer (`42`) also names a transaction id.
+- any other string is the charge's `reference` (as posted with `txn post -r`), including `#`-prefixed strings: `"#42"` is the reference `#42` and nothing else.
+- only when no transaction in the company has that reference and the string is all digits (`"42"`) is it used as a transaction id, reported as `integer_fallback`. Invoice numbers look exactly like this, so link invoices by their reference or by `txn:<id>`.
 - an array of these is applied in order (one payment covering several invoices).
 
 ```bash
@@ -1633,9 +1635,14 @@ bk --company acme txn post -d "Invoice 102" -r INV-102 --debit 1100:300 --credit
   -m '{"customer":"Globex"}'
 bk --company acme txn post -d "Globex payment" --debit 1000:100 --credit 1100:100 \
   -m '{"customer":"Globex","applies_to":"INV-102"}'
+# Or by transaction id:
+bk --company acme txn post -d "Globex payment" --debit 1000:100 --credit 1100:100 \
+  --meta applies_to=txn:57
 ```
 
-A link that cannot be honoured is ignored, the settlement is applied FIFO, a `[warn]` line is printed on stderr (unless `--quiet`), the table lists it under "Unmatched links", and JSON reports it in `unmatched_links` with one of these reasons: `not_found` (no transaction with that reference/id), `not_on_account` (the transaction has no entries on this account in this currency), `not_a_charge` (it is a settlement or nets to zero on this account), `charge_after_settlement` (the charge is dated after the settlement), `after_as_of` (the charge is dated after `--as-of`), `other_counterparty` (the charge belongs to another counterparty group), `other_account` (the charge is on another of the selected accounts), `invalid` (the value is not a non-empty string, a positive integer, or an array of those). A link to a charge that is already fully settled is not an error: the amount simply falls back to FIFO.
+Posting (`txn post`, `txn propose`, MCP `txn_post`/`txn_propose`) and JSON import (`txn import`, MCP `txn_import`) never reject an `applies_to` value, since a link may precede its charge. When the stored metadata carries one, the result adds `settlement_link`: `key`, the `value` as written, `targets[]` with each `link` and its `resolved` transaction (or `null`), and plain-language `warnings` for a target that matches nothing, an integer fallback, or an invalid value. Import resolves links after the whole batch, so a payment may come before its invoice in the file. Table output prints the same as `[note]` and `[warn]` lines on stderr. A skipped duplicate writes nothing and has no note. Custom `--link-key` keys are not checked at write time.
+
+A link that cannot be honoured is ignored, the settlement is applied FIFO, a `[warn]` line is printed on stderr (unless `--quiet`), the table lists it under "Unmatched links", and JSON reports it in `unmatched_links`. Each entry names the transaction the link resolved to in `resolved` (`transaction_id`, `reference`, `date`, `amount` with `amount_display` and `currency` for the transaction's total, and `resolved_by`: `reference`, `explicit_id` or `integer_fallback`), or `null` when it names none, so `not_a_charge` reads as "resolved to transaction 122, which is not a charge on this account". The reasons are: `not_found` (no transaction with that reference/id), `not_on_account` (the transaction has no entries on this account in this currency), `not_a_charge` (it is a settlement or nets to zero on this account), `charge_after_settlement` (the charge is dated after the settlement), `after_as_of` (the charge is dated after `--as-of`), `other_counterparty` (the charge belongs to another counterparty group), `other_account` (the charge is on another of the selected accounts), `invalid` (the value is not a non-empty string, a positive integer, or an array of those, or it is a malformed `txn:` string). A link to a charge that is already fully settled is not an error: the amount simply falls back to FIFO.
 
 **Credits, refunds and reversals.** On a receivable, every credit-side net movement is a settlement: payments, credit notes, write-offs, and reversals of an invoice. Under `fifo` it reduces the oldest open charge; under `specific`, link it to the invoice (e.g. a credit note with `{"applies_to":"INV-102"}`) and it cancels that invoice. Every debit-side net movement is a charge: invoices, refunds paid out to the customer, and payment chargebacks (bounced payments). A charge first consumes any unapplied credit, so refunding an overpayment clears the credit; a chargeback that is not absorbed becomes a new open item aged from its own date. Payables mirror this with the sides swapped: bills and vendor refunds received are charges (credits), payments and vendor credit notes are settlements (debits).
 
@@ -1789,8 +1796,12 @@ lines above the charge applications leave a difference when included in the
 statement net.
 
 Payment links use aging's specific-identification syntax and resolution rules:
-reference strings first, then transaction ids (JSON integers or numeric strings,
-optionally prefixed with `#`), or arrays in link order. Links must name a charge
+`txn:<id>` strings and JSON integers are transaction ids, other strings are
+references (a `#` prefix is part of the reference), a digits-only string falls
+back to an id only when no transaction in the company has that reference, and
+arrays apply in link order. Each applied or unmatched settlement lists its
+`links[]`, each with `link`, the `resolved` transaction (as in aging) and the
+`reason` it was not applied (`null` when it was). Links must name a charge
 on the same account/currency, dated no later than the payment and `--to`.
 Settlement mode does not apply unmatched payments or excess FIFO to unrelated
 charges. Missing/invalid links and unusable targets are listed with reasons in

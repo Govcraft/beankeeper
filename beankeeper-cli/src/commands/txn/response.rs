@@ -6,6 +6,7 @@ use serde::{Serialize, Serializer, ser::Error as _};
 
 use super::super::{
     posting_output::{ProposalCreationJson, ProposalJson},
+    report_aging::LinkNote,
     txn_clear::ClearanceResponse,
 };
 use super::{PostingOutcome, describe_posting, orphaned_correlations};
@@ -88,9 +89,15 @@ pub(super) enum TxnData {
     Posted {
         outcome: PostingOutcome,
         status: EntryStatus,
+        /// What a written `applies_to` link resolves to now.
+        settlement_link: Option<LinkNote>,
     },
     Settled(SettlementOutcome),
-    Proposed(ProposalCreation),
+    Proposed {
+        result: ProposalCreation,
+        /// What a written `applies_to` link resolves to now.
+        settlement_link: Option<LinkNote>,
+    },
     CorrectionProposed(PendingCorrection),
     Proposals(Vec<ReviewProposal>),
     Resolved(ReviewProposal),
@@ -113,6 +120,15 @@ pub struct TxnResponse {
     pub(super) operation: Operation,
     pub(super) company: Option<CompanySlug>,
     pub(super) data: TxnData,
+}
+
+/// A write result with the note on its settlement link, when one was written.
+#[derive(Serialize)]
+struct WithLinkNote<'a, T> {
+    #[serde(flatten)]
+    result: T,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    settlement_link: Option<&'a LinkNote>,
 }
 
 #[derive(Serialize)]
@@ -168,25 +184,44 @@ impl Serialize for TransactionDetails {
     }
 }
 
+/// A posting result, or the proposal it created, with its settlement link note.
+fn serialize_posting<S: Serializer>(
+    outcome: &PostingOutcome,
+    status: EntryStatus,
+    settlement_link: Option<&LinkNote>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    struct PostingJson<T> {
+        #[serde(flatten)]
+        result: T,
+        status: EntryStatus,
+    }
+    match outcome {
+        PostingOutcome::Posted(result) => WithLinkNote {
+            result: PostingJson {
+                result: json::post_result_payload(*result),
+                status,
+            },
+            settlement_link,
+        }
+        .serialize(serializer),
+        PostingOutcome::Proposed(result) => WithLinkNote {
+            result: ProposalCreationJson(result),
+            settlement_link,
+        }
+        .serialize(serializer),
+    }
+}
+
 impl Serialize for TxnResponse {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match &self.data {
             TxnData::Posted {
-                outcome: PostingOutcome::Posted(result),
+                outcome,
                 status,
-            } => {
-                #[derive(Serialize)]
-                struct PostingJson<T> {
-                    #[serde(flatten)]
-                    result: T,
-                    status: EntryStatus,
-                }
-                PostingJson {
-                    result: json::post_result_payload(*result),
-                    status: *status,
-                }
-                .serialize(serializer)
-            }
+                settlement_link,
+            } => serialize_posting(outcome, *status, settlement_link.as_ref(), serializer),
             TxnData::Reversed { result, .. } => {
                 #[derive(Serialize)]
                 struct ReversalJson<T> {
@@ -205,12 +240,17 @@ impl Serialize for TxnResponse {
                 }
                 .serialize(serializer)
             }
-            TxnData::Posted {
-                outcome: PostingOutcome::Proposed(result),
-                ..
+            TxnData::Proposed {
+                result,
+                settlement_link,
+            } => WithLinkNote {
+                result: ProposalCreationJson(result),
+                settlement_link: settlement_link.as_ref(),
             }
-            | TxnData::Settled(SettlementOutcome::Proposed(result))
-            | TxnData::Proposed(result) => ProposalCreationJson(result).serialize(serializer),
+            .serialize(serializer),
+            TxnData::Settled(SettlementOutcome::Proposed(result)) => {
+                ProposalCreationJson(result).serialize(serializer)
+            }
             TxnData::Settled(SettlementOutcome::Posted(result)) => {
                 #[derive(Serialize)]
                 struct SettlementJson<'a> {
@@ -336,7 +376,7 @@ impl TxnResponse {
     ) -> Result<(), CliError> {
         match &self.data {
             TxnData::Settled(SettlementOutcome::Proposed(_))
-            | TxnData::Proposed(_)
+            | TxnData::Proposed { .. }
             | TxnData::CorrectionProposed(_)
             | TxnData::Proposals(_)
             | TxnData::Resolved(_) => {
@@ -416,7 +456,17 @@ impl TxnResponse {
 
     fn describe(&self, format: OutputFormat) {
         match &self.data {
-            TxnData::Posted { outcome, status } => describe_posting(outcome, *status),
+            TxnData::Posted {
+                outcome,
+                status,
+                settlement_link,
+            } => {
+                describe_posting(outcome, *status);
+                describe_link_note(settlement_link.as_ref());
+            }
+            TxnData::Proposed {
+                settlement_link, ..
+            } => describe_link_note(settlement_link.as_ref()),
             TxnData::Settled(SettlementOutcome::Posted(result)) => {
                 eprintln!(
                     "Hold #{} settled as transaction #{}. The posted amount differs by {}.",
@@ -466,6 +516,13 @@ impl TxnResponse {
             }
             _ => {}
         }
+    }
+}
+
+/// Print what a written settlement link resolves to, one line per target and warning.
+fn describe_link_note(note: Option<&LinkNote>) {
+    for line in note.map(LinkNote::lines).unwrap_or_default() {
+        eprintln!("{line}");
     }
 }
 

@@ -117,13 +117,12 @@ impl TxnRequest {
         let operation = self.operation();
         let company = self.company().cloned();
         let data = match self {
-            Self::Post(company, request) => TxnData::Posted {
-                status: request.0.status,
-                outcome: super::execute_posting(db, &company, &request, actor)?,
-            },
-            Self::Propose(company, request) => TxnData::Proposed(super::execute_proposal_posting(
-                db, &company, &request, actor,
-            )?),
+            Self::Post(company, request) => {
+                super::execute_linked_posting(db, &company, &request, actor)?
+            }
+            Self::Propose(company, request) => {
+                super::execute_linked_proposal(db, &company, &request, actor)?
+            }
             Self::Proposals(company, include_rejected) => {
                 list_review_proposals(db, actor, &company, include_rejected)?
             }

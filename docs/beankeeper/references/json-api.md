@@ -306,6 +306,44 @@ A `propose-only` grant returns the same pending proposal payload as
 returns `{"status":"skipped","transaction_id":42}`. MCP `txn_post` returns
 the same data payloads.
 
+When the stored metadata carries an `applies_to` link, a created posting or
+proposal (`txn post`, `txn propose`, MCP `txn_post`/`txn_propose`) adds
+`settlement_link`, resolved by the aging rules before the write. The write is
+never rejected; a skipped duplicate has no note.
+
+```json
+{
+  "data": {
+    "id": 43,
+    "created": true,
+    "skipped": false,
+    "status": "posted",
+    "settlement_link": {
+      "key": "applies_to",
+      "value": "122",
+      "targets": [{
+        "link": "122",
+        "resolved": {
+          "transaction_id": 122,
+          "reference": "PAY-7",
+          "date": "2026-01-03",
+          "amount": 30000,
+          "amount_display": "300.00",
+          "currency": "USD",
+          "resolved_by": "integer_fallback"
+        }
+      }],
+      "warnings": ["applies_to \"122\" matches no reference, so it was read as transaction ID 122 (integer fallback); write \"txn:122\" to link that transaction, or the charge's reference to link the charge"]
+    }
+  }
+}
+```
+
+`resolved` is `null` when a target names no transaction. `resolved_by` is
+`reference`, `explicit_id` (a `txn:<id>` string or JSON integer) or
+`integer_fallback` (a digits-only string that matched no reference). `amount`
+is the resolved transaction's total (sum of its debits) in its own `currency`.
+
 ### `txn settle-hold` / `txn_settle_hold`
 
 A direct settlement returns the posted transaction ID, the original hold ID,
@@ -894,10 +932,13 @@ with a positive application on this statement, otherwise zero.
 
 Settlement rows have `entry_id`, `transaction_id`, `date`, `reference`,
 `description`, `metadata`, positive `amount`, `charge_transaction_ids` in link
-order, `excess`, and `reasons`. Reasons use aging's snake-case vocabulary:
+order, `excess`, `reasons`, and `links`: one `{link, resolved, reason}` per
+target in order, where `resolved` has the shape shown under `txn post` (or
+`null`) and `reason` is `null` for an applied link. Reasons use aging's snake-case vocabulary:
 `not_found`, `not_on_account`, `not_a_charge`, `charge_after_settlement`,
-`after_as_of`, `invalid`, plus `missing_link`. Links can be references, ids,
-or arrays, with the same reference-first resolution as aging. Arrays allocate
+`after_as_of`, `invalid`, plus `missing_link`. Links can be references,
+`txn:<id>` strings, JSON integer ids, or arrays, with the same company-wide
+resolution as aging. Arrays allocate
 in order; excess remains on the last valid charge and is counted in its overpay.
 Partially usable arrays appear in `applied_settlements` with their reasons.
 
@@ -1255,7 +1296,7 @@ Top-level `totals` are the sums of the per-account totals, `account_balance` is 
 - `link_key` is the metadata key used for links with `"specific"` (default `"applies_to"`), `null` with `"fifo"`.
 - `net` is negative and `net_credit` is `true` when a group (or the totals) is in net credit, i.e. settlements exceed the open charges.
 - `open_items[].account` is the account the charge is on; `reference` is the charge's transaction reference, or `null`. `open_items` is always present (`--detail` only affects table and CSV output).
-- `unmatched_links` lists settlement links that were not honoured (always `[]` with `"fifo"`); each settlement was applied FIFO instead (`fallback: "fifo"`). `account` is the account the settlement is on. `link` is the value as found in metadata (string, number, or the raw invalid value). `reason` is one of `not_found`, `not_on_account`, `not_a_charge`, `charge_after_settlement`, `after_as_of`, `other_counterparty`, `other_account`, `invalid` (see `commands.md`). `counterparty` is the settlement's group (`null` when not grouping); `settlement_amount` is its full amount.
+- `unmatched_links` lists settlement links that were not honoured (always `[]` with `"fifo"`); each settlement was applied FIFO instead (`fallback: "fifo"`). `account` is the account the settlement is on. `link` is the value as found in metadata (string, number, or the raw invalid value; `txn:` ids in lowercase). `resolved` is the transaction the link resolved to, with the shape shown under `txn post` (`resolved_by` is `reference`, `explicit_id` or `integer_fallback`), or `null` when it names none. `reason` is one of `not_found`, `not_on_account`, `not_a_charge`, `charge_after_settlement`, `after_as_of`, `other_counterparty`, `other_account`, `invalid` (see `commands.md`). `counterparty` is the settlement's group (`null` when not grouping); `settlement_amount` is its full amount.
 
 Two receivable accounts grouped by customer, filtered to disputed charges (the second account's section and the `Initech` group are elided):
 
@@ -1371,6 +1412,15 @@ Two receivable accounts grouped by customer, filtered to disputed charges (the s
         "settlement_amount": 2000,
         "counterparty": "(unassigned)",
         "link": "INV-1",
+        "resolved": {
+          "transaction_id": 1,
+          "reference": "INV-1",
+          "date": "2026-01-05",
+          "amount": 10000,
+          "amount_display": "100.00",
+          "currency": "USD",
+          "resolved_by": "reference"
+        },
         "reason": "other_account",
         "fallback": "fifo"
       }
@@ -1431,6 +1481,9 @@ CSV/JSON responses retain `dry_run`, `imported`, `skipped`, `errors`, and
 `reference`, and `status` (`imported`/`skipped`). Newly posted outcomes include
 `id`; dry runs and skipped outcomes omit it. CSV/JSON outcomes omit OFX's
 `amount` and `reason` fields because JSON journals can contain split entries.
+An imported JSON journal whose metadata carries `applies_to` adds
+`settlement_link` (shape under `txn post`), resolved after the whole batch so a
+payment may precede its charge in the file; dry runs report it too.
 Use `txn show` to retrieve the posted entries and amounts.
 
 A CSV or OFX/QFX row that settles a hold returns the posted transaction `id`,

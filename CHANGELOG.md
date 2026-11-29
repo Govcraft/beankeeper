@@ -6,11 +6,20 @@ releases use `beankeeper-cli-vX.Y.Z`; library releases have independent versions
 
 ## [Unreleased]
 
+### Added
+
+- Link a payment to a transaction ID unambiguously with `"applies_to":"txn:122"`. Posting, proposal and import results report in `settlement_link` what an `applies_to` value resolves to now, with warnings, and never reject the write. ([#387](https://github.com/Govcraft/beankeeper/issues/387))
+
+### Changed
+
+- Aging and settlement reconciliation name the transaction each link resolved to and how (`reference`, `explicit_id` or `integer_fallback`). A digits-only link now matches a reference anywhere in the company before falling back to a transaction ID. ([#387](https://github.com/Govcraft/beankeeper/issues/387))
+
 ### Fixed
 
 - Publish the MCP `report` `kind` and `txn_clear` `target` fields as required top-level properties so clients that ignore `oneOf` can choose a variant. (#382)
 - Stop marking the optional MCP `txn_list` `direction` filter as required. (#382)
 - Describe the MCP `txn_list` `limit` bounds and default instead of storage-engine behavior. (#382)
+- Aging, settlement reconciliation and summary attention no longer read a `#`-prefixed link such as `"#122"` as a transaction ID; it is only a reference. ([#387](https://github.com/Govcraft/beankeeper/issues/387))
 
 ## [0.43.0] - 2026-11-28
 

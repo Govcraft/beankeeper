@@ -208,6 +208,64 @@ fn unmatched_and_unlinked_payments_never_apply_fifo_or_hide_as_open_charges() {
 }
 
 #[test]
+fn settlement_links_use_aging_resolution_and_name_their_transaction() {
+    let l = Ledger::new(false);
+    let p1 = l.post("P1", "100", false, "", "2026-10-01");
+    let p2 = l.post("#P2", "100", false, "", "2026-10-02");
+    let links = format!(r##"{{"applies_to":["txn:{p1}","#P2","#{p1}"]}}"##);
+    l.post("PAY", "150", true, &links, "2026-10-20");
+    // A digits-only link without a matching reference falls back to an id.
+    let fallback = format!(r#"{{"applies_to":"{p2}"}}"#);
+    l.post("PAY2", "10", true, &fallback, "2026-10-21");
+    let d = l.report("0", &[]);
+    let applied = d["applied_settlements"]
+        .as_array()
+        .unwrap_or_else(|| panic!("applied: {d}"));
+    let pay = &applied[0];
+    assert_eq!(pay["charge_transaction_ids"], serde_json::json!([p1, p2]));
+    assert_eq!(pay["reasons"], serde_json::json!(["not_found"]));
+    let links = &pay["links"];
+    assert_eq!(links[0]["link"], format!("txn:{p1}"));
+    assert_eq!(links[0]["resolved"]["transaction_id"], p1);
+    assert_eq!(links[0]["resolved"]["resolved_by"], "explicit_id");
+    assert_eq!(links[0]["resolved"]["reference"], "P1");
+    assert_eq!(links[0]["resolved"]["amount"], 10_000);
+    assert_eq!(links[0]["reason"], Value::Null);
+    assert_eq!(links[1]["resolved"]["transaction_id"], p2);
+    assert_eq!(links[1]["resolved"]["resolved_by"], "reference");
+    // "#<id>" is a reference only and names nothing here.
+    assert_eq!(links[2]["link"], format!("#{p1}"));
+    assert_eq!(links[2]["resolved"], Value::Null);
+    assert_eq!(links[2]["reason"], "not_found");
+    let pay2 = &applied[1];
+    assert_eq!(pay2["links"][0]["resolved"]["transaction_id"], p2);
+    assert_eq!(
+        pay2["links"][0]["resolved"]["resolved_by"],
+        "integer_fallback"
+    );
+    let table = l.ok(&[
+        "report",
+        "reconciliation",
+        "--mode",
+        "settlement",
+        "--account",
+        "1200",
+        "--statement",
+        "S1",
+        "--to",
+        "2026-10-31",
+        "--statement-balance",
+        "0",
+    ]);
+    assert!(
+        table.contains(&format!(
+            "link \"{p2}\" -> transaction #{p2} (by integer fallback; reference #P2"
+        )),
+        "{table}"
+    );
+}
+
+#[test]
 fn charge_reversal_is_a_negative_charge_on_its_own_statement_and_date() {
     let l = Ledger::new(false);
     let id = l.post("P1", "100", false, "", "2026-10-01");
