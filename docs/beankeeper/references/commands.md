@@ -297,13 +297,14 @@ rejected. See the [HTTP client example](../../../README.md#streamable-http) and
 | `document_draft`, `document_amend`, `document_issue`, `document_allocate`, `document_credit`, `document_revoke`, `document_approve`, `document_reject` | Draft, issue, settle and review invoices and bills |
 | `project_list`, `project_show`, `project_time`, `project_unbilled`, `project_report` | Read project history, budgets, profitability and unbilled work |
 | `project_create`, `project_archive`, `project_record`, `project_approve`, `project_split`, `project_budget`, `project_draft_invoice`, `project_cancel_invoice` | Set up projects, record and approve work, split journal entries, and prepare invoices |
+| `project_split` | `company`, `date`, and the line as `transaction_id` or `reference` plus `account`, or as `entry`. Add `entry` when the account repeats (`AMBIGUOUS_ENTRY` lists the candidates). Pass `project` (optional `billable`) for the full line amount, or `splits` with decimal `amount` strings in major units. `amount_minor` is deprecated but accepted |
 | `account_list`, `account_show` | `company`; list accepts `account_type` and `name`. Set `with_balances: true` for balances, with optional `from`, `to`, and `currency`; show accepts `code` |
 | `account_create` | `company`, `code`, `name`, `account_type`, optional `default_tax_category` |
 | `account_rename` | `company`, existing account `code`, and the new display `name` |
 | `account_classify` | `company`, existing account `code`, and `cash_class` (`non_cash`, `cash`, or `cash_equivalent`) |
 | `txn_link` | `company`, `source_id`, `target_id`, `kind` |
-| `txn_import` | Import balanced JSON journals into one company. Pass `transactions` and optionally `currency`, `on_conflict`, or `dry_run`. Requires Direct posting authority. |
-| `txn_post` | `company`, `description`, `debits`, `credits`; optional `status`, `date`, `currency`, `reference`, `on_conflict`, `metadata`, `meta`, `tax`, `correlate` |
+| `txn_import` | Import balanced JSON journals into one company. Pass `transactions` and optionally `currency`, `on_conflict`, or `dry_run`. An entry may set `project` (and `billable`) to split its full amount in the same batch. Results list each new transaction's entry IDs. A skipped duplicate records no split and returns `existing_id`, its `entries`, and `project_attribution` with each requested line's `state` and `entry`. Requires Direct posting authority. |
+| `txn_post` | `company`, `description`, `debits`, `credits`; optional `status`, `date`, `currency`, `reference`, `on_conflict`, `metadata`, `meta`, `tax`, `correlate`. Posted results include `entries` with each line's `id`, `account_code` and `direction` |
 | `txn_settle_hold` | `company`, `hold` as `{"id":42}` or `{"reference":"hold-1"}`, positive decimal `amount`, posting `date`, posted `reference` |
 | `txn_propose` | Same posting arguments as `txn_post`; requires a verified proposer, reserves the reference and waits for approval without posting |
 | `txn_proposals` | `company`, optional `include_rejected` (includes all resolved statuses); visibility follows identity and grants |
@@ -1173,8 +1174,42 @@ JSON input is a bulk journal array, independent of the full-database export:
 
 Transaction `date` (`YYYY-MM-DD`), `description`, and `entries` are required.
 `currency`, `reference`, and object `metadata` are optional. Entries require
-`account_code`, `direction` (`debit`/`credit`), and positive `amount`; `memo` and
-`tax_category` are optional. Account tax defaults apply when a category is
+`account_code`, `direction` (`debit`/`credit`), and positive `amount`; `memo`,
+`tax_category`, `project` and `billable` are optional. A `project` on a revenue
+or expense entry records a split of that line's full amount in the same atomic
+batch, effective on the journal date. `billable` (`internal` or `billable`)
+needs a `project`. Projects do not change derived references, so a journal
+that differs from a posted one only by its projects is also a duplicate. The
+JSON result lists each new transaction's `entries` with `id`, `account_code`,
+`direction` and any `project_split` receipt.
+
+A replay skipped as a duplicate never writes and records no split, even when
+it now names a project. Its row reports `existing_id` and the existing
+transaction's `entries` (`id`, `account_code`, `direction`). If the replay
+named projects, `project_attribution` has one item per such line:
+
+```json
+{"status":"skipped","reference":"JOB-2","existing_id":42,
+ "entries":[{"id":101,"account_code":"5000","direction":"debit"},
+            {"id":102,"account_code":"1000","direction":"credit"}],
+ "project_attribution":[{"line":1,"account_code":"5000","project":"project_…",
+   "billable":"billable","state":"unattributed","transaction_id":42,"entry":101}]}
+```
+
+`line` is the entry's position in the submitted journal, starting at 1.
+`entry` is the stored line with the same account, direction and amount, and is
+omitted when there is none. `state` is one of these values:
+
+| `state` | Meaning |
+|---------|---------|
+| `attributed` | The stored line already gives its full amount to the project with the requested `billable` state |
+| `unattributed` | The stored line has no project split. Attribute it with `project_split` using `transaction_id`, `account_code` as `account`, and `entry` |
+| `different` | The stored line has another distribution, such as other projects, a partial share or another `billable` state. Review it before changing it |
+| `unmatched` | No stored line has this account, direction and amount |
+
+Table output prints the same facts after the summary, with the `bk project
+split` command for each `unattributed` line. With `--on-conflict error`, a
+replay fails the whole batch instead. Account tax defaults apply when a category is
 omitted. All entries share the transaction currency and must balance through
 the same journal validation as `txn post`. JSON decimal amounts must be
 strings; integer numbers are accepted as whole **major units**. Fractional
@@ -2483,18 +2518,33 @@ Each `link_sources` string uses the same syntax as `--link-source`.
 
 ## Project accounting
 
-Projects belong to a company and an active customer. Report all amounts in
-integer minor units, and pass the same currency as the posting when allocating
-a line. The split amount belongs to one journal entry, so different lines on
-one transaction can have different allocations. Any remaining amount stays in
-the report's unallocated row.
+Projects belong to a company and an active customer. Reports, rates and
+budgets use integer minor units. Split amounts are decimal strings in the
+posting currency's major units. The project currency must match the posting.
+The split amount belongs to one journal entry, so different lines on one
+transaction can have different allocations. Any remaining amount stays in the
+report's unallocated row.
+
+Select the line with `--transaction-id` or `--reference` plus `--account`. If
+the account occurs on more than one line of that transaction, the command fails
+with `AMBIGUOUS_ENTRY`. The error's `details.entry_ids` lists the candidates.
+Repeat the command with one of them as the positional entry ID. An entry ID on
+its own still selects the line. Pass `--project` to attribute the full line
+amount, with optional `--billable billable`, or pass `--splits` for exact
+shares. A split amount with more decimal places than the currency allows is
+rejected rather than rounded. The deprecated `amount_minor` field is still
+accepted in place of `amount`.
 
 ```bash
 bk --company acme project create --terms '{
   "code":"oak","name":"Oak installation","customer":"party_…","currency":"USD"
 }'
-bk --company acme project split 42 --date 2026-01-14 --splits '[
-  {"project":"project_…","amount_minor":4200,"billable":"billable"}
+bk --company acme project split --reference INV-1042 --account 5000 \
+  --date 2026-01-14 --project project_… --billable billable
+bk --company acme project split 42 --transaction-id 17 --account 5000 \
+  --date 2026-01-14 --splits '[
+  {"project":"project_…","amount":"42.00","billable":"billable"},
+  {"project":"project_…","amount":"8.50"}
 ]'
 bk --company acme project record --work '{
   "project":"project_…","date":"2026-01-14","description":"Installation",

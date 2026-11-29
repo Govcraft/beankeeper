@@ -6,7 +6,7 @@ use chrono::NaiveDate;
 use super::super::{
     reference::TransactionReference, txn_clear::ClearanceRequest, txn_meta::MetadataRequest,
 };
-use super::response::{ListPage, TransactionDetails, TxnData, TxnResponse};
+use super::response::{ListPage, PostedEntry, TransactionDetails, TxnData, TxnResponse};
 use super::{PostingRequest, account_code};
 use crate::cli::{
     TxnCommand, TxnListArgs, TxnPageLimit, TxnProposalCommand, TxnRecategorizeArgs, TxnReverseArgs,
@@ -37,6 +37,25 @@ use crate::error::CliError;
 use crate::identity::{Approve, Granted, Post, ResolveProposal};
 use crate::operation::Operation;
 use crate::output::json::Pagination;
+
+/// Stored lines of a new or already posted transaction, so callers can attribute them.
+fn posted_entries(
+    db: &Db,
+    company: &CompanySlug,
+    outcome: &super::PostingOutcome,
+) -> Result<Vec<PostedEntry>, CliError> {
+    let super::PostingOutcome::Posted(
+        transactions::PostResult::Created(id) | transactions::PostResult::Skipped(id),
+    ) = outcome
+    else {
+        return Ok(Vec::new());
+    };
+    let scope = Company::bind(db.read(), company.clone())?;
+    Ok(transactions::get_entries_for_transaction(&scope, *id)?
+        .into_iter()
+        .map(PostedEntry::from)
+        .collect())
+}
 
 /// A transaction operation after a transport has decoded and validated its input.
 pub enum TxnRequest {
@@ -120,10 +139,14 @@ impl TxnRequest {
         let operation = self.operation();
         let company = self.company().cloned();
         let data = match self {
-            Self::Post(company, request) => TxnData::Posted {
-                status: request.0.status,
-                outcome: super::execute_posting(db, &company, &request, actor)?,
-            },
+            Self::Post(company, request) => {
+                let outcome = super::execute_posting(db, &company, &request, actor)?;
+                TxnData::Posted {
+                    status: request.0.status,
+                    entries: posted_entries(db, &company, &outcome)?,
+                    outcome,
+                }
+            }
             Self::Propose(company, request) => TxnData::Proposed(super::execute_proposal_posting(
                 db, &company, &request, actor,
             )?),

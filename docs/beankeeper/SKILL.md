@@ -664,7 +664,7 @@ older binaries. `verify` detects mismatched or missing cutoff state.
 | `bk project record` | Record dated work with an optional exact hourly billing rate |
 | `bk project approve` | Approve dated work for billing |
 | `bk project time` | List work and approvals for a project |
-| `bk project split` | Attribute exact shares of one posted journal entry to projects |
+| `bk project split` | Attribute a posted line, selected by transaction and account, to projects in decimal major units |
 | `bk project budget` | Set the monthly project expense target in minor units |
 | `bk project unbilled` | List unclaimed approved time and billable expenses for a project and date window |
 | `bk project draft-invoice` | Draft an invoice from exact source IDs. Sources are claimed when the invoice is issued |
@@ -929,7 +929,12 @@ See [commands.md](references/commands.md) for the full import contract.
 For migration through MCP, normalize exported journal entries to the same JSON
 schema. Send them through `txn_import` as `transactions`, with `company` and
 `dry_run: true`. Review the result before submitting the batch with
-`dry_run: false`. Both calls require Direct posting authority. Keep stable
+`dry_run: false`. Set `project` on a revenue or expense entry to attribute its
+full amount in the same batch. A skipped duplicate records no split. Its row
+gives `existing_id`, the existing `entries`, and a `project_attribution` item
+for each line that named a project. When its `state` is `unattributed`, call
+`project_split` with its `transaction_id`, `account_code` as `account`, and
+`entry`. Both calls require Direct posting authority. Keep stable
 source references across calls and split large exports into batches of up to
 500 journals, 5,000 entries and 1 MiB of encoded journal JSON. For bank-only
 CSV, OFX or QFX, use `ledger_setup_statement_import`.
@@ -996,7 +1001,7 @@ when translating the owner's answer to a setting.
 
 | For this task | Start here |
 | --- | --- |
-| Assign imported income and expenses to a project | Find or create the customer and vendors using `counterparty_list` and `counterparty_create`. Use `counterparty_associate` to link their journals. Create the project and use `txn_show` to find the posted income and expense entry IDs. Apply exact amounts in minor units with `project_split`, then check `project_report`. In proposal-only mode, wait for approval before using the new record or allocation. |
+| Assign imported income and expenses to a project | Find or create the customer and vendors using `counterparty_list` and `counterparty_create`. Use `counterparty_associate` to link their journals. Create the project. Set `project` on each income and expense entry when you import with `txn_import`, so the split is recorded in the same batch. A skipped duplicate records no split: check its `project_attribution` and split each `unattributed` line. For lines that are already posted, call `project_split` with `transaction_id` or `reference` plus `account`, and `project` for the full line amount or `splits` with decimal amounts. If it returns `AMBIGUOUS_ENTRY`, repeat with one of the listed entry IDs as `entry`. Then check `project_report`. In proposal-only mode, wait for approval before using the new record or allocation. |
 | Maintain vendor terms, projects, or cash classifications | Use `counterparty_amend` to fix directory details, `project_budget` to set a monthly expense target, and `account_classify` for cash-flow reporting. For obsolete records, use `counterparty_archive` or `project_archive` to retain their history. In proposal-only mode, submit the request and offer the review link. |
 | Reconcile activity from Stripe MCP | Read the paid payout and its balance transactions. Use `collection_report_evidence` for payments, refunds, payouts and dispute movements. Reconcile refunds and the payout, then match the deposit to bank evidence and check `collection_exceptions`. Review any Stripe write individually with the owner. [Stripe collection workflow](https://github.com/Govcraft/beankeeper/blob/main/docs/payment-collection.md#reconcile-data-read-by-an-agent) |
 | Invoice a customer or record a vendor bill | Identify the counterparty using `counterparty_list`. Draft and issue with `document_draft` and `document_issue`, then use `document_allocate` for a posted payment and `document_aging` for due-date balances. [Invoices and bills](references/commands.md#invoices-and-bills) |

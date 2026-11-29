@@ -674,10 +674,13 @@ Use the [contractor worksheet](docs/contractor-tax.md) to review actual payments
 
 For an imported contract, use `counterparty_create` for the customer and
 vendors, then use `counterparty_associate` to link posted transactions.
-Create the customer's project with `project_create`. Use `txn_show` to find the
-posted revenue or expense entry ID, then apply its amount to the project with
-`project_split`. Project profitability reads these dated allocations. Metadata
-tags stay available for searching and suggesting counterparties.
+Create the customer's project with `project_create`. Attribute a posted revenue
+or expense line with `project_split`, naming the transaction ID or reference
+and the account. Pass `project` for the full line amount, or `splits` with
+decimal amounts. When importing journals with `txn_import`, set `project` on an
+entry to record the split in the same batch. Project profitability reads these
+dated allocations. Metadata tags stay available for searching and suggesting
+counterparties.
 
 The four tools apply changes with a posting grant in direct mode. In
 proposal-only mode they return a pending proposal ID. An approver can review

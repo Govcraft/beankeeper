@@ -30,7 +30,7 @@ pub(crate) fn reference_exists(
     Ok(find_reference(conn, company, reference)?.is_some())
 }
 
-pub(super) fn find_reference(
+pub(crate) fn find_reference(
     conn: ReadConn<'_>,
     company: &CompanySlug,
     reference: &str,

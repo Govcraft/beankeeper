@@ -186,6 +186,7 @@ impl From<&CliError> for EnvelopeError {
             CliError::SchemaMismatch { stored, expected } => {
                 Some(serde_json::json!({"stored": stored, "expected": expected}))
             }
+            CliError::LineSelection(selection) => selection.details(),
             _ => None,
         };
         Self {
