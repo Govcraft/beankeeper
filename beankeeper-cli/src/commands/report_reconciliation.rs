@@ -42,7 +42,7 @@ use crate::db::metadata_filter::{self, MetadataFilter};
 use crate::error::CliError;
 use crate::output;
 use crate::output::amounts::{MoneyField, OptionalMoneyField, format_money_grouped};
-pub use settlement::{Charge, Settlement, SettlementDetails, SettlementReason};
+pub use settlement::{Charge, Settlement, SettlementDetails, SettlementLink, SettlementReason};
 
 /// Group label for outstanding items whose metadata lacks the grouping key.
 pub const NO_GROUP: &str = "(unassigned)";

@@ -242,6 +242,105 @@ fn assert_report_matches_cli(
 }
 
 #[test]
+fn default_aging_honours_payment_links_and_summarises_matching_over_both_transports() -> TestResult
+{
+    // Dated after any real link-creation date: payment links count only from
+    // the day they are recorded.
+    let dir = tempdir()?;
+    let path = dir.path().join("default.db");
+    seed(&path)?;
+    let mut client = open_client(&path)?;
+    client.success(
+        "account_create",
+        &json!({"company":"acme", "code":"1200", "name":"Receivables", "account_type":"asset"}),
+    )?;
+    let old = id(&client.success("txn_post", &charge("INV-1", "400.00", "2099-01-05"))?)?;
+    let recent = id(&client.success("txn_post", &charge("INV-2", "300.00", "2099-03-01"))?)?;
+    // A typed payment link, a metadata link that disagrees with its typed
+    // link, and an unlinked payment.
+    let unlinked_payment = |reference: &str, amount: &str, date: &str| {
+        let mut posting = payment(reference, amount, date, "");
+        posting.as_object_mut().map(|fields| fields.remove("meta"));
+        posting
+    };
+    let typed = id(&client.success("txn_post", &unlinked_payment("P-1", "100.00", "2099-03-10"))?)?;
+    let disagree =
+        id(&client.success("txn_post", &payment("P-2", "50.00", "2099-03-11", "INV-1"))?)?;
+    let unlinked = client.success("txn_post", &unlinked_payment("P-3", "25.00", "2099-03-12"))?;
+    for settlement in [typed, disagree] {
+        client.success(
+            "txn_link",
+            &json!({"company":"acme", "source_id":settlement, "target_id":recent,
+                "kind":"payment"}),
+        )?;
+    }
+
+    let report = client.success(
+        "report",
+        &json!({"company":"acme", "kind":"aging", "account":["1200"], "as_of":"2099-03-31"}),
+    )?;
+    assert_eq!(report["method"], "specific");
+    assert_eq!(report["matching"]["linked"]["settlements"], 2);
+    assert_eq!(report["matching"]["linked"]["amount"], 15000);
+    assert_eq!(report["matching"]["fifo"]["settlements"], 1);
+    assert_eq!(report["matching"]["fifo"]["amount"], 2500);
+    let items = report["groups"][0]["open_items"]
+        .as_array()
+        .ok_or("open items")?;
+    assert_eq!(items[0]["transaction_id"], old);
+    assert_eq!(items[0]["open_amount"], 37500);
+    assert_eq!(
+        items[0]["applied"][0]["settlement_transaction_id"],
+        unlinked["id"]
+    );
+    assert_eq!(items[0]["applied"][0]["by"], "fifo");
+    assert_eq!(items[1]["open_amount"], 15000);
+    assert_eq!(items[1]["applied"][0]["by"], "link");
+    // The disagreeing metadata link is reported; its payment link was used.
+    let u = &report["unmatched_links"][0];
+    assert_eq!(u["settlement_transaction_id"], disagree);
+    assert_eq!(u["source"], "metadata");
+    assert_eq!(u["reason"], "disagrees_with_payment_link");
+    assert_eq!(u["fallback"], "payment_link");
+
+    // CLI parity for the default and for --method fifo.
+    let cli = cli_json(
+        &path,
+        &[
+            "report",
+            "aging",
+            "--account",
+            "1200",
+            "--as-of",
+            "2099-03-31",
+        ],
+    )?;
+    assert_eq!(cli["data"], report);
+    let fifo = client.success(
+        "report",
+        &json!({"company":"acme", "kind":"aging", "account":["1200"], "as_of":"2099-03-31",
+            "method":"fifo"}),
+    )?;
+    assert_eq!(fifo["matching"]["linked"]["settlements"], 0);
+    assert_eq!(fifo["matching"]["fifo"]["amount"], 17500);
+    let cli_fifo = cli_json(
+        &path,
+        &[
+            "report",
+            "aging",
+            "--account",
+            "1200",
+            "--as-of",
+            "2099-03-31",
+            "--method",
+            "fifo",
+        ],
+    )?;
+    assert_eq!(cli_fifo["data"], fifo);
+    Ok(())
+}
+
+#[test]
 fn import_reports_links_resolved_after_the_whole_batch() -> TestResult {
     let dir = tempdir()?;
     let path = dir.path().join("import.db");
@@ -334,5 +433,195 @@ fn mcp_writes_refuse_new_references_with_the_reserved_prefix() -> TestResult {
     );
     let listed = cli_json(&path, &["txn", "list", "--count"])?;
     assert_eq!(listed["data"]["count"], 0);
+    Ok(())
+}
+
+#[test]
+fn txn_link_refuses_a_reversed_payment_link_and_warns_when_direction_is_unknown() -> TestResult {
+    let dir = tempdir()?;
+    let path = dir.path().join("direction.db");
+    seed(&path)?;
+    let mut client = open_client(&path)?;
+    client.success(
+        "account_create",
+        &json!({"company":"acme", "code":"1200", "name":"Receivables", "account_type":"asset"}),
+    )?;
+    let invoice = id(&client.success("txn_post", &charge("INV-1", "100.00", "2026-03-01"))?)?;
+    let paid = payment("PAY-1", "100.00", "2026-03-05", "");
+    let mut paid = paid;
+    paid.as_object_mut().map(|fields| fields.remove("meta"));
+    let pay = id(&client.success("txn_post", &paid)?)?;
+
+    // Charge -> payment is refused with the right order named.
+    let reversed = client.call(
+        "txn_link",
+        &json!({"company":"acme", "source_id":invoice, "target_id":pay, "kind":"payment"}),
+    )?;
+    assert_eq!(reversed["result"]["isError"], true, "{reversed}");
+    let error = super::payload(&reversed)?;
+    assert_eq!(error["code"], "VALIDATION");
+    let expected = format!(
+        "payment link is reversed: transaction #{invoice} is the charge and #{pay} the payment \
+         on account 1200; record it as `txn link {pay} {invoice} --kind payment` (source = the \
+         payment, target = the charge it paid)"
+    );
+    assert_eq!(
+        error["message"].as_str(),
+        Some(expected.as_str()),
+        "{error}"
+    );
+    // The CLI refuses it the same way, and nothing was recorded.
+    let cli = bk(&path)?
+        .args(["--company", "acme", "txn", "link"])
+        .args([invoice.to_string(), pay.to_string()])
+        .args(["--kind", "payment"])
+        .assert()
+        .failure();
+    let stderr = String::from_utf8_lossy(&cli.get_output().stderr).into_owned();
+    assert!(stderr.contains(&expected), "{stderr}");
+
+    // Payment -> charge is accepted without a warning.
+    let linked = client.success(
+        "txn_link",
+        &json!({"company":"acme", "source_id":pay, "target_id":invoice, "kind":"payment"}),
+    )?;
+    assert!(linked.get("warnings").is_none(), "{linked}");
+
+    // Two charges share the account but neither settles: accepted, with a
+    // warning in the result.
+    let other = id(&client.success("txn_post", &charge("INV-2", "5.00", "2026-03-02"))?)?;
+    let unknown = client.success(
+        "txn_link",
+        &json!({"company":"acme", "source_id":other, "target_id":invoice, "kind":"payment"}),
+    )?;
+    let warning = unknown["warnings"][0].as_str().unwrap_or_default();
+    assert!(
+        warning.starts_with(&format!(
+            "could not tell which transaction is the payment: #{other} and #{invoice}"
+        )),
+        "{unknown}"
+    );
+    // Other kinds are never checked: a charge may relate to a payment.
+    let mut second = payment("PAY-2", "1.00", "2026-03-06", "");
+    second.as_object_mut().map(|fields| fields.remove("meta"));
+    let refund = id(&client.success("txn_post", &second)?)?;
+    let related = client.success(
+        "txn_link",
+        &json!({"company":"acme", "source_id":invoice, "target_id":refund, "kind":"related"}),
+    )?;
+    assert!(related.get("warnings").is_none(), "{related}");
+    Ok(())
+}
+
+/// `(open transaction, open amount)` of every open item in an aging report.
+fn open_amounts(report: &Value) -> Vec<(i64, i64)> {
+    report["groups"][0]["open_items"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .map(|i| {
+                    (
+                        i["transaction_id"].as_i64().unwrap_or_default(),
+                        i["open_amount"].as_i64().unwrap_or_default(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn a_payment_link_counts_from_its_receipt_date_and_an_undone_link_never_counts() -> TestResult {
+    use beankeeper_cli::db::{self, Actor, Db};
+
+    let dir = tempdir()?;
+    let path = dir.path().join("undo.db");
+    let passphrase_file = dir.path().join("passphrase");
+    super::identity_ledger(&path, &passphrase_file)?;
+    let db = Db::open_existing(&path, Some(&"mcp-test-passphrase".into()))?;
+    super::Granted::<super::Admin>::with_db(&db, &Actor::new("fixture".parse()?), |grant| {
+        db::create_account(
+            grant,
+            &super::CreateAccountParams {
+                company_slug: &"acme".parse()?,
+                code: "1200",
+                name: "Receivables",
+                account_type: beankeeper::types::AccountType::Asset,
+                default_tax_category: None,
+            },
+        )
+    })?;
+    let identity = super::proposal_identity(
+        &db,
+        "bookkeeper",
+        &["ledger/read", "ledger/post", "ledger/reverse"],
+    )?;
+    let token = identity["token"].as_str().ok_or("missing credential")?;
+    let mut client = super::identity_client(&path, &passphrase_file, Some(token), false)?;
+
+    let old = id(&client.success("txn_post", &charge("INV-1", "400.00", "2026-01-01"))?)?;
+    let recent = id(&client.success("txn_post", &charge("INV-2", "300.00", "2026-05-01"))?)?;
+    let mut paid = payment("PAY-1", "100.00", "2026-06-01", "");
+    paid.as_object_mut().map(|fields| fields.remove("meta"));
+    let pay = id(&client.success("txn_post", &paid)?)?;
+    // Recorded today, after the 2026-06-30 period end.
+    let link = client.success(
+        "txn_link",
+        &json!({"company":"acme", "source_id":pay, "target_id":recent, "kind":"payment"}),
+    )?;
+    let aging = |client: &mut Client, as_of: &str| {
+        client.success(
+            "report",
+            &json!({"company":"acme", "kind":"aging", "account":["1200"], "as_of":as_of}),
+        )
+    };
+
+    let past = aging(&mut client, "2026-06-30")?;
+    assert_eq!(past["unmatched_links"][0]["reason"], "link_after_as_of");
+    assert_eq!(past["unmatched_links"][0]["source"], "payment_link");
+    assert_eq!(past["unmatched_links"][0]["fallback"], "fifo");
+    assert_eq!(past["unmatched_links"][0]["link"], format!("txn:{recent}"));
+    assert_eq!(open_amounts(&past), vec![(old, 30_000), (recent, 30_000)]);
+    let later = aging(&mut client, "2099-12-31")?;
+    assert_eq!(later["unmatched_links"], json!([]));
+    assert_eq!(open_amounts(&later), vec![(old, 40_000), (recent, 20_000)]);
+
+    // Undone, the link counts at no date.
+    let undo = client.success(
+        "audit_undo",
+        &json!({"company":"acme", "receipt":link["receipt"]}),
+    )?;
+    assert_eq!(undo["kind"], "transaction_link_undone");
+    for as_of in ["2026-06-30", "2099-12-31"] {
+        let report = aging(&mut client, as_of)?;
+        assert_eq!(report["unmatched_links"], json!([]), "{as_of}");
+        assert_eq!(
+            open_amounts(&report),
+            vec![(old, 30_000), (recent, 30_000)],
+            "{as_of}"
+        );
+        assert_eq!(report["matching"]["fifo"]["amount"], 10_000, "{as_of}");
+        assert_eq!(report["matching"]["linked"]["amount"], 0, "{as_of}");
+    }
+    // The CLI agrees.
+    let cli = bk(&path)?
+        .arg("--passphrase-file")
+        .arg(&passphrase_file)
+        .env("BK_AGENT_TOKEN", token)
+        .args([
+            "--json",
+            "--company",
+            "acme",
+            "report",
+            "aging",
+            "--account",
+            "1200",
+        ])
+        .args(["--as-of", "2099-12-31"])
+        .assert()
+        .success();
+    let cli: Value = serde_json::from_slice(&cli.get_output().stdout)?;
+    assert_eq!(cli["data"], aging(&mut client, "2099-12-31")?);
     Ok(())
 }

@@ -638,6 +638,11 @@ impl TxnResponse {
                     eprintln!("[!!] {} orphaned correlation(s) found", orphans.len());
                 }
             }
+            TxnData::Linked(link) => {
+                for warning in link.warnings() {
+                    eprintln!("[warn] {warning}");
+                }
+            }
             _ => {}
         }
     }

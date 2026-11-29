@@ -16,6 +16,9 @@ mod statement_file;
 mod targets;
 mod union_tags;
 
+#[cfg(test)]
+mod payment_guidance_tests;
+
 pub use catalog::LedgerTool;
 pub use demo::DemoLedgerTool;
 pub use host::{HostTool, HostToolEffect, HostToolHandler};
@@ -377,7 +380,7 @@ impl LedgerServer {
     }
 }
 
-const SERVER_INSTRUCTIONS: &str = "Amounts in inputs use decimal major-unit strings. Results retain integer minor units and add decimal-string _display companions. Results with pagination include it in _meta.pagination. Use a stable reference and on_conflict=skip for safe posting retries. Tell the owner what changed and give them the receipt or transaction ID for an audited correction. Use the correction tools listed for your credential. Describe a proposal as pending until an approver applies it. Use company for company-scoped tools. Never pass database paths or secrets to tools.";
+const SERVER_INSTRUCTIONS: &str = "Amounts in inputs use decimal major-unit strings. Results retain integer minor units and add decimal-string _display companions. Results with pagination include it in _meta.pagination. Use a stable reference and on_conflict=skip for safe posting retries. Tell the owner what changed and give them the receipt or transaction ID for an audited correction. Use the correction tools listed for your credential. Describe a proposal as pending until an approver applies it. Use company for company-scoped tools. Never pass database paths or secrets to tools. When recording a payment, ask which invoice it covers and record the link as you post: allocate it to a typed invoice or bill, or for a journal charge set applies_to in the payment's meta to the charge's reference or txn:<id>.";
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for LedgerServer {

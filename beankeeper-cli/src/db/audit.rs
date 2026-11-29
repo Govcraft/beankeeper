@@ -2296,6 +2296,26 @@ pub(super) fn is_reversal(
     )?)
 }
 
+/// Every `(original, reversal)` pair recorded by `txn reverse` or a posting
+/// undo in `company`, as their audit receipts link them.
+///
+/// # Errors
+///
+/// Returns database errors.
+pub fn reversal_pairs(
+    reader: ReadConn<'_>,
+    company: &str,
+) -> Result<Vec<(TransactionId, TransactionId)>, CliError> {
+    let audit = reader.bookkeeping_audit();
+    let mut stmt = reader.prepare_cached(&format!(
+        "SELECT CAST(entity_id AS INTEGER), related_posting FROM {audit}
+         WHERE company_slug = ?1 AND entity = 'transaction' AND action = 'reverse'
+           AND related_posting IS NOT NULL"
+    ))?;
+    let rows = stmt.query_map(params![company], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    rows.collect::<Result<_, _>>().map_err(CliError::from)
+}
+
 /// Only a matching explicit reference can reuse the existing linked reversal.
 fn existing_reversal(
     company: &Company<'_>,

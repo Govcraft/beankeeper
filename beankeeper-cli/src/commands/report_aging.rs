@@ -14,12 +14,31 @@
 //! `(date, charges before settlements, id)` order. Settlements are matched to
 //! charges by one of two methods ([`MatchMethod`]):
 //!
-//! - **FIFO** (default): every settlement is applied to the oldest open
-//!   charges.
-//! - **Specific identification**: a settlement whose metadata links to a
-//!   charge (key `applies_to` by default) is applied to that charge first;
-//!   any excess, and unlinked settlements, fall back to FIFO. Broken links are
-//!   reported as [`UnmatchedLink`]s and the settlement is applied FIFO.
+//! - **Specific identification** (default, issue #386): a settlement linked
+//!   to a charge is applied to that charge first; any excess, and unlinked
+//!   settlements, fall back to FIFO. Broken links are reported as
+//!   [`UnmatchedLink`]s and the settlement is applied FIFO. Books without
+//!   links therefore age exactly as under FIFO.
+//! - **FIFO**: every settlement is applied to the oldest open charges and
+//!   links are ignored.
+//!
+//! # Link sources (issue #386)
+//!
+//! A settlement links to a charge through a typed payment link
+//! (`txn link SETTLEMENT CHARGE --kind payment`, [`PaymentLinks`]) or its
+//! metadata (key `applies_to` by default, [`LinkSpec`]). Both get the same
+//! checks and unmatched reasons. When a settlement has payment links they are
+//! used; a metadata link that names other transactions is reported as
+//! [`UnmatchedReason::DisagreesWithPaymentLink`] ([`Movement::match_links`]).
+//!
+//! # Matching summary (issue #386)
+//!
+//! Every amount applied to a charge is recorded as an [`Application`], by
+//! link or by FIFO (including unapplied credit that a later charge consumes).
+//! Open items list their applications, and [`MatchingSummary`] counts the
+//! settlements and totals the amounts applied each way, so a reader can see
+//! how much of the result rests on the oldest-first assumption. A settlement
+//! applied partly by link and partly by FIFO counts once in each.
 //!
 //! # Link resolution (issue #387)
 //!
@@ -90,7 +109,7 @@ use crate::db::companies::Company;
 use crate::db::ids::TransactionId;
 use crate::operation::Operation;
 use crate::request::NonEmpty;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::num::NonZeroU32;
 
 use beankeeper::types::{Amount, Currency, Money};
@@ -216,9 +235,9 @@ impl AgingKind {
 #[serde(rename_all = "lowercase")]
 pub enum MatchMethod {
     /// Apply every settlement to the oldest open charges.
-    #[default]
     Fifo,
-    /// Apply a linked settlement to its charge first, then FIFO.
+    /// Apply a linked settlement to its charge first, then FIFO (default).
+    #[default]
     Specific,
 }
 
@@ -265,6 +284,39 @@ pub enum LinkTarget {
     /// It resolves only to a stored reference equal to it, and is otherwise
     /// an invalid link.
     Reserved(String),
+    /// The target of a typed `payment` link from the settlement.
+    PaymentLink(TransactionId),
+    /// The issue posting of a typed document a `document allocate` record
+    /// applies the settlement to (`document` is the document number).
+    Allocation {
+        document: String,
+        charge: TransactionId,
+    },
+}
+
+/// Where a settlement's link to a charge comes from, strongest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkSource {
+    /// A `document allocate` record applying the settlement to a typed
+    /// invoice or bill.
+    Allocation,
+    /// A `txn link SETTLEMENT CHARGE --kind payment` record.
+    PaymentLink,
+    /// The settlement's metadata link (`applies_to` by default).
+    Metadata,
+}
+
+impl LinkSource {
+    /// The stable code published in JSON.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Allocation => "allocation",
+            Self::PaymentLink => "payment_link",
+            Self::Metadata => "metadata",
+        }
+    }
 }
 
 /// How a link target was resolved to a transaction.
@@ -277,9 +329,25 @@ pub enum LinkResolution {
     ExplicitId,
     /// A digits-only string matched no reference and was used as an id.
     IntegerFallback,
+    /// A typed `payment` link named the transaction.
+    PaymentLink,
+    /// A document allocation named the document's issue posting.
+    Allocation,
 }
 
 impl LinkResolution {
+    /// The stable code published in JSON as `resolved_by`.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Reference => "reference",
+            Self::ExplicitId => "explicit_id",
+            Self::IntegerFallback => "integer_fallback",
+            Self::PaymentLink => "payment_link",
+            Self::Allocation => "allocation",
+        }
+    }
+
     /// Short phrase used in text output.
     #[must_use]
     pub const fn describe(self) -> &'static str {
@@ -287,6 +355,8 @@ impl LinkResolution {
             Self::Reference => "by reference",
             Self::ExplicitId => "by explicit id",
             Self::IntegerFallback => "by integer fallback",
+            Self::PaymentLink => "by payment link",
+            Self::Allocation => "by document allocation",
         }
     }
 }
@@ -307,6 +377,21 @@ impl LinkTarget {
                 Value::String(s.clone())
             }
             Self::TransactionId(id) => Value::from(id.get()),
+            Self::PaymentLink(id) => Value::String(format!("{EXPLICIT_ID_PREFIX}{id}")),
+            Self::Allocation { document, .. } => Value::String(document.clone()),
+        }
+    }
+
+    /// Where the link comes from.
+    #[must_use]
+    pub const fn source(&self) -> LinkSource {
+        match self {
+            Self::Allocation { .. } => LinkSource::Allocation,
+            Self::PaymentLink(_) => LinkSource::PaymentLink,
+            Self::Reference(_)
+            | Self::TransactionId(_)
+            | Self::ExplicitId { .. }
+            | Self::Reserved(_) => LinkSource::Metadata,
         }
     }
 
@@ -343,9 +428,11 @@ impl LinkTarget {
     pub const fn unresolved_reason(&self) -> UnmatchedReason {
         match self {
             Self::Reserved(_) => UnmatchedReason::Invalid,
-            Self::Reference(_) | Self::TransactionId(_) | Self::ExplicitId { .. } => {
-                UnmatchedReason::NotFound
-            }
+            Self::Reference(_)
+            | Self::TransactionId(_)
+            | Self::ExplicitId { .. }
+            | Self::PaymentLink(_)
+            | Self::Allocation { .. } => UnmatchedReason::NotFound,
         }
     }
 
@@ -372,6 +459,12 @@ impl LinkTarget {
         let (reference, by_id) = match self {
             Self::TransactionId(id) => {
                 return Ok(exists(*id)?.then(|| found(*id, LinkResolution::ExplicitId)));
+            }
+            Self::PaymentLink(id) => {
+                return Ok(exists(*id)?.then(|| found(*id, LinkResolution::PaymentLink)));
+            }
+            Self::Allocation { charge, .. } => {
+                return Ok(exists(*charge)?.then(|| found(*charge, LinkResolution::Allocation)));
             }
             Self::ExplicitId { raw, id } => (raw, Some((*id, LinkResolution::ExplicitId))),
             Self::Reserved(raw) => (raw, None),
@@ -427,6 +520,433 @@ impl LinkSpec {
             Self::None | Self::Invalid(_) => &[],
         }
     }
+
+    /// The link value as written (canonical form for `txn:` ids); `None`
+    /// when there is no link.
+    #[must_use]
+    pub fn value(&self) -> Option<Value> {
+        match self {
+            Self::None => None,
+            Self::Invalid(raw) => Some(raw.clone()),
+            Self::Targets(targets) => Some(match targets.as_slice() {
+                [one] => one.to_json(),
+                many => Value::Array(many.iter().map(LinkTarget::to_json).collect()),
+            }),
+        }
+    }
+}
+
+/// Settlement links recorded with `txn link SETTLEMENT CHARGE --kind payment`.
+///
+/// A link counts at an as-of date when the audit receipt that created it is
+/// dated (UTC) on or before that date; a link recorded later is kept apart
+/// so a report for a past date says why it was not used
+/// ([`UnmatchedReason::LinkAfterAsOf`]). An undone link no longer counts at
+/// any date. Each settlement's charges are kept in the order the links were
+/// created, and each target's sources too, so a link recorded the wrong way
+/// round (charge to settlement) can be reported
+/// ([`UnmatchedReason::ReversedDirection`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PaymentLinks {
+    by_source: HashMap<TransactionId, Vec<TransactionId>>,
+    by_target: HashMap<TransactionId, Vec<TransactionId>>,
+    later: HashMap<TransactionId, Vec<TransactionId>>,
+}
+
+impl PaymentLinks {
+    /// The company's active payment links, split at `as_of` by the date of
+    /// their creation receipt (`None` counts every active link).
+    ///
+    /// # Errors
+    ///
+    /// Returns database errors.
+    pub fn load(
+        conn: ReadConn<'_>,
+        company: &str,
+        as_of: Option<NaiveDate>,
+    ) -> Result<Self, CliError> {
+        let mut stmt = conn.prepare_cached(
+            "SELECT link.source_id, link.target_id, receipt.changed_at \
+             FROM active_transaction_links link \
+             JOIN audit_log receipt ON receipt.id = link.receipt \
+             WHERE link.company_slug = ?1 AND link.link_kind = 'payment' \
+             ORDER BY link.receipt",
+        )?;
+        let rows = stmt.query_map(params![company], |row| {
+            Ok((
+                row.get::<_, TransactionId>(0)?,
+                row.get::<_, TransactionId>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        let mut links = Self::default();
+        for row in rows {
+            let (source, target, created) = row?;
+            let created = created.and_then(|at| recorded_on(&at, &chrono::Local));
+            links.insert(source, target, created_after(created, as_of));
+        }
+        Ok(links)
+    }
+
+    fn insert(&mut self, source: TransactionId, target: TransactionId, later: bool) {
+        if later {
+            self.later.entry(source).or_default().push(target);
+        } else {
+            self.by_source.entry(source).or_default().push(target);
+            self.by_target.entry(target).or_default().push(source);
+        }
+    }
+
+    /// The charges a settlement's payment links name, in order.
+    #[must_use]
+    pub fn targets(&self, settlement: TransactionId) -> &[TransactionId] {
+        self.by_source.get(&settlement).map_or(&[], Vec::as_slice)
+    }
+
+    /// Links from `settlement` recorded after the as-of date.
+    #[must_use]
+    pub fn later_targets(&self, settlement: TransactionId) -> &[TransactionId] {
+        self.later.get(&settlement).map_or(&[], Vec::as_slice)
+    }
+
+    /// The sources of the links that point at `transaction`.
+    #[must_use]
+    pub fn sources(&self, transaction: TransactionId) -> &[TransactionId] {
+        self.by_target.get(&transaction).map_or(&[], Vec::as_slice)
+    }
+
+    /// Links recorded after the as-of date (`(source, target)` pairs), for
+    /// tests that model a past as-of without a database.
+    #[must_use]
+    pub fn with_later(
+        mut self,
+        pairs: impl IntoIterator<Item = (TransactionId, TransactionId)>,
+    ) -> Self {
+        for (source, target) in pairs {
+            self.insert(source, target, true);
+        }
+        self
+    }
+}
+
+/// The calendar day, in `zone`, on which an audit receipt was recorded.
+///
+/// Receipts are stamped in UTC (`YYYY-MM-DD HH:MM:SS`), while transaction
+/// dates and the as-of date are the owner's local calendar days. A link
+/// recorded at 19:00 in UTC-6 belongs to that local day, not to the next UTC
+/// day. `None` when the timestamp cannot be read.
+fn recorded_on<Tz: chrono::TimeZone>(changed_at: &str, zone: &Tz) -> Option<NaiveDate> {
+    let utc = chrono::NaiveDateTime::parse_from_str(changed_at, "%Y-%m-%d %H:%M:%S").ok()?;
+    Some(zone.from_utc_datetime(&utc).naive_local().date())
+}
+
+/// Whether a link created on `created` is recorded after `as_of`. A link
+/// whose creation date is unknown counts at every date.
+fn created_after(created: Option<NaiveDate>, as_of: Option<NaiveDate>) -> bool {
+    matches!((created, as_of), (Some(created), Some(as_of)) if created > as_of)
+}
+
+impl FromIterator<(TransactionId, TransactionId)> for PaymentLinks {
+    fn from_iter<I: IntoIterator<Item = (TransactionId, TransactionId)>>(pairs: I) -> Self {
+        let mut links = Self::default();
+        for (settlement, charge) in pairs {
+            links.insert(settlement, charge, false);
+        }
+        links
+    }
+}
+
+/// Whether a document allocation applies at the report's as-of date.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AllocationStatus {
+    /// Effective on or before the as-of date and not revoked by then.
+    Active,
+    /// Effective only after the as-of date.
+    AfterAsOf,
+    /// Revoked on or before the as-of date.
+    Reversed,
+}
+
+/// A `document allocate` record: part of a settlement applied to the issue
+/// posting of a typed invoice or bill.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Allocation {
+    /// The allocation id.
+    pub id: String,
+    /// The document id.
+    pub document_id: String,
+    /// The document number (the `link` shown for the allocation).
+    pub document: String,
+    /// The document's issue posting.
+    pub charge: TransactionId,
+    /// The allocated amount (positive).
+    pub amount: i64,
+    pub status: AllocationStatus,
+}
+
+impl Allocation {
+    /// The allocation as a link target.
+    #[must_use]
+    pub fn target(&self) -> LinkTarget {
+        LinkTarget::Allocation {
+            document: self.document.clone(),
+            charge: self.charge,
+        }
+    }
+}
+
+/// The status of an allocation effective `effective_on` and revoked
+/// `reversed_on` at `as_of`.
+#[must_use]
+pub fn allocation_status(
+    effective_on: NaiveDate,
+    reversed_on: Option<NaiveDate>,
+    as_of: NaiveDate,
+) -> AllocationStatus {
+    if effective_on > as_of {
+        AllocationStatus::AfterAsOf
+    } else if reversed_on.is_some_and(|reversed| reversed <= as_of) {
+        AllocationStatus::Reversed
+    } else {
+        AllocationStatus::Active
+    }
+}
+
+/// A company's document allocations by settlement transaction, in effective
+/// order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Allocations(HashMap<TransactionId, Vec<Allocation>>);
+
+impl Allocations {
+    /// Every allocation of the company's documents, with its status at
+    /// `as_of`. Allocations belong to one company: another company's
+    /// allocations are never loaded.
+    ///
+    /// # Errors
+    ///
+    /// Returns database errors.
+    pub fn load(conn: ReadConn<'_>, company: &str, as_of: NaiveDate) -> Result<Self, CliError> {
+        let mut stmt = conn.prepare_cached(
+            "SELECT allocation.source_id, allocation.id, allocation.document_id, doc.number, \
+                    doc.posting_id, allocation.effective_on, allocation.reversed_on, \
+                    allocation.amount_minor \
+             FROM document_allocations allocation \
+             JOIN book_documents doc ON doc.company_slug = allocation.company_slug \
+                  AND doc.id = allocation.document_id \
+             WHERE allocation.company_slug = ?1 AND doc.posting_id IS NOT NULL \
+             ORDER BY allocation.effective_on, allocation.id",
+        )?;
+        let rows = stmt.query_map(params![company], |row| {
+            let effective_on = db::calendar_date::read(row, 5)?;
+            let reversed_on: Option<String> = row.get(6)?;
+            Ok((
+                row.get::<_, TransactionId>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, TransactionId>(4)?,
+                effective_on,
+                reversed_on,
+                row.get::<_, i64>(7)?,
+            ))
+        })?;
+        let mut by_source: HashMap<TransactionId, Vec<Allocation>> = HashMap::new();
+        for row in rows {
+            let (source, id, document_id, document, charge, effective_on, reversed_on, amount) =
+                row?;
+            let reversed_on = reversed_on
+                .map(|raw| {
+                    raw.parse::<NaiveDate>().map_err(|e| {
+                        CliError::Database(format!("allocation {id} has a bad reversal date: {e}"))
+                    })
+                })
+                .transpose()?;
+            by_source.entry(source).or_default().push(Allocation {
+                id,
+                document_id,
+                document,
+                charge,
+                amount,
+                status: allocation_status(effective_on, reversed_on, as_of),
+            });
+        }
+        Ok(Self(by_source))
+    }
+
+    /// The allocations of `settlement`, in effective order.
+    #[must_use]
+    pub fn of(&self, settlement: TransactionId) -> &[Allocation] {
+        self.0.get(&settlement).map_or(&[], Vec::as_slice)
+    }
+}
+
+impl FromIterator<(TransactionId, Allocation)> for Allocations {
+    fn from_iter<I: IntoIterator<Item = (TransactionId, Allocation)>>(pairs: I) -> Self {
+        let mut by_source: HashMap<TransactionId, Vec<Allocation>> = HashMap::new();
+        for (settlement, allocation) in pairs {
+            by_source.entry(settlement).or_default().push(allocation);
+        }
+        Self(by_source)
+    }
+}
+
+/// Each transaction reversed by `txn reverse` (or a posting undo) paired
+/// with its reversal, both ways round.
+///
+/// A reversal mirrors every entry of its original, so on any account the
+/// two nets cancel exactly. Aging drops both when both are dated on or
+/// before the as-of date: the charge (or settlement) never happened. A
+/// reversal dated after the as-of date leaves the original standing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Reversals(HashMap<TransactionId, TransactionId>);
+
+impl Reversals {
+    /// Every reversal pair of `company`.
+    ///
+    /// # Errors
+    ///
+    /// Returns database errors.
+    pub fn load(conn: ReadConn<'_>, company: &str) -> Result<Self, CliError> {
+        Ok(db::audit::reversal_pairs(conn, company)?
+            .into_iter()
+            .collect())
+    }
+
+    /// The members of `present` whose original or reversal is also present:
+    /// the pairs that cancel out among these transactions.
+    #[must_use]
+    pub fn cancelled(&self, present: &HashSet<TransactionId>) -> HashSet<TransactionId> {
+        present
+            .iter()
+            .copied()
+            .filter(|id| self.0.get(id).is_some_and(|other| present.contains(other)))
+            .collect()
+    }
+}
+
+impl FromIterator<(TransactionId, TransactionId)> for Reversals {
+    /// From `(original, reversal)` pairs.
+    fn from_iter<I: IntoIterator<Item = (TransactionId, TransactionId)>>(pairs: I) -> Self {
+        let mut partner = HashMap::new();
+        for (original, reversal) in pairs {
+            partner.insert(original, reversal);
+            partner.insert(reversal, original);
+        }
+        Self(partner)
+    }
+}
+
+/// A link that was not honoured, before it is tied to a settlement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkProblem {
+    /// The link as written (see [`UnmatchedLink::link`]).
+    pub link: Value,
+    pub target: Option<LinkTarget>,
+    pub resolved: Option<ResolvedTarget>,
+    pub reason: UnmatchedReason,
+    /// The allocation, for an allocation problem.
+    pub allocation: Option<Allocation>,
+}
+
+impl LinkProblem {
+    fn of(target: LinkTarget, resolved: Option<ResolvedTarget>, reason: UnmatchedReason) -> Self {
+        Self {
+            link: target.to_json(),
+            target: Some(target),
+            resolved,
+            reason,
+            allocation: None,
+        }
+    }
+
+    /// A metadata link reported as a whole (`target` is `None`).
+    const fn whole(link: Value, reason: UnmatchedReason) -> Self {
+        Self {
+            link,
+            target: None,
+            resolved: None,
+            reason,
+            allocation: None,
+        }
+    }
+
+    const fn invalid(link: Value) -> Self {
+        Self::whole(link, UnmatchedReason::Invalid)
+    }
+}
+
+/// What a metadata link next to applied payment links (to the charges
+/// `applied`) reports: nothing when absent or naming exactly those charges,
+/// [`UnmatchedReason::Invalid`] when invalid, else
+/// [`UnmatchedReason::DisagreesWithPaymentLink`].
+fn metadata_beside_payment(
+    metadata: &LinkSpec,
+    applied: &BTreeSet<TransactionId>,
+    resolver: &dyn LinkResolver,
+) -> Option<LinkProblem> {
+    match metadata {
+        LinkSpec::None => None,
+        LinkSpec::Invalid(raw) => Some(LinkProblem::invalid(raw.clone())),
+        LinkSpec::Targets(targets) => {
+            let named: Option<BTreeSet<TransactionId>> = targets
+                .iter()
+                .map(|t| resolver.resolve(t).map(|r| r.transaction_id))
+                .collect();
+            if named.as_ref() == Some(applied) {
+                return None;
+            }
+            metadata
+                .value()
+                .map(|value| LinkProblem::whole(value, UnmatchedReason::DisagreesWithPaymentLink))
+        }
+    }
+}
+
+/// The payment and metadata links a settlement's unallocated amount
+/// follows ([`Movement::plan_links`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LinkPlan {
+    /// Every link considered, in order: a usable charge to apply, or why
+    /// the link is not honoured.
+    pub entries: Vec<PlanEntry>,
+    /// The source the usable charges come from (`None` when there are none).
+    pub used: Option<LinkSource>,
+}
+
+/// One link of a [`LinkPlan`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlanEntry {
+    /// Apply to this charge.
+    Apply(LinkTarget, ResolvedCharge),
+    /// Not honoured.
+    Problem(LinkProblem),
+}
+
+impl LinkPlan {
+    fn push_problem(&mut self, problem: LinkProblem) {
+        self.entries.push(PlanEntry::Problem(problem));
+    }
+
+    fn has_apply(entries: &[PlanEntry]) -> bool {
+        entries.iter().any(|e| matches!(e, PlanEntry::Apply(..)))
+    }
+}
+
+/// Checks a resolved link against the account: `Ok` for an earlier charge in
+/// the same group, otherwise why not.
+pub type ChargeCheck<'a> = dyn Fn(ResolvedTarget) -> Result<ResolvedCharge, UnmatchedReason> + 'a;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SettlementLinks {
+    metadata: LinkSpec,
+    /// Charges named by typed `payment` links counted at the as-of date.
+    payment: Vec<TransactionId>,
+    /// Charges named by payment links recorded after the as-of date.
+    later: Vec<TransactionId>,
+    /// Sources of payment links that point at this settlement.
+    reversed_from: Vec<TransactionId>,
+    /// Document allocations of this settlement.
+    allocations: Vec<Allocation>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -434,7 +954,7 @@ enum AgedMovement {
     Charge(PositiveMinorUnits),
     Settlement {
         amount: PositiveMinorUnits,
-        links: LinkSpec,
+        links: Box<SettlementLinks>,
     },
     /// Occupies a linkable transaction identity without opening or closing a charge.
     Neutral,
@@ -475,7 +995,13 @@ impl Movement {
             } else {
                 AgedMovement::Settlement {
                     amount: magnitude,
-                    links,
+                    links: Box::new(SettlementLinks {
+                        metadata: links,
+                        payment: Vec::new(),
+                        later: Vec::new(),
+                        reversed_from: Vec::new(),
+                        allocations: Vec::new(),
+                    }),
                 }
             }
         };
@@ -502,7 +1028,16 @@ impl Movement {
 
     pub(super) fn settlement(&self) -> Option<(i64, &LinkSpec)> {
         match &self.kind {
-            AgedMovement::Settlement { amount, links } => Some((amount.minor_units(), links)),
+            AgedMovement::Settlement { amount, links } => {
+                Some((amount.minor_units(), &links.metadata))
+            }
+            AgedMovement::Charge(_) | AgedMovement::Neutral => None,
+        }
+    }
+
+    fn settlement_links(&self) -> Option<&SettlementLinks> {
+        match &self.kind {
+            AgedMovement::Settlement { links, .. } => Some(links),
             AgedMovement::Charge(_) | AgedMovement::Neutral => None,
         }
     }
@@ -511,6 +1046,216 @@ impl Movement {
     #[must_use]
     pub fn links(&self) -> Option<&LinkSpec> {
         self.settlement().map(|(_, links)| links)
+    }
+
+    /// Attach this settlement's typed payment links, those recorded after the
+    /// as-of date, and the links that point at it (no effect on other
+    /// movements).
+    #[must_use]
+    pub fn with_payment_links(mut self, links: &PaymentLinks) -> Self {
+        let id = self.transaction_id;
+        if let AgedMovement::Settlement { links: own, .. } = &mut self.kind {
+            own.payment = links.targets(id).to_vec();
+            own.later = links.later_targets(id).to_vec();
+            own.reversed_from = links.sources(id).to_vec();
+        }
+        self
+    }
+
+    /// Attach this settlement's document allocations (no effect on other
+    /// movements).
+    #[must_use]
+    pub fn with_allocations(mut self, allocations: &Allocations) -> Self {
+        let id = self.transaction_id;
+        if let AgedMovement::Settlement { links, .. } = &mut self.kind {
+            links.allocations = allocations.of(id).to_vec();
+        }
+        self
+    }
+
+    /// The charges this settlement's typed payment links name.
+    #[must_use]
+    pub fn payment_links(&self) -> &[TransactionId] {
+        self.settlement_links().map_or(&[], |l| &l.payment)
+    }
+
+    /// This settlement's document allocations.
+    #[must_use]
+    pub fn allocations(&self) -> &[Allocation] {
+        self.settlement_links().map_or(&[], |l| &l.allocations)
+    }
+
+    /// Every link target this settlement carries, from every source.
+    pub fn link_targets(&self) -> impl Iterator<Item = LinkTarget> + '_ {
+        let links = self.settlement_links();
+        let metadata = links.map(|l| l.metadata.targets()).unwrap_or_default();
+        let payment = links.map_or(&[][..], |l| l.payment.as_slice());
+        let later = links.map_or(&[][..], |l| l.later.as_slice());
+        let reversed = links.map_or(&[][..], |l| l.reversed_from.as_slice());
+        metadata
+            .iter()
+            .cloned()
+            .chain(
+                payment
+                    .iter()
+                    .chain(later)
+                    .chain(reversed)
+                    .map(|&id| LinkTarget::PaymentLink(id)),
+            )
+            .chain(self.allocations().iter().map(Allocation::target))
+    }
+
+    /// The links this settlement's unallocated amount follows.
+    ///
+    /// Payment links win, but only for the targets they validly resolve to:
+    /// when at least one payment link names a usable charge, those charges
+    /// are applied, every broken payment link is reported with its own
+    /// reason, and a metadata link that names other transactions is reported
+    /// as [`UnmatchedReason::DisagreesWithPaymentLink`] (an invalid one as
+    /// [`UnmatchedReason::Invalid`]). When no payment link is usable, each is
+    /// reported and the metadata link applies as if there were none.
+    ///
+    /// Payment links recorded after the as-of date are reported as
+    /// [`UnmatchedReason::LinkAfterAsOf`], and a payment link pointing at
+    /// this settlement from a charge (`is_charge`) as
+    /// [`UnmatchedReason::ReversedDirection`]; neither applies.
+    #[must_use]
+    pub fn plan_links(
+        &self,
+        resolver: &dyn LinkResolver,
+        check: &ChargeCheck<'_>,
+        is_charge: &dyn Fn(TransactionId) -> bool,
+    ) -> LinkPlan {
+        let Some(links) = self.settlement_links() else {
+            return LinkPlan::default();
+        };
+        let evaluate = |target: LinkTarget| {
+            let found = resolver.resolve(&target);
+            match found.map_or(Err(target.unresolved_reason()), check) {
+                Ok(charge) => PlanEntry::Apply(target, charge),
+                Err(reason) => PlanEntry::Problem(LinkProblem::of(target, found, reason)),
+            }
+        };
+        let flagged = |id: TransactionId, reason| {
+            let target = LinkTarget::PaymentLink(id);
+            let found = resolver.resolve(&target);
+            LinkProblem::of(target, found, reason)
+        };
+        let mut plan = LinkPlan::default();
+        for &id in links.reversed_from.iter().filter(|&&id| is_charge(id)) {
+            plan.push_problem(flagged(id, UnmatchedReason::ReversedDirection));
+        }
+        for &id in &links.later {
+            plan.push_problem(flagged(id, UnmatchedReason::LinkAfterAsOf));
+        }
+        let payment: Vec<PlanEntry> = links
+            .payment
+            .iter()
+            .map(|&id| evaluate(LinkTarget::PaymentLink(id)))
+            .collect();
+        if LinkPlan::has_apply(&payment) {
+            let applied: BTreeSet<TransactionId> = payment
+                .iter()
+                .filter_map(|e| match e {
+                    PlanEntry::Apply(_, charge) => Some(charge.transaction_id),
+                    PlanEntry::Problem(_) => None,
+                })
+                .collect();
+            plan.entries.extend(payment);
+            if let Some(problem) = metadata_beside_payment(&links.metadata, &applied, resolver) {
+                plan.push_problem(problem);
+            }
+            plan.used = Some(LinkSource::PaymentLink);
+            return plan;
+        }
+        plan.entries.extend(payment);
+        let metadata: Vec<PlanEntry> = match &links.metadata {
+            LinkSpec::None => Vec::new(),
+            LinkSpec::Invalid(raw) => vec![PlanEntry::Problem(LinkProblem::invalid(raw.clone()))],
+            LinkSpec::Targets(targets) => targets.iter().cloned().map(evaluate).collect(),
+        };
+        if LinkPlan::has_apply(&metadata) {
+            plan.used = Some(LinkSource::Metadata);
+        }
+        plan.entries.extend(metadata);
+        plan
+    }
+}
+
+/// How part of a settlement was applied to a charge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppliedBy {
+    /// A document allocation applied exactly this amount to the document's
+    /// issue posting.
+    Allocation,
+    /// A payment or metadata link named the charge.
+    Link,
+    /// Oldest-first, because no usable link covered this amount.
+    Fifo,
+}
+
+impl AppliedBy {
+    const fn code(self) -> &'static str {
+        match self {
+            Self::Allocation => "allocation",
+            Self::Link => "link",
+            Self::Fifo => "fifo",
+        }
+    }
+}
+
+/// Part of a settlement applied to a charge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Application {
+    pub settlement_transaction_id: TransactionId,
+    pub settlement_date: NaiveDate,
+    /// The amount applied (positive).
+    pub amount: i64,
+    pub by: AppliedBy,
+}
+
+/// The number of settlements applied one way, and the amount.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MatchTally {
+    pub settlements: usize,
+    pub amount: i128,
+}
+
+/// How settlements were applied to charges: by document allocation, by
+/// link, or by FIFO.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MatchingSummary {
+    pub allocated: MatchTally,
+    pub linked: MatchTally,
+    pub fifo: MatchTally,
+}
+
+impl MatchingSummary {
+    /// Count the distinct settlements and total the amounts per basis. A
+    /// settlement counts once per basis however many charges and accounts
+    /// it was applied to.
+    pub fn from_applications<'a>(applications: impl IntoIterator<Item = &'a Application>) -> Self {
+        let mut seen: HashSet<(TransactionId, AppliedBy)> = HashSet::new();
+        let mut summary = Self::default();
+        for a in applications {
+            let tally = match a.by {
+                AppliedBy::Allocation => &mut summary.allocated,
+                AppliedBy::Link => &mut summary.linked,
+                AppliedBy::Fifo => &mut summary.fifo,
+            };
+            if seen.insert((a.settlement_transaction_id, a.by)) {
+                tally.settlements += 1;
+            }
+            tally.amount += i128::from(a.amount);
+        }
+        summary
+    }
+
+    /// The total applied by every basis.
+    #[must_use]
+    pub const fn applied(&self) -> i128 {
+        self.allocated.amount + self.linked.amount + self.fifo.amount
     }
 }
 
@@ -529,10 +1274,13 @@ pub struct OpenItem {
     pub original: i64,
     /// The amount still open after settlements.
     pub open: i64,
+    /// The settlement amounts applied to this charge: document allocations
+    /// first, then the rest in the order they were applied.
+    pub applied: Vec<Application>,
 }
 
-/// Why a settlement's link was not honoured (the settlement then falls back
-/// to FIFO).
+/// Why a settlement's link was not honoured (the settlement's amount then
+/// follows the next link source, or FIFO).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnmatchedReason {
     /// No transaction in the company has that reference or id.
@@ -555,10 +1303,28 @@ pub enum UnmatchedReason {
     OtherAccount,
     /// The link value has an unsupported type.
     Invalid,
+    /// The settlement's usable payment links name other transactions than
+    /// this metadata link; the payment links are used instead.
+    DisagreesWithPaymentLink,
+    /// A payment link points from a charge to this settlement: it was
+    /// recorded the wrong way round and is ignored.
+    ReversedDirection,
+    /// The payment link was recorded (its audit receipt is dated) after the
+    /// as-of date, so it is ignored for this date.
+    LinkAfterAsOf,
+    /// The document allocation takes effect after the as-of date.
+    AllocatedAfterAsOf,
+    /// The document allocation was revoked on or before the as-of date.
+    AllocationReversed,
+    /// The linked charge was reversed (`txn reverse`) on or before the
+    /// as-of date, so it is no longer open.
+    ChargeReversed,
 }
 
 impl UnmatchedReason {
-    pub(super) const fn code(self) -> &'static str {
+    /// The stable code published in JSON.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
         match self {
             Self::NotFound => "not_found",
             Self::NotOnAccount => "not_on_account",
@@ -568,6 +1334,12 @@ impl UnmatchedReason {
             Self::OtherCounterparty => "other_counterparty",
             Self::OtherAccount => "other_account",
             Self::Invalid => "invalid",
+            Self::DisagreesWithPaymentLink => "disagrees_with_payment_link",
+            Self::ReversedDirection => "reversed_direction",
+            Self::LinkAfterAsOf => "link_after_as_of",
+            Self::AllocatedAfterAsOf => "allocated_after_as_of",
+            Self::AllocationReversed => "allocation_reversed",
+            Self::ChargeReversed => "charge_reversed",
         }
     }
 
@@ -586,11 +1358,65 @@ impl UnmatchedReason {
                 "the link must be a reference string, a `txn:<id>` string, a positive \
                  integer, or an array of these"
             }
+            Self::DisagreesWithPaymentLink => {
+                "the settlement's payment links (txn link --kind payment) name other \
+                 transactions"
+            }
+            Self::ReversedDirection => {
+                "the payment link runs from the charge to the settlement; the source must \
+                 be the payment and the target the charge"
+            }
+            Self::LinkAfterAsOf => "the payment link was recorded after the as-of date",
+            Self::AllocatedAfterAsOf => "the allocation takes effect after the as-of date",
+            Self::AllocationReversed => "the allocation was revoked on or before the as-of date",
+            Self::ChargeReversed => {
+                "that charge was reversed (txn reverse) on or before the as-of date"
+            }
         }
     }
 }
 
 impl Serialize for UnmatchedReason {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.code())
+    }
+}
+
+/// What a settlement was applied by instead of a link it could not use
+/// (`fallback` in JSON).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fallback {
+    /// Its other document allocations covered the whole settlement.
+    Allocation,
+    /// Its usable payment links.
+    PaymentLink,
+    /// Its usable metadata link targets.
+    Metadata,
+    /// Oldest-first (or unapplied credit).
+    Fifo,
+}
+
+impl Fallback {
+    const fn code(self) -> &'static str {
+        match self {
+            Self::Allocation => "allocation",
+            Self::PaymentLink => "payment_link",
+            Self::Metadata => "metadata",
+            Self::Fifo => "fifo",
+        }
+    }
+
+    fn describe(self) -> &'static str {
+        match self {
+            Self::Allocation => "its other allocations cover it",
+            Self::PaymentLink => "its payment links are applied instead",
+            Self::Metadata => "its other metadata link targets are applied instead",
+            Self::Fifo => "applied FIFO",
+        }
+    }
+}
+
+impl Serialize for Fallback {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(self.code())
     }
@@ -603,17 +1429,32 @@ pub struct UnmatchedLink {
     pub settlement_date: NaiveDate,
     /// The settlement's full amount (positive).
     pub settlement_amount: i64,
-    /// The link value as it appeared in metadata.
+    /// The link value as it appeared in metadata, `"txn:<id>"` for a payment
+    /// link, or the document number for an allocation.
     pub link: Value,
-    /// The parsed target (`None` for an invalid link).
+    /// The parsed target (`None` for an invalid or disagreeing metadata link).
     pub target: Option<LinkTarget>,
     /// The transaction the target resolved to (`None` when it names none).
     pub resolved: Option<ResolvedTarget>,
     pub reason: UnmatchedReason,
+    /// What the settlement was applied by instead.
+    pub fallback: Fallback,
+    /// The allocation, for an allocation that was not applied.
+    pub allocation: Option<Allocation>,
     /// The settlement's counterparty (filled in by [`build_report`]).
     pub counterparty: Option<String>,
     /// The aged account the settlement is on (filled in per account).
     pub account: Option<String>,
+}
+
+impl UnmatchedLink {
+    /// Where the link comes from.
+    #[must_use]
+    pub fn source(&self) -> LinkSource {
+        self.target
+            .as_ref()
+            .map_or(LinkSource::Metadata, LinkTarget::source)
+    }
 }
 
 /// Result of matching settlements to charges.
@@ -625,6 +1466,17 @@ pub struct MatchResult {
     pub unapplied_credit: i128,
     /// Links that could not be honoured (specific method only).
     pub unmatched_links: Vec<UnmatchedLink>,
+    /// How every applied amount was matched, fully settled charges included.
+    pub matching: MatchingSummary,
+    /// Every amount applied to a charge, fully settled charges included.
+    pub applications: Vec<ChargeApplication>,
+}
+
+/// An application and the charge it was applied to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChargeApplication {
+    pub charge: TransactionId,
+    pub application: Application,
 }
 
 impl MatchResult {
@@ -652,14 +1504,17 @@ pub(super) struct TargetIndex<'a> {
     by_id: HashMap<TransactionId, &'a Movement>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct ResolvedCharge {
-    pub(super) transaction_id: TransactionId,
+/// A usable link target: a charge on the account and its amount.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedCharge {
+    pub transaction_id: TransactionId,
     amount: PositiveMinorUnits,
 }
 
 impl ResolvedCharge {
-    pub(super) fn amount(self) -> i64 {
+    /// The charge's full amount.
+    #[must_use]
+    pub fn amount(self) -> i64 {
         self.amount.minor_units()
     }
 }
@@ -680,6 +1535,30 @@ impl<'a> TargetIndex<'a> {
         }
     }
 
+    /// The charge `id` names among these movements, whatever its date.
+    /// [`UnmatchedReason::NotFound`] means the transaction is not here.
+    pub(super) fn charge(&self, id: TransactionId) -> Result<ResolvedCharge, UnmatchedReason> {
+        let charge = self
+            .by_id
+            .get(&id)
+            .copied()
+            .ok_or(UnmatchedReason::NotFound)?;
+        match charge.kind {
+            AgedMovement::Charge(amount) => Ok(ResolvedCharge {
+                transaction_id: charge.transaction_id,
+                amount,
+            }),
+            AgedMovement::Settlement { .. } | AgedMovement::Neutral => {
+                Err(UnmatchedReason::NotACharge)
+            }
+        }
+    }
+
+    /// Whether `id` is a charge among these movements.
+    pub(super) fn is_charge(&self, id: TransactionId) -> bool {
+        self.by_id.get(&id).is_some_and(|m| m.is_charge())
+    }
+
     /// Check that a resolved link names an earlier charge among these
     /// movements, without applying a settlement or FIFO fallback.
     /// [`UnmatchedReason::NotFound`] means the transaction is not here.
@@ -688,21 +1567,15 @@ impl<'a> TargetIndex<'a> {
         resolved: ResolvedTarget,
         settlement: &Movement,
     ) -> Result<ResolvedCharge, UnmatchedReason> {
-        let charge = self
+        let charge = self.charge(resolved.transaction_id)?;
+        let dated_after = self
             .by_id
-            .get(&resolved.transaction_id)
-            .copied()
-            .ok_or(UnmatchedReason::NotFound)?;
-        let AgedMovement::Charge(amount) = charge.kind else {
-            return Err(UnmatchedReason::NotACharge);
-        };
-        if charge.date > settlement.date {
+            .get(&charge.transaction_id)
+            .is_some_and(|m| m.date > settlement.date);
+        if dated_after {
             Err(UnmatchedReason::ChargeAfterSettlement)
         } else {
-            Ok(ResolvedCharge {
-                transaction_id: charge.transaction_id,
-                amount,
-            })
+            Ok(charge)
         }
     }
 }
@@ -718,19 +1591,110 @@ impl LinkResolver for TargetIndex<'_> {
     }
 }
 
+/// Settlement amount not yet applied to any charge, consumed oldest first by
+/// later charges.
+#[derive(Debug, Clone, Copy)]
+struct Credit {
+    settlement_transaction_id: TransactionId,
+    settlement_date: NaiveDate,
+    amount: i64,
+}
+
+/// What the document allocations of a run applied before the dated pass.
+#[derive(Default)]
+struct Allocated {
+    /// Allocation applications per charge.
+    charges: HashMap<TransactionId, Vec<Application>>,
+    /// Allocated amount per settlement.
+    settlements: HashMap<TransactionId, i64>,
+    /// Allocations that were not applied, per settlement.
+    problems: HashMap<TransactionId, Vec<LinkProblem>>,
+}
+
+/// Apply every settlement's active document allocations: each applies its
+/// exact amount, up to what is left on the charge and on the settlement,
+/// whatever the dates (an allocation may pay an invoice issued after the
+/// payment). Allocations that are not active, or whose document's issue
+/// posting is not a charge among `movements`, are problems.
+fn allocate_documents(sorted: &[&Movement], index: &TargetIndex<'_>) -> Allocated {
+    let mut out = Allocated::default();
+    let mut charge_left: HashMap<TransactionId, i64> = HashMap::new();
+    for m in sorted {
+        let Some((amount, _)) = m.settlement() else {
+            continue;
+        };
+        let mut left = amount;
+        for a in m.allocations() {
+            let reason = match a.status {
+                AllocationStatus::AfterAsOf => Some(UnmatchedReason::AllocatedAfterAsOf),
+                AllocationStatus::Reversed => Some(UnmatchedReason::AllocationReversed),
+                AllocationStatus::Active => match index.charge(a.charge) {
+                    Err(reason) => Some(reason),
+                    Ok(charge) => {
+                        let open = charge_left
+                            .entry(charge.transaction_id)
+                            .or_insert_with(|| charge.amount());
+                        let take = a.amount.min(*open).min(left);
+                        if take > 0 {
+                            *open -= take;
+                            left -= take;
+                            out.charges.entry(charge.transaction_id).or_default().push(
+                                Application {
+                                    settlement_transaction_id: m.transaction_id,
+                                    settlement_date: m.date,
+                                    amount: take,
+                                    by: AppliedBy::Allocation,
+                                },
+                            );
+                        }
+                        None
+                    }
+                },
+            };
+            if let Some(reason) = reason {
+                let target = a.target();
+                out.problems
+                    .entry(m.transaction_id)
+                    .or_default()
+                    .push(LinkProblem {
+                        link: target.to_json(),
+                        target: Some(target),
+                        resolved: Some(ResolvedTarget {
+                            transaction_id: a.charge,
+                            resolution: LinkResolution::Allocation,
+                        }),
+                        reason,
+                        allocation: Some(a.clone()),
+                    });
+            }
+        }
+        if left < amount {
+            out.settlements.insert(m.transaction_id, amount - left);
+        }
+    }
+    out
+}
+
 /// Mutable state of a matching run.
 struct Matcher<'a> {
     sorted: Vec<&'a Movement>,
     index: Option<TargetIndex<'a>>,
     /// Resolves link targets; `None` resolves among the movements themselves.
     resolver: Option<&'a dyn LinkResolver>,
+    /// Charges on the whole account (every group), to recognise a payment
+    /// link recorded the wrong way round; `None` uses this run's movements.
+    account_charges: Option<&'a dyn Fn(TransactionId) -> bool>,
+    /// What document allocations applied before the dated pass.
+    allocated: Allocated,
     /// Charges in processing order (including fully settled ones).
     charges: Vec<OpenItem>,
     /// Transaction id -> index into `charges`.
     charge_pos: HashMap<TransactionId, usize>,
     /// All charges before this index have nothing open.
     fifo_start: usize,
+    /// Total of `credits` (wide: many settlements can exceed `i64`).
     unapplied: i128,
+    credits: VecDeque<Credit>,
     unmatched: Vec<UnmatchedLink>,
 }
 
@@ -739,18 +1703,26 @@ impl<'a> Matcher<'a> {
         movements: &'a [Movement],
         method: MatchMethod,
         resolver: Option<&'a dyn LinkResolver>,
+        account_charges: Option<&'a dyn Fn(TransactionId) -> bool>,
     ) -> Self {
         let sorted = sorted_movements(movements);
         let index =
             (method == MatchMethod::Specific).then(|| TargetIndex::new(sorted.iter().copied()));
+        let allocated = index
+            .as_ref()
+            .map(|index| allocate_documents(&sorted, index))
+            .unwrap_or_default();
         Self {
             sorted,
             index,
             resolver,
+            account_charges,
+            allocated,
             charges: Vec::new(),
             charge_pos: HashMap::new(),
             fifo_start: 0,
             unapplied: 0,
+            credits: VecDeque::new(),
             unmatched: Vec::new(),
         }
     }
@@ -759,23 +1731,61 @@ impl<'a> Matcher<'a> {
         for movement in std::mem::take(&mut self.sorted) {
             match &movement.kind {
                 AgedMovement::Charge(amount) => self.charge(movement, *amount),
-                AgedMovement::Settlement { amount, links } => self.settle(movement, *amount, links),
+                AgedMovement::Settlement { amount, .. } => self.settle(movement, *amount),
                 AgedMovement::Neutral => {}
             }
         }
+        let applications: Vec<ChargeApplication> = self
+            .charges
+            .iter()
+            .flat_map(|c| {
+                c.applied.iter().map(|&application| ChargeApplication {
+                    charge: c.transaction_id,
+                    application,
+                })
+            })
+            .collect();
         MatchResult {
+            matching: MatchingSummary::from_applications(
+                applications.iter().map(|a| &a.application),
+            ),
+            applications,
             open_items: self.charges.into_iter().filter(|c| c.open > 0).collect(),
             unapplied_credit: self.unapplied,
             unmatched_links: self.unmatched,
         }
     }
 
+    /// Open a charge net of its document allocations, then consume unapplied
+    /// credit oldest first.
     fn charge(&mut self, m: &Movement, amount: PositiveMinorUnits) {
         let amount = amount.minor_units();
-        // At most one charge's worth can be consumed here. The remaining
-        // credit stays wide until the completed report is projected.
-        let consumed = amount.min(i64::try_from(self.unapplied).unwrap_or(i64::MAX));
-        self.unapplied -= i128::from(consumed);
+        let mut applied = self
+            .allocated
+            .charges
+            .remove(&m.transaction_id)
+            .unwrap_or_default();
+        let allocated: i64 = applied.iter().map(|a| a.amount).sum();
+        let mut open = amount - allocated;
+        let before_credit = open;
+        while open > 0 {
+            let Some(credit) = self.credits.front_mut() else {
+                break;
+            };
+            let take = open.min(credit.amount);
+            credit.amount -= take;
+            open -= take;
+            applied.push(Application {
+                settlement_transaction_id: credit.settlement_transaction_id,
+                settlement_date: credit.settlement_date,
+                amount: take,
+                by: AppliedBy::Fifo,
+            });
+            if credit.amount == 0 {
+                self.credits.pop_front();
+            }
+        }
+        self.unapplied -= i128::from(before_credit - open);
         self.charge_pos.insert(m.transaction_id, self.charges.len());
         self.charges.push(OpenItem {
             transaction_id: m.transaction_id,
@@ -783,104 +1793,136 @@ impl<'a> Matcher<'a> {
             description: m.description.clone(),
             reference: m.reference.clone(),
             original: amount,
-            open: amount - consumed,
+            open,
+            applied,
         });
     }
 
-    fn settle(&mut self, m: &Movement, amount: PositiveMinorUnits, links: &LinkSpec) {
-        let mut payment = amount.minor_units();
-        if self.index.is_some() {
-            payment = self.apply_links(m, amount, links);
-        }
+    fn settle(&mut self, m: &Movement, amount: PositiveMinorUnits) {
+        let allocated = self
+            .allocated
+            .settlements
+            .get(&m.transaction_id)
+            .copied()
+            .unwrap_or(0);
+        let mut problems = self
+            .allocated
+            .problems
+            .remove(&m.transaction_id)
+            .unwrap_or_default();
+        let unallocated = amount.minor_units() - allocated;
+        // A fully allocated settlement still has its links checked, so a
+        // broken one is reported.
+        let (mut payment, used, link_problems) = self.apply_links(m, unallocated);
+        problems.extend(link_problems);
+        let fallback = match used {
+            _ if allocated > 0 && unallocated == 0 => Fallback::Allocation,
+            Some(LinkSource::PaymentLink) => Fallback::PaymentLink,
+            Some(LinkSource::Metadata) => Fallback::Metadata,
+            Some(LinkSource::Allocation) | None => Fallback::Fifo,
+        };
+        self.unmatched.extend(
+            problems
+                .into_iter()
+                .map(|p| unmatched(m, amount, p, fallback)),
+        );
         while payment > 0 {
             let Some(c) = self.charges.get_mut(self.fifo_start) else {
                 break;
             };
             let take = payment.min(c.open);
-            c.open -= take;
-            payment -= take;
+            if take > 0 {
+                c.open -= take;
+                payment -= take;
+                c.applied.push(Application {
+                    settlement_transaction_id: m.transaction_id,
+                    settlement_date: m.date,
+                    amount: take,
+                    by: AppliedBy::Fifo,
+                });
+            }
             if c.open == 0 {
                 self.fifo_start += 1;
             }
         }
-        self.unapplied += i128::from(payment);
+        if payment > 0 {
+            self.unapplied += i128::from(payment);
+            self.credits.push_back(Credit {
+                settlement_transaction_id: m.transaction_id,
+                settlement_date: m.date,
+                amount: payment,
+            });
+        }
     }
 
-    /// Apply `payment` to the settlement's linked charges; returns the excess.
-    fn apply_links(&mut self, m: &Movement, amount: PositiveMinorUnits, links: &LinkSpec) -> i64 {
-        let mut payment = amount.minor_units();
-        let targets = match links {
-            LinkSpec::None => return payment,
-            LinkSpec::Invalid(raw) => {
-                self.unmatched.push(unmatched(
-                    m,
-                    amount,
-                    raw.clone(),
-                    None,
-                    None,
-                    UnmatchedReason::Invalid,
-                ));
-                return payment;
-            }
-            LinkSpec::Targets(targets) => targets,
+    /// Apply `payment` to the settlement's usable linked charges; returns
+    /// the excess, the link source used and the links not honoured.
+    fn apply_links(
+        &mut self,
+        m: &Movement,
+        mut payment: i64,
+    ) -> (i64, Option<LinkSource>, Vec<LinkProblem>) {
+        let Some(index) = self.index.as_ref() else {
+            return (payment, None, Vec::new());
         };
-        for target in targets {
-            let Some(index) = self.index.as_ref() else {
-                break;
-            };
-            let resolved = match self.resolver {
-                Some(resolver) => resolver.resolve(target),
-                None => index.resolve(target),
-            };
-            let found = resolved.map_or(Err(target.unresolved_reason()), |r| index.check(r, m));
-            let reason = match found {
-                Err(reason) => Some(reason),
-                Ok(t) => {
-                    let charge = self
-                        .charge_pos
-                        .get(&t.transaction_id)
-                        .and_then(|&ci| self.charges.get_mut(ci));
-                    if let Some(c) = charge {
-                        let take = payment.min(c.open);
-                        c.open -= take;
-                        payment -= take;
-                        None
-                    } else {
-                        Some(UnmatchedReason::NotFound)
-                    }
+        let resolver: &dyn LinkResolver = match self.resolver {
+            Some(resolver) => resolver,
+            None => index,
+        };
+        let account_charges = self.account_charges;
+        let check = |r: ResolvedTarget| index.check(r, m);
+        let is_charge =
+            |id: TransactionId| account_charges.map_or_else(|| index.is_charge(id), |is| is(id));
+        let plan = m.plan_links(resolver, &check, &is_charge);
+        let mut problems = Vec::new();
+        for entry in plan.entries {
+            let charge = match entry {
+                PlanEntry::Problem(problem) => {
+                    problems.push(problem);
+                    continue;
                 }
+                PlanEntry::Apply(_, charge) => charge,
             };
-            if let Some(reason) = reason {
-                self.unmatched.push(unmatched(
-                    m,
-                    amount,
-                    target.to_json(),
-                    Some(target.clone()),
-                    resolved,
-                    reason,
-                ));
+            // A usable charge is dated on or before the settlement, so it
+            // has been opened already.
+            let open = self
+                .charge_pos
+                .get(&charge.transaction_id)
+                .and_then(|&ci| self.charges.get_mut(ci));
+            if let Some(c) = open {
+                let take = payment.min(c.open);
+                if take > 0 {
+                    c.open -= take;
+                    payment -= take;
+                    c.applied.push(Application {
+                        settlement_transaction_id: m.transaction_id,
+                        settlement_date: m.date,
+                        amount: take,
+                        by: AppliedBy::Link,
+                    });
+                }
             }
         }
-        payment
+        (payment, plan.used, problems)
     }
 }
 
 fn unmatched(
     m: &Movement,
     amount: PositiveMinorUnits,
-    link: Value,
-    target: Option<LinkTarget>,
-    resolved: Option<ResolvedTarget>,
-    reason: UnmatchedReason,
+    problem: LinkProblem,
+    fallback: Fallback,
 ) -> UnmatchedLink {
     UnmatchedLink {
         settlement_transaction_id: m.transaction_id,
         settlement_date: m.date,
         settlement_amount: amount.minor_units(),
-        link,
-        target,
-        resolved,
-        reason,
+        link: problem.link,
+        target: problem.target,
+        resolved: problem.resolved,
+        reason: problem.reason,
+        fallback,
+        allocation: problem.allocation,
         counterparty: None,
         account: None,
     }
@@ -892,25 +1934,29 @@ fn unmatched(
 /// Settlements in excess of the open charges accumulate as an unapplied
 /// credit, which later charges consume first. Consequently
 /// `total_open() - unapplied_credit` always equals the sum of the movement
-/// amounts, and at most one of the two is non-zero. Links are ignored.
+/// amounts, and at most one of the two is non-zero. Document allocations and
+/// links are ignored.
 #[must_use]
 pub fn apply_fifo(movements: &[Movement]) -> MatchResult {
-    Matcher::new(movements, MatchMethod::Fifo, None).run()
+    Matcher::new(movements, MatchMethod::Fifo, None, None).run()
 }
 
 /// Apply settlements by specific identification, falling back to FIFO.
 ///
-/// Like [`apply_fifo`], except that a settlement whose [`LinkSpec`] names
-/// earlier charges in `movements` is first applied to those charges, in the
-/// order listed, up to each one's open amount. The excess, and settlements
-/// without links, are applied FIFO. A link to a target that is not in
-/// `movements` ([`UnmatchedReason::NotFound`]), is not a charge, or comes
-/// after the settlement is recorded in `unmatched_links` and ignored. The
+/// First every settlement's active document allocations apply their exact
+/// amounts to the documents' issue postings among `movements`. Then, in
+/// processing order, the unallocated amount of a settlement whose payment
+/// links or [`LinkSpec`] name earlier charges in `movements` is applied to
+/// those charges, in the order listed, up to each one's open amount
+/// ([`Movement::plan_links`]). The excess, and settlements without links,
+/// are applied FIFO. A link to a target that is not in `movements`
+/// ([`UnmatchedReason::NotFound`]), is not a charge, or comes after the
+/// settlement is recorded in `unmatched_links` and ignored. The
 /// `total_open() - unapplied_credit` invariant still holds. Links resolve
 /// among `movements` only; see [`apply_specific_with`].
 #[must_use]
 pub fn apply_specific(movements: &[Movement]) -> MatchResult {
-    Matcher::new(movements, MatchMethod::Specific, None).run()
+    Matcher::new(movements, MatchMethod::Specific, None, None).run()
 }
 
 /// Like [`apply_specific`], with link targets resolved by `resolver` (for
@@ -918,7 +1964,25 @@ pub fn apply_specific(movements: &[Movement]) -> MatchResult {
 /// mistaken for an integer fallback here).
 #[must_use]
 pub fn apply_specific_with(movements: &[Movement], resolver: &dyn LinkResolver) -> MatchResult {
-    Matcher::new(movements, MatchMethod::Specific, Some(resolver)).run()
+    Matcher::new(movements, MatchMethod::Specific, Some(resolver), None).run()
+}
+
+/// Like [`apply_specific_with`] for one group of an account, recognising a
+/// reversed payment link from any charge on the account (`account_charges`
+/// says whether a transaction is one).
+#[must_use]
+pub fn apply_specific_in(
+    movements: &[Movement],
+    resolver: &dyn LinkResolver,
+    account_charges: &dyn Fn(TransactionId) -> bool,
+) -> MatchResult {
+    Matcher::new(
+        movements,
+        MatchMethod::Specific,
+        Some(resolver),
+        Some(account_charges),
+    )
+    .run()
 }
 
 /// An aging bucket: amounts aged `min_days..=max_days` (open-ended when
@@ -1158,6 +2222,19 @@ pub struct AgedItem {
     pub age_days: i64,
 }
 
+/// Which applications a matching summary counts (`matching.scope` in JSON).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MatchingScope {
+    /// Every settlement applied to any charge on the account, fully settled
+    /// charges included.
+    #[default]
+    AllSettlements,
+    /// Only the amounts applied to the open items shown (`--filter-metadata`
+    /// is in use), so each level's summary covers exactly its rows.
+    ShownItems,
+}
+
 /// Aging result for one counterparty (or the single ungrouped group).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupAging {
@@ -1167,6 +2244,10 @@ pub struct GroupAging {
     bucket_totals: BucketTotals,
     pub total_open: i64,
     pub unapplied_credit: i64,
+    /// How this group's settlements were applied.
+    pub matching: MatchingSummary,
+    /// The applications [`GroupAging::matching`] counts.
+    pub applications: Vec<ChargeApplication>,
 }
 
 impl GroupAging {
@@ -1188,8 +2269,13 @@ pub struct AgingReport {
     pub unapplied_credit: i64,
     /// Net movements of the account (normal direction) as of the date.
     pub account_balance: i64,
-    /// Settlement links that were not honoured (applied FIFO instead).
+    /// Links and allocations that were not honoured.
     pub unmatched_links: Vec<UnmatchedLink>,
+    /// How the account's settlements were applied: the groups' applications
+    /// counted together, each settlement once per basis.
+    pub matching: MatchingSummary,
+    /// What the matching summaries count.
+    pub matching_scope: MatchingScope,
 }
 
 impl AgingReport {
@@ -1204,6 +2290,12 @@ impl AgingReport {
     pub fn net(&self) -> i64 {
         self.total_open - self.unapplied_credit
     }
+
+    fn applications(&self) -> impl Iterator<Item = &Application> {
+        self.groups
+            .iter()
+            .flat_map(|g| g.applications.iter().map(|a| &a.application))
+    }
 }
 
 /// Run the matching per group and bucket the open amounts.
@@ -1212,6 +2304,8 @@ impl AgingReport {
 /// targets are resolved by `links`; a link that resolves outside its own
 /// group but to a transaction of another group is reported as
 /// [`UnmatchedReason::OtherCounterparty`] (or [`UnmatchedReason::NotACharge`]).
+/// A payment link from any charge on the account to a settlement is reported
+/// on the settlement as [`UnmatchedReason::ReversedDirection`].
 ///
 /// # Errors
 ///
@@ -1225,10 +2319,14 @@ pub fn build_report(
 ) -> Result<AgingReport, CliError> {
     let mut by_group: BTreeMap<Option<String>, Vec<Movement>> = BTreeMap::new();
     let mut account_balance = Amount::ZERO;
+    let mut account_charges = HashSet::new();
     for (key, m) in grouped {
         account_balance = account_balance
             .checked_add(Amount::from(m.signed_amount()))
             .ok_or_else(aging_overflow)?;
+        if m.is_charge() {
+            account_charges.insert(m.transaction_id);
+        }
         by_group.entry(key).or_default().push(m);
     }
 
@@ -1239,7 +2337,9 @@ pub fn build_report(
     for (counterparty, movements) in &by_group {
         let result = match method {
             MatchMethod::Fifo => apply_fifo(movements),
-            MatchMethod::Specific => apply_specific_with(movements, links),
+            MatchMethod::Specific => {
+                apply_specific_in(movements, links, &|id| account_charges.contains(&id))
+            }
         };
         let items: Vec<AgedItem> = result
             .open_items
@@ -1262,6 +2362,8 @@ pub fn build_report(
             bucket_totals: g_totals,
             unapplied_credit: i64::try_from(result.unapplied_credit)
                 .map_err(|_| aging_overflow())?,
+            matching: result.matching,
+            applications: result.applications,
         });
     }
 
@@ -1273,7 +2375,7 @@ pub fn build_report(
     let total_open = bucket_totals.sum()?;
     let unapplied_credit = checked_sum(groups.iter().map(|g| g.unapplied_credit))?;
 
-    Ok(AgingReport {
+    let mut report = AgingReport {
         method,
         buckets,
         groups,
@@ -1283,7 +2385,11 @@ pub fn build_report(
         account_balance: i64::try_from(account_balance.minor_units())
             .map_err(|_| aging_overflow())?,
         unmatched_links,
-    })
+        matching: MatchingSummary::default(),
+        matching_scope: MatchingScope::AllSettlements,
+    };
+    report.matching = MatchingSummary::from_applications(report.applications());
+    Ok(report)
 }
 
 /// Re-classify `NotFound` links whose target sits in another group.
@@ -1405,6 +2511,9 @@ pub fn common_kind(accounts: &[db::AccountRow]) -> Result<AgingKind, CliError> {
 /// original age and the amount still open after settlements. Unapplied
 /// credit cannot be attributed to a charge and is dropped, as are groups
 /// left without items. `account_balance` and `unmatched_links` are kept.
+/// The matching summaries are recounted from the amounts applied to the
+/// items kept ([`MatchingScope::ShownItems`]), so every level's summary
+/// covers exactly its rows and the top level counts each settlement once.
 ///
 /// # Errors
 ///
@@ -1415,6 +2524,10 @@ pub fn restrict_to_charges(
 ) -> Result<(), CliError> {
     for g in &mut report.groups {
         g.items.retain(|a| keep(a.item.transaction_id));
+        let shown: HashSet<TransactionId> = g.items.iter().map(|a| a.item.transaction_id).collect();
+        g.applications.retain(|a| shown.contains(&a.charge));
+        g.matching =
+            MatchingSummary::from_applications(g.applications.iter().map(|a| &a.application));
         g.bucket_totals = bucket_ages(&report.buckets, &g.items)?;
         g.total_open = g.bucket_totals.sum()?;
         g.unapplied_credit = 0;
@@ -1426,6 +2539,8 @@ pub fn restrict_to_charges(
     }
     report.total_open = report.bucket_totals.sum()?;
     report.unapplied_credit = 0;
+    report.matching = MatchingSummary::from_applications(report.applications());
+    report.matching_scope = MatchingScope::ShownItems;
     Ok(())
 }
 
@@ -1445,6 +2560,9 @@ pub struct CombinedGroup {
     bucket_totals: BucketTotals,
     pub total_open: i64,
     pub unapplied_credit: i64,
+    /// How this counterparty's settlements were applied on every account,
+    /// each settlement counted once per basis.
+    pub matching: MatchingSummary,
 }
 
 impl CombinedGroup {
@@ -1472,6 +2590,11 @@ pub struct MultiAgingReport {
     pub account_balance: i64,
     /// Every account's unmatched links, ordered by settlement date then id.
     pub unmatched_links: Vec<UnmatchedLink>,
+    /// How the accounts' settlements were applied, each settlement counted
+    /// once per basis even when it was applied on several accounts.
+    pub matching: MatchingSummary,
+    /// What the matching summaries count.
+    pub matching_scope: MatchingScope,
 }
 
 impl MultiAgingReport {
@@ -1504,7 +2627,12 @@ pub fn combine(
     let mut bucket_totals = BucketTotals::default();
     let mut by_group: BTreeMap<Option<String>, CombinedGroup> = BTreeMap::new();
     let mut unmatched_links = Vec::new();
+    let mut group_applications: BTreeMap<Option<String>, Vec<Application>> = BTreeMap::new();
+    let mut matching_scope = MatchingScope::AllSettlements;
     for a in &accounts {
+        if a.report.matching_scope == MatchingScope::ShownItems {
+            matching_scope = MatchingScope::ShownItems;
+        }
         if a.report.buckets != buckets {
             return Err(CliError::Validation(
                 "cannot combine aging reports with different bucket ranges".to_string(),
@@ -1520,7 +2648,12 @@ pub fn combine(
                     bucket_totals: BucketTotals::default(),
                     total_open: 0,
                     unapplied_credit: 0,
+                    matching: MatchingSummary::default(),
                 });
+            group_applications
+                .entry(g.counterparty.clone())
+                .or_default()
+                .extend(g.applications.iter().map(|a| a.application));
             c.items.extend(
                 g.items
                     .iter()
@@ -1543,11 +2676,18 @@ pub fn combine(
         .map(|mut g| {
             g.items
                 .sort_by_key(|(_, a)| (a.item.date, a.item.transaction_id));
+            g.matching = group_applications
+                .get(&g.counterparty)
+                .map(MatchingSummary::from_applications)
+                .unwrap_or_default();
             g
         })
         .collect();
     unmatched_links.sort_by_key(|u| (u.settlement_date, u.settlement_transaction_id));
+    let matching =
+        MatchingSummary::from_applications(accounts.iter().flat_map(|a| a.report.applications()));
     Ok(MultiAgingReport {
+        matching_scope,
         kind,
         method,
         buckets,
@@ -1558,6 +2698,7 @@ pub fn combine(
         groups,
         accounts,
         unmatched_links,
+        matching,
     })
 }
 
@@ -1637,20 +2778,18 @@ pub(crate) fn find_link_target(
 ) -> Result<Option<ResolvedTarget>, CliError> {
     target.resolve_with(
         |reference| {
-            conn.query_row(
+            conn.prepare_cached(
                 "SELECT id FROM posted_transactions WHERE company_slug = ?1 AND reference = ?2",
-                params![company, reference],
-                |row| row.get(0),
-            )
+            )?
+            .query_row(params![company, reference], |row| row.get(0))
             .optional()
             .map_err(CliError::from)
         },
         |id| {
-            conn.query_row(
+            conn.prepare_cached(
                 "SELECT EXISTS(SELECT 1 FROM posted_transactions WHERE company_slug = ?1 AND id = ?2)",
-                params![company, id],
-                |row| row.get(0),
-            )
+            )?
+            .query_row(params![company, id], |row| row.get(0))
             .map_err(CliError::from)
         },
     )
@@ -1672,24 +2811,23 @@ impl LinkedTransaction {
         company: &str,
         id: TransactionId,
     ) -> Result<Option<Self>, CliError> {
-        conn.query_row(
+        conn.prepare_cached(
             "SELECT t.id, t.reference, t.date, t.currency, \
                 COALESCE(SUM(CASE WHEN e.direction = 'debit' THEN e.amount ELSE 0 END), 0) \
              FROM posted_transactions t \
              LEFT JOIN entries e ON e.transaction_id = t.id AND e.company_slug = t.company_slug \
              WHERE t.company_slug = ?1 AND t.id = ?2 \
              GROUP BY t.id",
-            params![company, id],
-            |row| {
-                let currency: Currency = row.get(3)?;
-                Ok(Self {
-                    transaction_id: row.get(0)?,
-                    reference: row.get(1)?,
-                    date: db::calendar_date::read(row, 2)?,
-                    amount: Money::from_minor(i128::from(row.get::<_, i64>(4)?), currency),
-                })
-            },
-        )
+        )?
+        .query_row(params![company, id], |row| {
+            let currency: Currency = row.get(3)?;
+            Ok(Self {
+                transaction_id: row.get(0)?,
+                reference: row.get(1)?,
+                date: db::calendar_date::read(row, 2)?,
+                amount: Money::from_minor(i128::from(row.get::<_, i64>(4)?), currency),
+            })
+        })
         .optional()
         .map_err(CliError::from)
     }
@@ -1758,18 +2896,49 @@ impl CompanyLinks {
         company: &str,
         specs: impl IntoIterator<Item = &'s LinkSpec>,
     ) -> Result<(), CliError> {
-        for target in specs.into_iter().flat_map(LinkSpec::targets) {
-            if self.targets.contains_key(target) {
+        self.add_targets(
+            conn,
+            company,
+            specs.into_iter().flat_map(LinkSpec::targets).cloned(),
+        )
+    }
+
+    /// Resolve every link target of `movements`, from either source.
+    ///
+    /// # Errors
+    ///
+    /// Returns database errors.
+    pub fn add_movements<'m>(
+        &mut self,
+        conn: ReadConn<'_>,
+        company: &str,
+        movements: impl IntoIterator<Item = &'m Movement>,
+    ) -> Result<(), CliError> {
+        self.add_targets(
+            conn,
+            company,
+            movements.into_iter().flat_map(Movement::link_targets),
+        )
+    }
+
+    fn add_targets(
+        &mut self,
+        conn: ReadConn<'_>,
+        company: &str,
+        targets: impl IntoIterator<Item = LinkTarget>,
+    ) -> Result<(), CliError> {
+        for target in targets {
+            if self.targets.contains_key(&target) {
                 continue;
             }
-            let resolved = find_link_target(conn, company, target)?;
+            let resolved = find_link_target(conn, company, &target)?;
             if let Some(r) = resolved
                 && !self.transactions.contains_key(&r.transaction_id)
                 && let Some(t) = LinkedTransaction::load(conn, company, r.transaction_id)?
             {
                 self.transactions.insert(r.transaction_id, t);
             }
-            self.targets.insert(target.clone(), resolved);
+            self.targets.insert(target, resolved);
         }
         Ok(())
     }
@@ -1962,7 +3131,10 @@ fn link_warnings(value: &Value, invalid: bool, targets: &[LinkNoteTarget]) -> Ve
                     "{DEFAULT_LINK_KEY} {link} matches no transaction yet; reports show \
                      not_found until a transaction with that reference is posted"
                 ),
-                LinkTarget::TransactionId(_) | LinkTarget::ExplicitId { .. } => format!(
+                LinkTarget::TransactionId(_)
+                | LinkTarget::ExplicitId { .. }
+                | LinkTarget::PaymentLink(_)
+                | LinkTarget::Allocation { .. } => format!(
                     "{DEFAULT_LINK_KEY} {link} names no transaction; reports show not_found"
                 ),
             });
@@ -1994,7 +3166,13 @@ fn link_warnings(value: &Value, invalid: bool, targets: &[LinkNoteTarget]) -> Ve
                     ));
                 }
             }
-            (_, LinkResolution::Reference | LinkResolution::ExplicitId) => {}
+            (
+                _,
+                LinkResolution::Reference
+                | LinkResolution::ExplicitId
+                | LinkResolution::PaymentLink
+                | LinkResolution::Allocation,
+            ) => {}
         }
     }
     warnings
@@ -2123,7 +3301,7 @@ impl LinkNote {
 fn classify_with_db(
     conn: ReadConn<'_>,
     company: &str,
-    account: &str,
+    (account, reversed): (&str, &HashSet<TransactionId>),
     scope: &AgingScope<'_>,
     unmatched: &mut [UnmatchedLink],
 ) -> Result<(), CliError> {
@@ -2134,6 +3312,10 @@ fn classify_with_db(
         let Some(id) = u.resolved.map(|r| r.transaction_id) else {
             continue;
         };
+        if reversed.contains(&id) {
+            u.reason = UnmatchedReason::ChargeReversed;
+            continue;
+        }
         let mut stmt = conn.prepare_cached(
             "SELECT DISTINCT e.account_code FROM entries e \
              JOIN posted_transactions t ON t.id = e.transaction_id \
@@ -2180,6 +3362,12 @@ struct AgingScope<'a> {
     group_by: Option<&'a str>,
     parties: Option<&'a db::counterparties::LinkedParties>,
     link_key: Option<&'a str>,
+    /// Typed payment links (empty with the FIFO method).
+    payment_links: &'a PaymentLinks,
+    /// Document allocations (empty with the FIFO method).
+    allocations: &'a Allocations,
+    /// Reversal pairs, which cancel out under either method.
+    reversals: &'a Reversals,
     filters: &'a [MetadataFilter],
     /// Codes of every selected account.
     selected: &'a [String],
@@ -2194,9 +3382,12 @@ fn age_account(
     links: &mut CompanyLinks,
 ) -> Result<AccountAging, CliError> {
     let rows = load_account_transactions(conn, company, &account.code, scope)?;
+    let reversed = scope
+        .reversals
+        .cancelled(&rows.iter().map(|r| r.id).collect());
     let mut keep = HashSet::new();
     let mut grouped = Vec::with_capacity(rows.len());
-    for r in rows {
+    for r in rows.into_iter().filter(|r| !reversed.contains(&r.id)) {
         let date = r.date;
         if r.matches_filter {
             keep.insert(r.id);
@@ -2226,11 +3417,13 @@ fn age_account(
                     .kind
                     .charge_amount(r.debit_total.into(), r.credit_total.into())?,
                 links,
-            )?,
+            )?
+            .with_payment_links(scope.payment_links)
+            .with_allocations(scope.allocations),
         ));
     }
 
-    links.add(conn, company, grouped.iter().filter_map(|(_, m)| m.links()))?;
+    links.add_movements(conn, company, grouped.iter().map(|(_, m)| m))?;
     let mut report = build_report(
         grouped,
         scope.as_of,
@@ -2244,7 +3437,7 @@ fn age_account(
     classify_with_db(
         conn,
         company,
-        &account.code,
+        (&account.code, &reversed),
         scope,
         &mut report.unmatched_links,
     )?;
@@ -2585,6 +3778,14 @@ impl AgingRequest {
             .then(|| db::counterparties::linked_party_labels(company, as_of, currency))
             .transpose()?;
         let method = self.projection.matching.method();
+        let (payment_links, allocations) = match method {
+            MatchMethod::Specific => (
+                PaymentLinks::load(reader, slug, Some(as_of))?,
+                Allocations::load(reader, slug, as_of)?,
+            ),
+            MatchMethod::Fifo => (PaymentLinks::default(), Allocations::default()),
+        };
+        let reversals = Reversals::load(reader, slug)?;
         let scope = AgingScope {
             kind,
             as_of,
@@ -2594,6 +3795,9 @@ impl AgingRequest {
             group_by: self.projection.grouping.key(),
             parties: parties.as_ref(),
             link_key: self.projection.matching.link_key(),
+            payment_links: &payment_links,
+            allocations: &allocations,
+            reversals: &reversals,
             filters: &self.projection.filters,
             selected: &selected,
         };
@@ -2697,6 +3901,7 @@ struct SummaryRow<'a> {
     bucket_totals: &'a BucketTotals,
     total_open: i64,
     unapplied_credit: i64,
+    matching: MatchingSummary,
     /// `(account code, item)` for leaf rows; empty for subtotals.
     items: Vec<(&'a str, &'a AgedItem)>,
 }
@@ -2715,6 +3920,7 @@ fn account_row(a: &AccountAging, with_items: bool) -> SummaryRow<'_> {
         bucket_totals: &a.report.bucket_totals,
         total_open: a.report.total_open,
         unapplied_credit: a.report.unapplied_credit,
+        matching: a.report.matching,
         items: if with_items {
             a.report
                 .groups
@@ -2749,6 +3955,7 @@ fn summary_rows<'a>(r: &'a MultiAgingReport, ctx: &RenderContext<'_>) -> Vec<Sum
             bucket_totals: &g.bucket_totals,
             total_open: g.total_open,
             unapplied_credit: g.unapplied_credit,
+            matching: g.matching,
             items: g.items.iter().map(|(c, i)| (c.as_str(), i)).collect(),
         }));
         if multi {
@@ -2764,6 +3971,7 @@ fn summary_rows<'a>(r: &'a MultiAgingReport, ctx: &RenderContext<'_>) -> Vec<Sum
                     bucket_totals: &g.bucket_totals,
                     total_open: g.total_open,
                     unapplied_credit: g.unapplied_credit,
+                    matching: g.matching,
                     items: g
                         .items
                         .iter()
@@ -2783,6 +3991,7 @@ fn summary_rows<'a>(r: &'a MultiAgingReport, ctx: &RenderContext<'_>) -> Vec<Sum
         bucket_totals: &r.bucket_totals,
         total_open: r.total_open,
         unapplied_credit: r.unapplied_credit,
+        matching: r.matching,
         items: Vec::new(),
     });
     rows
@@ -2809,16 +4018,22 @@ struct RenderContext<'a> {
 /// Note printed with the table explaining the aging basis.
 fn basis_note(method: MatchMethod, link_key: Option<&str>) -> String {
     let matching = match method {
-        MatchMethod::Fifo => "settlements are applied FIFO to the oldest open charges".to_string(),
+        MatchMethod::Fifo => {
+            "settlements are applied FIFO to the oldest open charges; document allocations and \
+             links are ignored"
+                .to_string()
+        }
         MatchMethod::Specific => format!(
-            "settlements linked via metadata key `{}` are applied to that charge first, \
-             the rest FIFO to the oldest open charges",
+            "document allocations apply their exact amounts to the allocated invoice or bill; \
+             the rest of a settlement linked to a charge (payment links, or metadata key `{}`) \
+             is applied to that charge next, and anything left FIFO to the oldest open charges",
             link_key.unwrap_or(DEFAULT_LINK_KEY)
         ),
     };
     format!(
-        "Ages are measured from transaction dates; {matching} (the ledger has no invoice or \
-         due-date model). Transactions dated after the as-of date are ignored."
+        "Ages are measured from transaction dates, not due dates; {matching}. Transactions \
+         dated after the as-of date are ignored, and a reversed transaction and its reversal \
+         (txn reverse) cancel out."
     )
 }
 
@@ -2839,17 +4054,115 @@ fn describe_unmatched(u: &UnmatchedLink, r: &MultiAgingReport, ctx: &RenderConte
         .map_or_else(String::new, |r| {
             format!("resolved to {}, but ", r.describe())
         });
+    let shown = u
+        .link
+        .as_str()
+        .map_or_else(|| u.link.to_string(), str::to_string);
+    let link = match (u.source(), u.reason) {
+        (LinkSource::PaymentLink, UnmatchedReason::ReversedDirection) => {
+            format!("payment link from charge {shown} to this settlement")
+        }
+        (LinkSource::PaymentLink, _) => format!("payment link to {shown}"),
+        (LinkSource::Allocation, _) => {
+            let amount = u.allocation.as_ref().map_or_else(String::new, |a| {
+                format!(" of {}", format_minor_grouped(a.amount, ctx.currency))
+            });
+            format!("allocation{amount} to document {shown}")
+        }
+        (LinkSource::Metadata, _) => format!(
+            "link {}={}",
+            ctx.link_key.unwrap_or(DEFAULT_LINK_KEY),
+            u.link
+        ),
+    };
+    let fix = match (u.reason, u.target.as_ref()) {
+        (UnmatchedReason::ReversedDirection, Some(LinkTarget::PaymentLink(charge))) => format!(
+            " (undo that link and record txn link {} {charge} --kind payment: the source is \
+             the payment, the target the charge)",
+            u.settlement_transaction_id.get()
+        ),
+        _ => String::new(),
+    };
     format!(
-        "settlement txn {} ({account}{}{who}, {}): link {}={} ignored -- {resolved}{}; applied FIFO",
+        "settlement txn {} ({account}{}{who}, {}): {link} ignored -- {resolved}{}{fix}; {}",
         u.settlement_transaction_id.get(),
         u.settlement_date.format("%Y-%m-%d"),
         format_minor_grouped(u.settlement_amount, ctx.currency),
-        ctx.link_key.unwrap_or(DEFAULT_LINK_KEY),
-        u.link,
         u.reason.describe(),
+        u.fallback.describe(),
     )
 }
 
+/// `n settlement(s) (amount)` for the matching summary.
+fn describe_tally(tally: MatchTally, currency: Currency) -> String {
+    format!(
+        "{} settlement{} ({})",
+        tally.settlements,
+        if tally.settlements == 1 { "" } else { "s" },
+        format_minor_grouped(tally.amount, currency),
+    )
+}
+
+/// How a report's matching summary is labelled and explained.
+#[derive(Debug, Clone, Copy)]
+struct MatchingView<'a> {
+    method: MatchMethod,
+    /// The metadata link key in use.
+    link_key: Option<&'a str>,
+    scope: MatchingScope,
+    currency: Currency,
+}
+
+/// The matching summary line, and a note when any amount was applied FIFO.
+fn matching_lines(m: MatchingSummary, view: MatchingView<'_>) -> Vec<String> {
+    let scope = match view.scope {
+        MatchingScope::AllSettlements => "",
+        MatchingScope::ShownItems => " (amounts applied to the items shown)",
+    };
+    let mut lines = vec![format!(
+        "Matching{scope}: {} applied by document allocation; {} applied by link; {} applied \
+         oldest-first (FIFO).",
+        describe_tally(m.allocated, view.currency),
+        describe_tally(m.linked, view.currency),
+        describe_tally(m.fifo, view.currency),
+    )];
+    if m.fifo.amount > 0 {
+        let why = match view.method {
+            MatchMethod::Fifo => "--method fifo ignores document allocations and links",
+            MatchMethod::Specific => "no allocation or usable link said which charge it paid",
+        };
+        lines.push(format!(
+            "Note: {} was applied to the oldest open charges because {why}, so the ages of \
+             the charges left open assume oldest-first payment. Allocate payments to typed \
+             invoices and bills (document allocate), or link them to journal charges (txn link \
+             PAYMENT CHARGE --kind payment, or {} metadata), to age them exactly.",
+            format_minor_grouped(m.fifo.amount, view.currency),
+            view.link_key.unwrap_or(DEFAULT_LINK_KEY),
+        ));
+    }
+    lines
+}
+
+/// One line per settlement amount applied to an open charge (`--detail`).
+fn describe_applications(applied: &[Application], currency: Currency) -> String {
+    applied
+        .iter()
+        .map(|a| {
+            format!(
+                "txn {} {} {} {}",
+                a.settlement_transaction_id,
+                a.settlement_date.format("%Y-%m-%d"),
+                format_minor_grouped(a.amount, currency),
+                match a.by {
+                    AppliedBy::Allocation => "by allocation",
+                    AppliedBy::Link => "by link",
+                    AppliedBy::Fifo => "FIFO",
+                },
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
 fn group_label(g: &GroupAging) -> &str {
     g.counterparty.as_deref().unwrap_or(ALL_LABEL)
 }
@@ -3020,6 +4333,7 @@ fn render_detail(
                 "Bucket",
                 "Original",
                 "Open",
+                "Settlements applied",
             ]);
             table.set_header(
                 header
@@ -3041,6 +4355,7 @@ fn render_detail(
                     Cell::new(&r.buckets.classify(a.age_days).label),
                     right(format_minor_grouped(a.item.original, currency)),
                     right(format_minor_grouped(a.item.open, currency)),
+                    Cell::new(describe_applications(&a.item.applied, currency)),
                 ]);
                 table.add_row(cells);
             }
@@ -3109,6 +4424,15 @@ fn footer(r: &MultiAgingReport, ctx: &RenderContext<'_>, use_color: bool) -> Vec
         ));
     }
     lines.push(styled(&basis_note(r.method, ctx.link_key), dim, use_color));
+    lines.extend(matching_lines(
+        r.matching,
+        MatchingView {
+            method: r.method,
+            link_key: ctx.link_key,
+            scope: r.matching_scope,
+            currency,
+        },
+    ));
     let net_credit = r
         .accounts
         .iter()
@@ -3140,11 +4464,7 @@ fn render_table(r: &MultiAgingReport, ctx: &RenderContext<'_>, use_color: bool) 
 
     if !r.unmatched_links.is_empty() {
         lines.push(String::new());
-        lines.push(styled(
-            "Unmatched links (settled FIFO instead):",
-            bold,
-            use_color,
-        ));
+        lines.push(styled("Unmatched links (not honoured):", bold, use_color));
         for u in &r.unmatched_links {
             lines.push(format!("  {}", describe_unmatched(u, r, ctx)));
         }
@@ -3174,6 +4494,81 @@ struct OpenItemJson<'a> {
     original_amount: MoneyField,
     #[serde(flatten)]
     open_amount: MoneyField,
+    /// The settlement amounts applied to this charge, in order.
+    applied: Vec<ApplicationJson>,
+}
+
+#[derive(Serialize)]
+struct ApplicationJson {
+    settlement_transaction_id: TransactionId,
+    settlement_date: String,
+    #[serde(flatten)]
+    amount: MoneyField,
+    by: AppliedBy,
+}
+
+#[derive(Serialize)]
+struct TallyJson {
+    settlements: usize,
+    #[serde(flatten)]
+    amount: MoneyField,
+}
+
+/// How settlements were applied: by document allocation, by link, or
+/// oldest-first (FIFO).
+#[derive(Serialize)]
+struct MatchingJson {
+    /// What the tallies count: `all_settlements`, or `shown_items` under
+    /// `--filter-metadata`.
+    scope: MatchingScope,
+    allocated: TallyJson,
+    linked: TallyJson,
+    fifo: TallyJson,
+}
+
+impl MatchingJson {
+    fn new(m: MatchingSummary, scope: MatchingScope, currency: Currency) -> Self {
+        let tally = |t: MatchTally| TallyJson {
+            settlements: t.settlements,
+            amount: MoneyField::new("amount", Money::from_minor(t.amount, currency)),
+        };
+        Self {
+            scope,
+            allocated: tally(m.allocated),
+            linked: tally(m.linked),
+            fifo: tally(m.fifo),
+        }
+    }
+}
+
+/// The allocation an unmatched entry is about.
+#[derive(Serialize)]
+struct AllocationJson<'a> {
+    id: &'a str,
+    document_id: &'a str,
+    document_number: &'a str,
+    charge_transaction_id: TransactionId,
+    #[serde(flatten)]
+    amount: MoneyField,
+    /// `active`, `after_as_of` or `reversed` at the as-of date.
+    status: &'static str,
+}
+
+impl<'a> AllocationJson<'a> {
+    fn new(a: &'a Allocation, currency: Currency) -> Self {
+        Self {
+            id: &a.id,
+            document_id: &a.document_id,
+            document_number: &a.document,
+            charge_transaction_id: a.charge,
+            amount: money_field("amount", a.amount, currency),
+            status: match a.status {
+                AllocationStatus::Active => "active",
+                AllocationStatus::AfterAsOf => "after_as_of",
+                AllocationStatus::Reversed => "reversed",
+            },
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -3181,6 +4576,7 @@ struct GroupJson<'a> {
     counterparty: Option<&'a str>,
     #[serde(flatten)]
     totals: TotalsJson<'a>,
+    matching: MatchingJson,
     open_items: Vec<OpenItemJson<'a>>,
 }
 
@@ -3204,11 +4600,17 @@ struct UnmatchedLinkJson<'a> {
     #[serde(flatten)]
     settlement_amount: MoneyField,
     counterparty: Option<&'a str>,
+    /// `allocation`, `payment_link` or `metadata`.
+    source: LinkSource,
     link: &'a Value,
     /// The transaction the link resolved to (`null` when it names none).
     resolved: Option<ResolvedLink>,
     reason: UnmatchedReason,
-    fallback: &'static str,
+    /// What the settlement was applied by instead: `allocation`,
+    /// `payment_link`, `metadata` or `fifo`.
+    fallback: Fallback,
+    /// The allocation, for `source: allocation` (`null` otherwise).
+    allocation: Option<AllocationJson<'a>>,
 }
 
 #[derive(Serialize)]
@@ -3218,6 +4620,7 @@ struct AccountAgingJson<'a> {
     r#type: &'a str,
     groups: Vec<GroupJson<'a>>,
     totals: TotalsJson<'a>,
+    matching: MatchingJson,
     #[serde(flatten)]
     account_balance: MoneyField,
     unmatched_links: Vec<UnmatchedLinkJson<'a>>,
@@ -3235,6 +4638,8 @@ struct AgingJson<'a> {
     method: MatchMethod,
     link_key: Option<&'a str>,
     basis: &'static str,
+    /// How every settlement was applied (before any metadata filter).
+    matching: MatchingJson,
     buckets: Vec<&'a Bucket>,
     accounts: Vec<AccountAgingJson<'a>>,
     groups: Vec<GroupJson<'a>>,
@@ -3278,6 +4683,17 @@ fn item_json<'a>(
         bucket: &buckets.classify(a.age_days).label,
         original_amount: money_field("original_amount", a.item.original, currency),
         open_amount: money_field("open_amount", a.item.open, currency),
+        applied: a
+            .item
+            .applied
+            .iter()
+            .map(|p| ApplicationJson {
+                settlement_transaction_id: p.settlement_transaction_id,
+                settlement_date: p.settlement_date.format("%Y-%m-%d").to_string(),
+                amount: money_field("amount", p.amount, currency),
+                by: p.by,
+            })
+            .collect(),
     }
 }
 
@@ -3311,10 +4727,15 @@ fn unmatched_json<'a>(
             settlement_date: u.settlement_date.format("%Y-%m-%d").to_string(),
             settlement_amount: money_field("settlement_amount", u.settlement_amount, currency),
             counterparty: u.counterparty.as_deref(),
+            source: u.source(),
             link: &u.link,
             resolved: u.resolved.and_then(|r| resolved.describe(r)),
             reason: u.reason,
-            fallback: "fifo",
+            fallback: u.fallback,
+            allocation: u
+                .allocation
+                .as_ref()
+                .map(|a| AllocationJson::new(a, currency)),
         })
         .collect()
 }
@@ -3343,6 +4764,7 @@ fn account_json<'a>(
                     g.unapplied_credit,
                     currency,
                 ),
+                matching: MatchingJson::new(g.matching, r.matching_scope, currency),
                 open_items: g
                     .items
                     .iter()
@@ -3357,6 +4779,7 @@ fn account_json<'a>(
             r.unapplied_credit,
             currency,
         ),
+        matching: MatchingJson::new(r.matching, r.matching_scope, currency),
         account_balance: money_field("account_balance", r.account_balance, currency),
         unmatched_links: unmatched_json(&r.unmatched_links, links, currency),
     }
@@ -3380,6 +4803,7 @@ fn aging_json<'a>(r: &'a MultiAgingReport, ctx: &'a RenderContext<'_>) -> AgingJ
                 g.unapplied_credit,
                 currency,
             ),
+            matching: MatchingJson::new(g.matching, r.matching_scope, currency),
             open_items: g
                 .items
                 .iter()
@@ -3399,6 +4823,7 @@ fn aging_json<'a>(r: &'a MultiAgingReport, ctx: &'a RenderContext<'_>) -> AgingJ
         method: r.method,
         link_key: ctx.link_key,
         basis: r.method.basis(),
+        matching: MatchingJson::new(r.matching, r.matching_scope, currency),
         buckets: b.iter().collect(),
         accounts: r
             .accounts
@@ -3442,15 +4867,55 @@ const ITEM_COLUMNS: [&str; 8] = [
     "open_amount",
 ];
 
+/// Matching summary columns of the CSV, after `net`.
+const MATCHING_COLUMNS: [&str; 6] = [
+    "allocated_settlements",
+    "allocated_amount",
+    "linked_settlements",
+    "linked_amount",
+    "fifo_settlements",
+    "fifo_amount",
+];
+
+fn matching_cells(m: MatchingSummary) -> [String; 6] {
+    [
+        m.allocated.settlements.to_string(),
+        m.allocated.amount.to_string(),
+        m.linked.settlements.to_string(),
+        m.linked.amount.to_string(),
+        m.fifo.settlements.to_string(),
+        m.fifo.amount.to_string(),
+    ]
+}
+
+/// `txn:amount:by` per application (`by` is `allocation`, `link` or
+/// `fifo`), `;`-separated (the detail `applied` cell).
+fn applied_cell(applied: &[Application]) -> String {
+    applied
+        .iter()
+        .map(|a| {
+            format!(
+                "{}:{}:{}",
+                a.settlement_transaction_id,
+                a.amount,
+                a.by.code()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
 /// CSV output. Amounts are in minor units; `net` is negative for a net credit.
 ///
 /// Columns: `row_type, account, counterparty`, (with `--detail`) the
-/// [`ITEM_COLUMNS`], then `<buckets...>, total_open, unapplied_credit, net`.
+/// [`ITEM_COLUMNS`], then `<buckets...>, total_open, unapplied_credit, net`,
+/// the [`MATCHING_COLUMNS`] and (with `--detail`) `applied`.
 /// Rows follow the summary order (see [`summary_rows`]): `row_type` is
 /// `counterparty`, `account` (an account's only row when ungrouped, else its
 /// subtotal; subtotals appear only with several accounts) or `total`. With
 /// `--detail`, `item` rows (one per open charge, its open amount in its
-/// bucket column) precede the row that totals them.
+/// bucket column, the settlements applied to it in the matching columns and
+/// `applied`) precede the row that totals them.
 fn render_csv(r: &MultiAgingReport, ctx: &RenderContext<'_>) -> Result<String, CliError> {
     let mut wtr = csv::Writer::from_writer(Vec::new());
     let item_cols = if ctx.detail { ITEM_COLUMNS.len() } else { 0 };
@@ -3461,6 +4926,10 @@ fn render_csv(r: &MultiAgingReport, ctx: &RenderContext<'_>) -> Result<String, C
     }
     header.extend(r.buckets.iter().map(|b| b.label.as_str()));
     header.extend(["total_open", "unapplied_credit", "net"]);
+    header.extend(MATCHING_COLUMNS);
+    if ctx.detail {
+        header.push("applied");
+    }
     wtr.write_record(&header).map_err(|e| csv_error(&e))?;
 
     let leaf = if ctx.group_by.is_some() {
@@ -3493,6 +4962,10 @@ fn render_csv(r: &MultiAgingReport, ctx: &RenderContext<'_>) -> Result<String, C
                     }
                 }));
                 rec.extend([a.item.open.to_string(), String::new(), String::new()]);
+                rec.extend(matching_cells(MatchingSummary::from_applications(
+                    &a.item.applied,
+                )));
+                rec.push(applied_cell(&a.item.applied));
                 wtr.write_record(&rec).map_err(|e| csv_error(&e))?;
             }
         }
@@ -3510,6 +4983,10 @@ fn render_csv(r: &MultiAgingReport, ctx: &RenderContext<'_>) -> Result<String, C
         rec.push(row.total_open.to_string());
         rec.push(row.unapplied_credit.to_string());
         rec.push(row.net().to_string());
+        rec.extend(matching_cells(row.matching));
+        if ctx.detail {
+            rec.push(String::new());
+        }
         wtr.write_record(&rec).map_err(|e| csv_error(&e))?;
     }
     csv_finish(wtr)
@@ -4843,5 +6320,967 @@ mod tests {
         assert_eq!(r.groups[1].counterparty.as_deref(), Some("B"));
         assert_eq!(r.groups[1].items[0].0, "1110");
         Ok(())
+    }
+
+    // -----------------------------------------------------------------
+    // Issue #386: specific by default, payment links, matching summary.
+    // -----------------------------------------------------------------
+
+    fn id(n: i64) -> TransactionId {
+        crate::db::ids::fixture_id(n).unwrap_or_else(|e| panic!("fixture id {n}: {e}"))
+    }
+
+    /// A settlement with the given typed payment links (and metadata link).
+    fn paid(
+        settlement: i64,
+        date: &str,
+        amount: i128,
+        charges: &[i64],
+        metadata: LinkSpec,
+    ) -> Result<Movement, CliError> {
+        let links: PaymentLinks = charges.iter().map(|&c| (id(settlement), id(c))).collect();
+        Ok(movement_with_links(settlement, date, amount, metadata)?.with_payment_links(&links))
+    }
+
+    /// An allocation of `amount` to document `INV-<charge>` (issue posting
+    /// `charge`).
+    fn alloc(charge: i64, amount: i64, status: AllocationStatus) -> Allocation {
+        Allocation {
+            id: format!("alloc-{charge}-{amount}"),
+            document_id: format!("doc-{charge}"),
+            document: format!("INV-{charge}"),
+            charge: id(charge),
+            amount,
+            status,
+        }
+    }
+
+    fn active(charge: i64, amount: i64) -> Allocation {
+        alloc(charge, amount, AllocationStatus::Active)
+    }
+
+    fn allocated(m: Movement, allocations: Vec<Allocation>) -> Movement {
+        let settlement = m.transaction_id;
+        let all: Allocations = allocations.into_iter().map(|a| (settlement, a)).collect();
+        m.with_allocations(&all)
+    }
+
+    fn applied_of(item: &OpenItem) -> Vec<(i64, i64, AppliedBy)> {
+        item.applied
+            .iter()
+            .map(|a| (a.settlement_transaction_id.get(), a.amount, a.by))
+            .collect()
+    }
+
+    fn reasons_of(r: &MatchResult) -> Vec<(i64, UnmatchedReason, LinkSource)> {
+        r.unmatched_links
+            .iter()
+            .map(|u| (u.settlement_transaction_id.get(), u.reason, u.source()))
+            .collect()
+    }
+
+    fn fallbacks_of(r: &MatchResult) -> Vec<Fallback> {
+        r.unmatched_links.iter().map(|u| u.fallback).collect()
+    }
+
+    fn tally(settlements: usize, amount: i128) -> MatchTally {
+        MatchTally {
+            settlements,
+            amount,
+        }
+    }
+
+    #[test]
+    fn specific_is_the_default_method() {
+        assert_eq!(MatchMethod::default(), MatchMethod::Specific);
+    }
+
+    #[test]
+    fn unlinked_books_age_identically_under_both_methods() -> Result<(), CliError> {
+        let movements = vec![
+            mv(1, "2026-01-01", 400)?,
+            mv(2, "2026-02-01", -150)?,
+            mv(3, "2026-02-01", 300)?,
+            mv(4, "2026-03-01", -900)?,
+            mv(5, "2026-03-05", 200)?,
+            mv(6, "2026-03-06", 0)?,
+            mv(7, "2026-04-01", 500)?,
+            mv(8, "2026-04-02", -100)?,
+        ];
+        assert_eq!(apply_specific(&movements), apply_fifo(&movements));
+        Ok(())
+    }
+
+    #[test]
+    fn applications_record_link_and_fifo_including_consumed_credit() -> Result<(), CliError> {
+        let r = apply_specific(&[
+            mv(1, "2026-01-01", 400)?,
+            mv(2, "2026-02-01", 300)?,
+            // All 150 by link to R2.
+            linked(3, "2026-02-10", -150, vec![by_ref("R2")])?,
+            // Unlinked: 400 to R1, 150 to R2, 50 left as credit.
+            mv(4, "2026-02-20", -600)?,
+            // A later charge consumes the credit oldest first.
+            mv(5, "2026-03-01", 80)?,
+        ]);
+        assert_eq!(open_of(&r), vec![(5, 30)]);
+        assert_eq!(applied_of(&r.open_items[0]), vec![(4, 50, AppliedBy::Fifo)]);
+        assert_eq!(r.unapplied_credit, 0);
+        assert_eq!(
+            r.matching,
+            MatchingSummary {
+                allocated: MatchTally::default(),
+                linked: tally(1, 150),
+                fifo: tally(1, 600),
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_split_settlement_counts_in_both_tallies() -> Result<(), CliError> {
+        let r = apply_specific(&[
+            mv(1, "2026-01-01", 400)?,
+            mv(2, "2026-02-01", 100)?,
+            // 100 by link to R2, the 50 excess oldest-first to R1.
+            linked(3, "2026-02-10", -150, vec![by_ref("R2")])?,
+        ]);
+        assert_eq!(open_of(&r), vec![(1, 350)]);
+        assert_eq!(applied_of(&r.open_items[0]), vec![(3, 50, AppliedBy::Fifo)]);
+        assert_eq!(r.matching.linked, tally(1, 100));
+        assert_eq!(r.matching.fifo, tally(1, 50));
+        Ok(())
+    }
+
+    #[test]
+    fn fifo_method_ignores_links_and_allocations() -> Result<(), CliError> {
+        let r = apply_fifo(&[
+            mv(1, "2026-01-01", 400)?,
+            mv(2, "2026-01-05", 100)?,
+            linked(3, "2026-02-10", -150, vec![by_ref("R2")])?,
+            allocated(mv(4, "2026-02-11", -100)?, vec![active(2, 100)]),
+        ]);
+        assert_eq!(open_of(&r), vec![(1, 150), (2, 100)]);
+        assert_eq!(
+            applied_of(&r.open_items[0]),
+            vec![(3, 150, AppliedBy::Fifo), (4, 100, AppliedBy::Fifo)]
+        );
+        assert_eq!(r.matching.allocated, MatchTally::default());
+        assert_eq!(r.matching.linked, MatchTally::default());
+        assert_eq!(r.matching.fifo, tally(2, 250));
+        assert_eq!(r.unmatched_links, Vec::new());
+        Ok(())
+    }
+
+    #[test]
+    fn payment_links_are_specific_links() -> Result<(), CliError> {
+        let r = apply_specific(&[
+            mv(1, "2026-01-01", 400)?,
+            mv(2, "2026-02-01", 300)?,
+            paid(3, "2026-02-10", -100, &[2], LinkSpec::None)?,
+        ]);
+        assert_eq!(open_of(&r), vec![(1, 400), (2, 200)]);
+        assert_eq!(
+            applied_of(&r.open_items[1]),
+            vec![(3, 100, AppliedBy::Link)]
+        );
+        assert_eq!(r.unmatched_links, Vec::new());
+        assert_eq!(r.matching.linked.amount, 100);
+        Ok(())
+    }
+
+    #[test]
+    fn agreeing_metadata_and_payment_links_report_nothing() -> Result<(), CliError> {
+        let r = apply_specific(&[
+            mv(1, "2026-01-01", 400)?,
+            mv(2, "2026-02-01", 300)?,
+            paid(
+                3,
+                "2026-02-10",
+                -100,
+                &[2],
+                LinkSpec::Targets(vec![by_ref("R2")]),
+            )?,
+        ]);
+        assert_eq!(open_of(&r), vec![(1, 400), (2, 200)]);
+        assert_eq!(r.unmatched_links, Vec::new());
+        Ok(())
+    }
+
+    #[test]
+    fn metadata_disagrees_only_with_an_applied_payment_link() -> Result<(), CliError> {
+        let r = apply_specific(&[
+            mv(1, "2026-01-01", 400)?,
+            mv(2, "2026-02-01", 300)?,
+            paid(
+                3,
+                "2026-02-10",
+                -100,
+                &[2],
+                LinkSpec::Targets(vec![by_ref("R1")]),
+            )?,
+            // Invalid metadata next to an applied payment link is invalid.
+            paid(
+                4,
+                "2026-02-11",
+                -50,
+                &[2],
+                LinkSpec::Invalid(Value::Bool(true)),
+            )?,
+        ]);
+        assert_eq!(open_of(&r), vec![(1, 400), (2, 150)]);
+        assert_eq!(
+            reasons_of(&r),
+            vec![
+                (
+                    3,
+                    UnmatchedReason::DisagreesWithPaymentLink,
+                    LinkSource::Metadata
+                ),
+                (4, UnmatchedReason::Invalid, LinkSource::Metadata),
+            ]
+        );
+        assert_eq!(r.unmatched_links[0].link, Value::String("R1".into()));
+        assert_eq!(
+            fallbacks_of(&r),
+            vec![Fallback::PaymentLink, Fallback::PaymentLink]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_broken_payment_link_falls_back_to_a_valid_metadata_link() -> Result<(), CliError> {
+        let r = apply_specific(&[
+            mv(1, "2026-01-01", 400)?,
+            mv(2, "2026-01-05", 300)?,
+            mv(3, "2026-03-01", 200)?,
+            // The payment link names a later charge; the metadata link R2 is
+            // valid, so it applies and nothing disagrees.
+            paid(
+                4,
+                "2026-02-10",
+                -100,
+                &[3],
+                LinkSpec::Targets(vec![by_ref("R2")]),
+            )?,
+        ]);
+        assert_eq!(open_of(&r), vec![(1, 400), (2, 200), (3, 200)]);
+        assert_eq!(
+            applied_of(&r.open_items[1]),
+            vec![(4, 100, AppliedBy::Link)]
+        );
+        assert_eq!(
+            reasons_of(&r),
+            vec![(
+                4,
+                UnmatchedReason::ChargeAfterSettlement,
+                LinkSource::PaymentLink
+            )]
+        );
+        assert_eq!(fallbacks_of(&r), vec![Fallback::Metadata]);
+        Ok(())
+    }
+
+    #[test]
+    fn valid_payment_links_apply_and_each_broken_one_is_reported() -> Result<(), CliError> {
+        let r = apply_specific(&[
+            mv(1, "2026-01-01", 400)?,
+            mv(2, "2026-01-05", 300)?,
+            mv(3, "2026-03-01", 200)?,
+            // Valid to 2; later charge 3 and missing 99 are broken. The
+            // metadata names exactly the charges applied, so it agrees.
+            paid(
+                4,
+                "2026-02-10",
+                -100,
+                &[3, 2, 99],
+                LinkSpec::Targets(vec![by_ref("R2")]),
+            )?,
+        ]);
+        assert_eq!(open_of(&r), vec![(1, 400), (2, 200), (3, 200)]);
+        assert_eq!(
+            reasons_of(&r),
+            vec![
+                (
+                    4,
+                    UnmatchedReason::ChargeAfterSettlement,
+                    LinkSource::PaymentLink
+                ),
+                (4, UnmatchedReason::NotFound, LinkSource::PaymentLink),
+            ]
+        );
+        assert_eq!(
+            fallbacks_of(&r),
+            vec![Fallback::PaymentLink, Fallback::PaymentLink]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn broken_payment_links_get_the_metadata_reasons() -> Result<(), CliError> {
+        let r = apply_specific(&[
+            mv(1, "2026-01-01", 400)?,
+            mv(2, "2026-03-01", 300)?,
+            mv(3, "2026-01-15", -10)?,
+            // To a later charge, to a settlement, and to nothing.
+            paid(4, "2026-02-10", -100, &[2, 3, 99], LinkSpec::None)?,
+        ]);
+        assert_eq!(
+            reasons_of(&r),
+            vec![
+                (
+                    4,
+                    UnmatchedReason::ChargeAfterSettlement,
+                    LinkSource::PaymentLink
+                ),
+                (4, UnmatchedReason::NotACharge, LinkSource::PaymentLink),
+                (4, UnmatchedReason::NotFound, LinkSource::PaymentLink),
+            ]
+        );
+        let resolved = r.unmatched_links[0].resolved.map(|t| t.resolution);
+        assert_eq!(resolved, Some(LinkResolution::PaymentLink));
+        assert_eq!(r.unmatched_links[0].link, Value::String("txn:2".into()));
+        assert_eq!(fallbacks_of(&r), vec![Fallback::Fifo; 3]);
+        // The payment fell back to FIFO.
+        assert_eq!(open_of(&r), vec![(1, 290), (2, 300)]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_reversed_payment_link_is_reported_on_the_settlement_and_ignored() -> Result<(), CliError> {
+        // Recorded as `txn link 2 3 --kind payment`: source = the charge,
+        // target = the payment.
+        let reversed: PaymentLinks = [(id(2), id(3))].into_iter().collect();
+        let r = apply_specific(&[
+            mv(1, "2026-01-01", 400)?,
+            mv(2, "2026-01-05", 300)?.with_payment_links(&reversed),
+            mv(3, "2026-02-10", -100)?.with_payment_links(&reversed),
+        ]);
+        // Applied FIFO to the oldest charge, not by link.
+        assert_eq!(open_of(&r), vec![(1, 300), (2, 300)]);
+        assert_eq!(
+            reasons_of(&r),
+            vec![(
+                3,
+                UnmatchedReason::ReversedDirection,
+                LinkSource::PaymentLink
+            )]
+        );
+        assert_eq!(r.unmatched_links[0].link, Value::String("txn:2".into()));
+        assert_eq!(fallbacks_of(&r), vec![Fallback::Fifo]);
+        assert_eq!(r.matching.linked, MatchTally::default());
+        Ok(())
+    }
+
+    #[test]
+    fn a_payment_link_recorded_after_the_as_of_date_is_ignored() -> Result<(), CliError> {
+        let links = PaymentLinks::default().with_later([(id(3), id(2))]);
+        let r = apply_specific(&[
+            mv(1, "2026-01-01", 400)?,
+            mv(2, "2026-01-05", 300)?,
+            mv(3, "2026-02-10", -100)?.with_payment_links(&links),
+        ]);
+        assert_eq!(open_of(&r), vec![(1, 300), (2, 300)]);
+        assert_eq!(
+            reasons_of(&r),
+            vec![(3, UnmatchedReason::LinkAfterAsOf, LinkSource::PaymentLink)]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_receipt_is_dated_on_the_local_day_it_was_recorded() {
+        // 19:00 on 30 June in UTC-6 is 01:00 UTC on 1 July: the link was
+        // recorded on 30 June for an owner whose as-of dates are local.
+        let west = chrono::FixedOffset::west_opt(6 * 3600);
+        let east = chrono::FixedOffset::east_opt(9 * 3600);
+        let (Some(west), Some(east)) = (west, east) else {
+            panic!("fixed offsets within a day are valid");
+        };
+        assert_eq!(
+            recorded_on("2026-07-01 01:00:00", &west),
+            Some(d("2026-06-30"))
+        );
+        assert!(!created_after(
+            recorded_on("2026-07-01 01:00:00", &west),
+            Some(d("2026-06-30"))
+        ));
+        // 08:00 on 1 July in UTC+9 is 23:00 UTC on 30 June: recorded after a
+        // 30 June period end, so it must not change that report.
+        assert_eq!(
+            recorded_on("2026-06-30 23:00:00", &east),
+            Some(d("2026-07-01"))
+        );
+        assert!(created_after(
+            recorded_on("2026-06-30 23:00:00", &east),
+            Some(d("2026-06-30"))
+        ));
+        assert_eq!(
+            recorded_on("2026-06-30 23:00:00", &chrono::Utc),
+            Some(d("2026-06-30"))
+        );
+        assert_eq!(recorded_on("not a timestamp", &chrono::Utc), None);
+    }
+
+    #[test]
+    fn link_codes_match_the_published_json() -> Result<(), serde_json::Error> {
+        for source in [
+            LinkSource::Allocation,
+            LinkSource::PaymentLink,
+            LinkSource::Metadata,
+        ] {
+            assert_eq!(serde_json::to_value(source)?, source.code());
+        }
+        for resolution in [
+            LinkResolution::Reference,
+            LinkResolution::ExplicitId,
+            LinkResolution::IntegerFallback,
+            LinkResolution::PaymentLink,
+            LinkResolution::Allocation,
+        ] {
+            assert_eq!(serde_json::to_value(resolution)?, resolution.code());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn created_after_compares_the_receipt_date_with_the_as_of_date() {
+        let (jan, feb) = (Some(d("2026-01-31")), Some(d("2026-02-01")));
+        assert!(created_after(feb, jan));
+        assert!(!created_after(jan, jan));
+        assert!(!created_after(jan, feb));
+        assert!(!created_after(None, jan));
+        assert!(!created_after(feb, None));
+    }
+
+    #[test]
+    fn two_payments_over_linking_one_charge_spill_oldest_first() -> Result<(), CliError> {
+        let r = apply_specific(&[
+            mv(1, "2026-01-01", 100)?,
+            mv(2, "2026-01-02", 100)?,
+            paid(3, "2026-02-01", -80, &[1], LinkSpec::None)?,
+            // Only 20 is left on 1; the other 60 goes oldest-first to 2.
+            paid(4, "2026-02-02", -80, &[1], LinkSpec::None)?,
+        ]);
+        assert_eq!(open_of(&r), vec![(2, 40)]);
+        assert_eq!(applied_of(&r.open_items[0]), vec![(4, 60, AppliedBy::Fifo)]);
+        assert_eq!(r.matching.linked, tally(2, 100));
+        assert_eq!(r.matching.fifo, tally(1, 60));
+        assert_eq!(r.unmatched_links, Vec::new());
+        Ok(())
+    }
+
+    #[test]
+    fn an_allocation_applies_first_then_links_then_fifo() -> Result<(), CliError> {
+        let settlement = allocated(
+            paid(4, "2026-02-10", -450, &[3], LinkSpec::None)?,
+            vec![active(2, 200)],
+        );
+        let r = apply_specific(&[
+            mv(1, "2026-01-01", 300)?,
+            mv(2, "2026-01-02", 200)?,
+            mv(3, "2026-01-03", 100)?,
+            settlement,
+        ]);
+        // 200 allocated to 2, 100 linked to 3, 150 FIFO to 1.
+        assert_eq!(open_of(&r), vec![(1, 150)]);
+        assert_eq!(
+            r.matching,
+            MatchingSummary {
+                allocated: tally(1, 200),
+                linked: tally(1, 100),
+                fifo: tally(1, 150),
+            }
+        );
+        let on_two: Vec<_> = r
+            .applications
+            .iter()
+            .filter(|a| a.charge == id(2))
+            .map(|a| (a.application.amount, a.application.by))
+            .collect();
+        assert_eq!(on_two, vec![(200, AppliedBy::Allocation)]);
+        Ok(())
+    }
+
+    #[test]
+    fn an_allocation_ignores_dates_and_comes_first_in_applied() -> Result<(), CliError> {
+        let r = apply_specific(&[
+            // A prepayment allocated to an invoice issued later.
+            allocated(mv(1, "2026-01-01", -100)?, vec![active(3, 100)]),
+            mv(2, "2026-01-02", 50)?,
+            mv(3, "2026-01-05", 300)?,
+            mv(4, "2026-01-06", -20)?,
+        ]);
+        assert_eq!(open_of(&r), vec![(2, 30), (3, 200)]);
+        assert_eq!(
+            applied_of(&r.open_items[1]),
+            vec![(1, 100, AppliedBy::Allocation)]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_over_allocation_leaves_the_excess_with_the_settlement() -> Result<(), CliError> {
+        let r = apply_specific(&[
+            mv(1, "2026-01-01", 100)?,
+            allocated(mv(2, "2026-01-10", -150)?, vec![active(1, 150)]),
+        ]);
+        assert_eq!(open_of(&r), Vec::new());
+        assert_eq!(r.unapplied_credit, 50);
+        assert_eq!(r.matching.allocated, tally(1, 100));
+        Ok(())
+    }
+
+    #[test]
+    fn allocations_that_do_not_apply_are_reported() -> Result<(), CliError> {
+        let r = apply_specific(&[
+            mv(1, "2026-01-01", 100)?,
+            mv(2, "2026-01-02", -10)?,
+            allocated(
+                mv(3, "2026-01-10", -100)?,
+                vec![
+                    alloc(1, 40, AllocationStatus::AfterAsOf),
+                    alloc(1, 30, AllocationStatus::Reversed),
+                    active(99, 10),
+                    active(2, 10),
+                ],
+            ),
+        ]);
+        assert_eq!(
+            reasons_of(&r),
+            vec![
+                (
+                    3,
+                    UnmatchedReason::AllocatedAfterAsOf,
+                    LinkSource::Allocation
+                ),
+                (
+                    3,
+                    UnmatchedReason::AllocationReversed,
+                    LinkSource::Allocation
+                ),
+                (3, UnmatchedReason::NotFound, LinkSource::Allocation),
+                (3, UnmatchedReason::NotACharge, LinkSource::Allocation),
+            ]
+        );
+        assert_eq!(fallbacks_of(&r), vec![Fallback::Fifo; 4]);
+        let first = &r.unmatched_links[0];
+        assert_eq!(first.link, Value::String("INV-1".into()));
+        assert_eq!(first.allocation.as_ref().map(|a| a.amount), Some(40));
+        assert_eq!(
+            first.resolved.map(|t| t.resolution),
+            Some(LinkResolution::Allocation)
+        );
+        assert_eq!(r.matching.allocated, MatchTally::default());
+        Ok(())
+    }
+
+    #[test]
+    fn a_fully_allocated_settlement_reports_broken_links_with_allocation_fallback()
+    -> Result<(), CliError> {
+        let r = apply_specific(&[
+            mv(1, "2026-01-01", 100)?,
+            allocated(
+                linked(2, "2026-01-10", -100, vec![by_ref("R404")])?,
+                vec![active(1, 100)],
+            ),
+        ]);
+        assert_eq!(open_of(&r), Vec::new());
+        assert_eq!(
+            reasons_of(&r),
+            vec![(2, UnmatchedReason::NotFound, LinkSource::Metadata)]
+        );
+        assert_eq!(fallbacks_of(&r), vec![Fallback::Allocation]);
+        Ok(())
+    }
+
+    #[test]
+    fn allocation_status_follows_effective_and_reversal_dates() {
+        let as_of = d("2026-03-31");
+        assert_eq!(
+            allocation_status(d("2026-03-31"), None, as_of),
+            AllocationStatus::Active
+        );
+        assert_eq!(
+            allocation_status(d("2026-04-01"), None, as_of),
+            AllocationStatus::AfterAsOf
+        );
+        assert_eq!(
+            allocation_status(d("2026-01-01"), Some(d("2026-03-31")), as_of),
+            AllocationStatus::Reversed
+        );
+        assert_eq!(
+            allocation_status(d("2026-01-01"), Some(d("2026-04-01")), as_of),
+            AllocationStatus::Active
+        );
+    }
+
+    #[test]
+    fn invariant_holds_with_mixed_link_sources() -> Result<(), CliError> {
+        let movements = vec![
+            mv(1, "2026-01-01", 100)?,
+            mv(2, "2026-01-02", 250)?,
+            paid(3, "2026-01-03", -120, &[2], LinkSpec::None)?,
+            linked(4, "2026-01-04", -500, vec![by_ref("R1"), by_ref("R2")])?,
+            mv(5, "2026-01-05", 90)?,
+            paid(
+                6,
+                "2026-01-06",
+                -40,
+                &[5],
+                LinkSpec::Targets(vec![by_ref("R1")]),
+            )?,
+            mv(7, "2026-01-07", -15)?,
+            mv(8, "2026-01-08", 300)?,
+            allocated(mv(9, "2026-01-09", -200)?, vec![active(8, 150)]),
+        ];
+        let balance: i128 = movements
+            .iter()
+            .map(|m| i128::from(m.signed_amount()))
+            .sum();
+        let r = apply_specific(&movements);
+        assert_eq!(r.total_open() - r.unapplied_credit, balance);
+        assert!(r.total_open() == 0 || r.unapplied_credit == 0);
+        let settled: i128 = movements
+            .iter()
+            .filter_map(Movement::settlement)
+            .map(|(amount, _)| i128::from(amount))
+            .sum();
+        // Everything settled was applied to a charge, or is still credit.
+        assert_eq!(r.matching.applied() + r.unapplied_credit, settled);
+        Ok(())
+    }
+
+    #[test]
+    fn report_matching_is_counted_from_the_groups_applications()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let as_of = d("2026-06-30");
+        let r = report_for(
+            vec![
+                (Some("A".into()), mv(1, "2026-01-01", 100)?),
+                (Some("A".into()), mv(2, "2026-02-01", -60)?),
+                (Some("B".into()), mv(3, "2026-01-01", 200)?),
+                (
+                    Some("B".into()),
+                    linked(4, "2026-02-01", -50, vec![by_ref("R3")])?,
+                ),
+            ],
+            as_of,
+            default_buckets(),
+            MatchMethod::Specific,
+        );
+        assert_eq!(r.groups[0].matching.fifo.amount, 60);
+        assert_eq!(r.groups[1].matching.linked.amount, 50);
+        assert_eq!(r.matching.fifo, tally(1, 60));
+        assert_eq!(r.matching.linked, tally(1, 50));
+        assert_eq!(r.matching_scope, MatchingScope::AllSettlements);
+        let combined = combine(
+            AgingKind::Receivable,
+            MatchMethod::Specific,
+            default_buckets(),
+            vec![AccountAging {
+                account: account("1110", "asset")?,
+                report: r.clone(),
+            }],
+        )?;
+        assert_eq!(combined.matching, r.matching);
+        assert_eq!(combined.groups[1].matching, r.groups[1].matching);
+        Ok(())
+    }
+
+    #[test]
+    fn combined_matching_counts_a_settlement_on_two_accounts_once()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let as_of = d("2026-06-30");
+        // Settlement 3 credits both receivable accounts.
+        let first = report_for(
+            vec![
+                (None, mv(1, "2026-01-01", 100)?),
+                (None, mv(3, "2026-02-01", -60)?),
+            ],
+            as_of,
+            default_buckets(),
+            MatchMethod::Specific,
+        );
+        let second = report_for(
+            vec![
+                (None, mv(2, "2026-01-01", 50)?),
+                (None, mv(3, "2026-02-01", -40)?),
+            ],
+            as_of,
+            default_buckets(),
+            MatchMethod::Specific,
+        );
+        let combined = combine(
+            AgingKind::Receivable,
+            MatchMethod::Specific,
+            default_buckets(),
+            vec![
+                AccountAging {
+                    account: account("1110", "asset")?,
+                    report: first,
+                },
+                AccountAging {
+                    account: account("1120", "asset")?,
+                    report: second,
+                },
+            ],
+        )?;
+        assert_eq!(combined.matching.fifo, tally(1, 100));
+        assert_eq!(combined.groups[0].matching.fifo, tally(1, 100));
+        Ok(())
+    }
+
+    #[test]
+    fn filtered_matching_counts_only_the_items_shown_at_every_level()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let as_of = d("2026-06-30");
+        let mut r = report_for(
+            vec![
+                (Some("A".into()), mv(1, "2026-01-01", 100)?),
+                (Some("A".into()), mv(2, "2026-01-02", 100)?),
+                (
+                    Some("A".into()),
+                    linked(3, "2026-02-01", -30, vec![by_ref("R2")])?,
+                ),
+                (Some("A".into()), mv(4, "2026-02-02", -20)?),
+                (Some("B".into()), mv(5, "2026-01-01", 100)?),
+                (Some("B".into()), mv(6, "2026-02-01", -10)?),
+            ],
+            as_of,
+            default_buckets(),
+            MatchMethod::Specific,
+        );
+        // Show only charge 2 (A) and 5 (B).
+        restrict_to_charges(&mut r, |t| t == id(2) || t == id(5))?;
+        assert_eq!(r.matching_scope, MatchingScope::ShownItems);
+        assert_eq!(r.groups[0].matching.linked, tally(1, 30));
+        assert_eq!(r.groups[0].matching.fifo, MatchTally::default());
+        assert_eq!(r.groups[1].matching.fifo, tally(1, 10));
+        let summed: i128 = r.groups.iter().map(|g| g.matching.applied()).sum();
+        assert_eq!(r.matching.applied(), summed);
+        assert_eq!(r.matching.linked, tally(1, 30));
+        assert_eq!(r.matching.fifo, tally(1, 10));
+        Ok(())
+    }
+
+    fn view(method: MatchMethod, link_key: Option<&str>) -> MatchingView<'_> {
+        MatchingView {
+            method,
+            link_key,
+            scope: MatchingScope::AllSettlements,
+            currency: Currency::USD,
+        }
+    }
+
+    #[test]
+    fn matching_lines_add_a_note_only_for_fifo_amounts() {
+        let linked_only = MatchingSummary {
+            allocated: tally(1, 2_500),
+            linked: tally(2, 50_000),
+            fifo: MatchTally::default(),
+        };
+        let lines = matching_lines(linked_only, view(MatchMethod::Specific, None));
+        assert_eq!(
+            lines,
+            vec![
+                "Matching: 1 settlement (25.00) applied by document allocation; 2 settlements \
+                 (500.00) applied by link; 0 settlements (0.00) applied oldest-first (FIFO)."
+                    .to_string()
+            ]
+        );
+        let mut guessed = linked_only;
+        guessed.fifo = tally(1, 1_000);
+        let lines = matching_lines(guessed, view(MatchMethod::Specific, None));
+        assert_eq!(lines.len(), 2);
+        assert!(lines[1].starts_with("Note: 10.00 was applied"), "{lines:?}");
+        assert!(lines[1].contains("applies_to metadata"), "{lines:?}");
+        let lines = matching_lines(guessed, view(MatchMethod::Fifo, None));
+        assert!(
+            lines[1].contains("--method fifo ignores document allocations and links"),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn the_matching_note_names_the_link_key_in_use_and_the_scope() {
+        let m = MatchingSummary {
+            fifo: tally(1, 1_000),
+            ..MatchingSummary::default()
+        };
+        let lines = matching_lines(m, view(MatchMethod::Specific, Some("paid_invoice")));
+        assert!(lines[1].contains("paid_invoice metadata"), "{lines:?}");
+        assert!(!lines[1].contains("applies_to"), "{lines:?}");
+        let shown = MatchingView {
+            scope: MatchingScope::ShownItems,
+            ..view(MatchMethod::Specific, None)
+        };
+        let lines = matching_lines(m, shown);
+        assert!(
+            lines[0].starts_with("Matching (amounts applied to the items shown):"),
+            "{lines:?}"
+        );
+    }
+
+    /// A small xorshift generator, so the randomized test is reproducible.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+
+        fn int(&mut self, n: u64) -> i64 {
+            i64::try_from(self.below(n)).unwrap_or(0)
+        }
+
+        fn chance(&mut self, percent: u64) -> bool {
+            self.below(100) < percent
+        }
+    }
+
+    /// Random books: charges, settlements and neutral movements in two
+    /// groups, with metadata links (valid, broken and invalid), payment links
+    /// (valid, broken, reversed and recorded after the as-of date) and
+    /// allocations (active, after the as-of date, reversed, to a missing or
+    /// non-charge posting, and over-allocated).
+    fn random_books(rng: &mut Rng) -> Result<Vec<(Option<String>, Movement)>, CliError> {
+        let n = 2 + rng.int(14);
+        let start = d("2026-01-01");
+        let mut specs = Vec::new();
+        for k in 1..=n {
+            let date = start + chrono::Days::new(rng.below(60));
+            let amount = match rng.below(10) {
+                0 => 0,
+                1..=5 => 1 + i128::from(rng.int(500)),
+                _ => -(1 + i128::from(rng.int(500))),
+            };
+            let group = if rng.chance(50) { "A" } else { "B" };
+            specs.push((k, date, amount, group));
+        }
+        let any_id = |rng: &mut Rng| 1 + rng.int(u64::try_from(n).unwrap_or(1) + 2);
+        let mut pairs = Vec::new();
+        let mut later = Vec::new();
+        for _ in 0..rng.below(u64::try_from(n).unwrap_or(1)) {
+            let (source, target) = (any_id(rng), any_id(rng));
+            if rng.chance(20) {
+                later.push((id(source), id(target)));
+            } else {
+                pairs.push((id(source), id(target)));
+            }
+        }
+        let payment_links = pairs
+            .into_iter()
+            .collect::<PaymentLinks>()
+            .with_later(later);
+        let mut allocations = Vec::new();
+        for &(k, _, amount, _) in &specs {
+            if amount < 0 {
+                for _ in 0..rng.below(3) {
+                    let status = match rng.below(6) {
+                        0 => AllocationStatus::AfterAsOf,
+                        1 => AllocationStatus::Reversed,
+                        _ => AllocationStatus::Active,
+                    };
+                    allocations.push((id(k), alloc(any_id(rng), 1 + rng.int(400), status)));
+                }
+            }
+        }
+        let allocations: Allocations = allocations.into_iter().collect();
+        let mut out = Vec::new();
+        for (k, date, amount, group) in specs {
+            let links = match rng.below(5) {
+                0 => LinkSpec::Invalid(Value::Bool(true)),
+                1 | 2 => LinkSpec::Targets(
+                    (0..=rng.below(2))
+                        .map(|_| by_ref(&format!("R{}", any_id(rng))))
+                        .collect(),
+                ),
+                _ => LinkSpec::None,
+            };
+            let m = Movement::new(
+                id(k),
+                date,
+                format!("txn {k}"),
+                Some(format!("R{k}")),
+                amount.into(),
+                links,
+            )?
+            .with_payment_links(&payment_links)
+            .with_allocations(&allocations);
+            out.push((Some(group.to_string()), m));
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn randomized_books_keep_the_aging_invariants_under_both_methods() -> Result<(), CliError> {
+        let as_of = d("2026-03-31");
+        for seed in 1..=400_u64 {
+            let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ seed.wrapping_mul(0x2545_F491));
+            let books = random_books(&mut rng)?;
+            let settled: i128 = books
+                .iter()
+                .filter_map(|(_, m)| m.settlement())
+                .map(|(amount, _)| i128::from(amount))
+                .sum();
+            let mut group_balance: BTreeMap<Option<String>, i64> = BTreeMap::new();
+            for (g, m) in &books {
+                *group_balance.entry(g.clone()).or_default() += m.signed_amount();
+            }
+            for method in [MatchMethod::Specific, MatchMethod::Fifo] {
+                let r = report_for(books.clone(), as_of, default_buckets(), method);
+                let ctx = format!("seed {seed}, {method:?}");
+                assert_eq!(r.net(), r.account_balance, "{ctx}");
+                for g in &r.groups {
+                    assert_eq!(
+                        g.net(),
+                        group_balance.get(&g.counterparty).copied().unwrap_or(0),
+                        "{ctx}"
+                    );
+                    assert!(g.total_open == 0 || g.unapplied_credit == 0, "{ctx}");
+                    for item in &g.items {
+                        let applied: i64 = item.item.applied.iter().map(|a| a.amount).sum();
+                        assert_eq!(item.item.original - item.item.open, applied, "{ctx}");
+                    }
+                }
+                let m = r.matching;
+                let applied: i128 = r.applications().map(|a| i128::from(a.amount)).sum();
+                assert_eq!(
+                    m.allocated.amount + m.linked.amount + m.fifo.amount,
+                    applied,
+                    "{ctx}"
+                );
+                assert_eq!(applied + i128::from(r.unapplied_credit), settled, "{ctx}");
+                let by_groups: i128 = r.groups.iter().map(|g| g.matching.applied()).sum();
+                assert_eq!(by_groups, applied, "{ctx}");
+                if method == MatchMethod::Fifo {
+                    assert_eq!(m.allocated, MatchTally::default(), "{ctx}");
+                    assert_eq!(m.linked, MatchTally::default(), "{ctx}");
+                    assert!(r.unmatched_links.is_empty(), "{ctx}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_reversal_cancels_its_original_only_when_both_are_present() {
+        // 2 reversed by 5, 3 reversed by 9.
+        let reversals: Reversals = [(id(2), id(5)), (id(3), id(9))].into_iter().collect();
+        let present: HashSet<_> = [1, 2, 3, 5].into_iter().map(id).collect();
+        // 9 is dated after the as-of date: 3 stands.
+        let expected: HashSet<_> = [id(2), id(5)].into_iter().collect();
+        assert_eq!(reversals.cancelled(&present), expected);
+        assert!(Reversals::default().cancelled(&present).is_empty());
     }
 }

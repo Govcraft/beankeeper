@@ -1393,7 +1393,15 @@ pub(crate) struct AgingInput {
     #[serde(default, deserialize_with = "deserialize_optional_currency")]
     #[schemars(with = "Option<Text<Currency>>")]
     pub currency: Option<Currency>,
+    /// How payments meet charges. `specific` (default) applies document
+    /// allocations exactly, then a linked payment (a `payment` transaction
+    /// link, else `link_key` metadata) to its charge, and the rest
+    /// oldest-first; `fifo` ignores allocations and links.
     pub method: Option<AgingMethodArg>,
+    /// Payment metadata key pointing at the charge it paid; defaults to
+    /// `applies_to`. Values: the charge's reference (`"#122"` is a reference),
+    /// `"txn:<id>"` or a JSON integer for a transaction ID, or an array of
+    /// these. A digits-only string is an ID only if no reference matches.
     pub link_key: Option<String>,
     #[serde(default)]
     pub detail: bool,
@@ -1409,7 +1417,9 @@ pub(crate) struct AgingInput {
 pub(crate) struct ReconciliationInput {
     /// Bank balances (default) or statement-scoped AR/AP settlements.
     pub mode: Option<ReconciliationModeArg>,
-    /// Settlement link metadata key; defaults to `applies_to`.
+    /// Settlement mode: payment metadata key pointing at the charge it paid;
+    /// defaults to `applies_to`. Values: the charge's reference or
+    /// `"txn:<id>"`, or an array of these.
     pub link_key: Option<String>,
     pub account: Account,
     /// Inclusive end date. Supply either `to` or `as_of`.

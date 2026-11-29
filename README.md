@@ -231,7 +231,7 @@ for setup, permissions and schema v19 migration behavior.
 - **Tax category tagging** -- per-entry or account-level defaults, free-form strings mapping to any tax form lines you need
 - **Encryption at rest** -- SQLCipher baked in from the start, not bolted on
 - **Intercompany linking** -- mirror transactions across entities stay paired through bidirectional correlation IDs; `bk txn reconcile` catches orphans
-- **Receivables / payables aging** -- `bk report aging --account <code>` buckets open charges on asset (AR) or liability (AP) accounts into Current / 1-30 / 31-60 / 61-90 / 90+ days, FIFO or matched to specific invoices, optionally per customer or vendor from JSON metadata, with an open-item `--detail` view. Several sub-ledgers (or a control account and its children) age in one run, and `--filter-metadata status=disputed` shows a tagged slice at its original age
+- **Receivables / payables aging** -- `bk report aging --account <code>` buckets open charges on asset (AR) or liability (AP) accounts into Current / 1-30 / 31-60 / 61-90 / 90+ days, applying document allocations and payment links before oldest-first matching, optionally per customer or vendor from JSON metadata, with an open-item `--detail` view. Several sub-ledgers (or a control account and its children) age in one run, and `--filter-metadata status=disputed` shows a tagged slice at its original age
 - **Statement settlement reconciliation** -- `bk report reconciliation --mode settlement --account <AR/AP code> --statement <id> --statement-balance <net>` compares charge applications with carrier or vendor payments, preserves original short-pay dates, and lists linked payments, overpayments, and unmatched credits separately. Bank mode remains the default
 - **Budgeting and variance analysis** -- set monthly or annual spending/revenue targets per account, then run `bk report budget-variance` to see where actuals land relative to the plan
 
@@ -1919,7 +1919,12 @@ Use `bk --company personal document aging --as-of 2026-03-31` or MCP
 [Document aging and allocation](docs/beankeeper/references/commands.md#invoices-and-bills)
 
 Use `bk report aging` for the open balance of an asset (receivables) or
-liability (payables) account by journal posting date:
+liability (payables) account by posting date. It applies the same document
+allocations, so for typed invoices and bills whose payments are allocated the
+two reports agree on what each document still owes. A refund recorded
+through payment collection is the exception: `document aging` reopens the
+invoice, while `report aging` shows the refund as its own open charge dated
+on the refund:
 
 ```sh
 # Accounts receivable as of today (buckets: Current, 1-30, 31-60, 61-90, 90+)
@@ -1932,11 +1937,17 @@ bk --company personal report aging --account 2000 --as-of 2026-03-31 --buckets 1
 # listing every open invoice under its customer
 bk --company personal report aging --account 1100 --group-by customer --detail
 
-# Apply payments to the invoice they name (specific identification)
+# Journal charges: name the invoice a payment paid when posting it, or link
+# an already posted payment (source = the payment, target = the charge).
+# Typed invoices and bills use `document allocate` instead.
 bk --company personal txn post -d "Invoice 102" -r INV-102 --debit 1100:300 --credit 4000:300
 bk --company personal txn post -d "Payment" --debit 1000:100 --credit 1100:100 \
   -m '{"customer":"Globex","applies_to":"INV-102"}'
-bk --company personal report aging --account 1100 --method specific
+bk --company personal txn link 57 42 --kind payment
+bk --company personal report aging --account 1100
+
+# Every settlement oldest-first, ignoring allocations and links
+bk --company personal report aging --account 1100 --method fifo
 
 # Several receivable sub-ledgers at once, or a control account and its children
 bk --company personal report aging --account 1110 --account 1120
@@ -1949,11 +1960,12 @@ bk --company personal report aging --account 1100 --filter-metadata status=dispu
 The account report nets entries per transaction. Each net increase is a **charge**, each net decrease is a **settlement**, and age uses the **transaction date**.
 
 - **Sign convention.** An asset account (receivables) ages debit-side charges and applies credit-side settlements; a liability account (payables) ages credit-side charges and applies debit-side settlements. The same command works for AR and AP.
-- **Matching (`--method`).** With `fifo` (default) every settlement goes to the oldest open charges. With `specific`, a settlement whose metadata links to a charge is applied to that charge first; any excess, and unlinked settlements, fall back to FIFO. The link is the metadata key `applies_to` (change it with `--link-key`), holding the charge's reference (`txn post -r`; references are unique per company, so the payment carries the link rather than sharing the reference) or its transaction id, or an array of these. A link to a missing transaction, to one that is not a charge on this account, to a charge dated later or after `--as-of`, or to another counterparty's charge is reported as a warning and under `unmatched_links` in JSON, and the settlement is applied FIFO.
-- **Credits and reversals.** Credit notes, write-offs and invoice reversals are settlements like payments; with `--method specific`, link one to its invoice to cancel that invoice. Refunds paid out and payment chargebacks are charges (aged from their own date) that first consume any unapplied credit. Payables mirror this: vendor credits are settlements, vendor refunds are charges.
+- **Matching (`--method`).** With `specific` (default) each settlement is applied in order by its document allocations (exact amounts, to the allocated invoice or bill), its payment links (`txn link PAYMENT CHARGE --kind payment`), and its metadata link, and anything left goes to the oldest open charges (FIFO). With `fifo` every settlement goes to the oldest open charges and allocations and links are ignored. Books without allocations or links age the same either way. The metadata link is the key `applies_to` (change it with `--link-key`), holding the charge's reference (`txn post -r`; references are unique per company, so the payment carries the link rather than sharing the reference), `txn:<id>`, or an array of these. A payment link applies only to a target it validly resolves to; when none applies, the metadata link does. An allocation or link that cannot be used (a missing transaction, one that is not a charge on this account, a charge dated later or after `--as-of`, another counterparty's charge, a payment link recorded the wrong way round or after `--as-of`, an allocation not in force at `--as-of`) is reported as a warning and under `unmatched_links` in JSON, with what the settlement was applied by instead.
+- **Matching summary.** `matching` in JSON, a `Matching:` line in the table and six CSV columns say how many settlements, and how much, were applied by allocation, by link and oldest-first. A table `Note:` flags any FIFO amount, since those ages assume oldest-first payment.
+- **Credits and reversals.** Credit notes and write-offs are settlements like payments; allocate a credit to its document or link it to its invoice to cancel that invoice. A transaction reversed with `txn reverse` and its reversal cancel out, so a reversed invoice disappears and a reversed payment reopens what it paid. Refunds paid out and payment chargebacks are charges (aged from their own date) that first consume any unapplied credit. Payables mirror this: vendor credits are settlements, vendor refunds are charges.
 - **Net credit.** Settlements beyond the open charges are an *unapplied credit*. A counterparty (or account) in net credit shows a negative `Net` marked `CR` in the table, a negative `net` in CSV, and `"net_credit": true` in JSON.
-- **As-of.** Only transactions dated on or before `--as-of` count, so rerunning for a past period end gives the same answer after later-dated payments are posted.
-- **Counterparties.** `--group-by-metadata KEY` (alias `--group-by`) groups by a key of JSON object metadata; missing keys and non-JSON or non-object metadata go to `(unassigned)`. Matching runs per counterparty.
+- **As-of.** Only transactions dated on or before `--as-of` count, allocations count from their effective date until revoked, and payment links from the local day they were recorded, so a payment, allocation or link recorded later with a later date does not change a past period end. Three things still do: a posting back-dated to on or before the date, an allocation or revocation given an earlier `--date`, and undoing a link (an undone link counts at no date). An `applies_to` link is part of its payment and counts whenever the payment does.
+- **Counterparties.** `--group-by-metadata KEY` (alias `--group-by`) groups by a key of JSON object metadata; missing keys and non-JSON or non-object metadata go to `(unassigned)`. Matching runs per counterparty. Typed invoices and bills carry no metadata, so under `--group-by-metadata` an allocated document and a payment tagged with the key land in different groups: the allocation is reported as `other_counterparty` and the document shows open. Use `--group-by-counterparty` for books with typed documents.
 - **Several accounts.** Repeat `--account`, or add `--include-children` to also age every account whose code starts with an account's code minus trailing zeros (`1100` takes in `1110`, `1120`, ...). Each account is matched on its own, exactly as in a single-account run, so the totals equal the sum of single-account runs and a payment never settles a charge on another account (a link to one is reported as `other_account`). All accounts must be receivables or all payables. With `--group-by`, counterparties are grouped within each account, followed by an account subtotal; `--group-across-accounts` combines each counterparty's rows across accounts instead. JSON always has both: per-account sections in `accounts[]` and the combined `groups[]`.
 - **Metadata filter.** `--filter-metadata KEY=VALUE` (repeatable) keeps only open charges whose metadata matches. Matching runs on every entry first, so a filtered charge keeps its original age and shows what is still open after its payments. That lets disputed receivables stay in the AR account, tagged `status=disputed`, without resetting their age. Unapplied credit is not shown under a filter.
 
