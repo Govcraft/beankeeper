@@ -2500,7 +2500,7 @@ impl BulkOutcome {
             );
             if self.rules.is_some() && self.recorded_actions() {
                 text.push_str(
-                    " That undo reverses the moves only. Links and attributions the rules made stay in place; the undo lists the counterparty links on moved lines, but not those on lines given actions only.",
+                    " That undo reverses the moves and nets out their project attributions. Counterparty links the rules made stay in place; the undo lists those on moved lines. Links and attributions on lines given actions only are not part of the batch.",
                 );
             }
             text

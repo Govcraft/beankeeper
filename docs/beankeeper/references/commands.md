@@ -2221,11 +2221,12 @@ bk --company acme rule delete "$RULE_ID" --force
   line. When no line moves (every changed line got actions only), there is no
   batch receipt: the result has `no_batch_receipt: "actions_only"` and each
   link or attribution has its own receipt on its line. Undoing the batch
-  receipt reverses every moved line. It does not remove links or
-  attributions: counterparty links made on moved lines are listed in
-  `remaining_counterparty_links` (`transaction`, `counterparty`, `receipt`),
-  and links and attributions made on actions-only lines are not part of the
-  batch and are not listed. Undo cannot remove a link (its receipt returns
+  receipt reverses every moved line and nets out its project attribution in
+  the month the reversal is dated. It does not remove counterparty links:
+  those made on moved lines are listed in `remaining_counterparty_links`
+  (`transaction`, `counterparty`, `receipt`), and links and attributions made
+  on actions-only lines are not part of the batch and are not listed. Undo
+  cannot remove a link (its receipt returns
   `UNDO_UNSUPPORTED`); change one with `counterparty associate` and another
   counterparty, and change an attribution with `project split`. A rule with
   actions is refused with `FORBIDDEN` for a credential that cannot link
