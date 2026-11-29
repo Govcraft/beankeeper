@@ -4,8 +4,10 @@
 //! validated and persisted by the shared transaction writer.
 //! Dry runs exercise that same path inside a transaction that is rolled back.
 
+mod replay;
+
 use crate::operation::Operation;
-use std::{collections::HashMap, io};
+use std::{collections::HashMap, fmt::Write as _, io};
 
 use beankeeper::types::{Currency, DebitOrCredit, Money, PositiveMoney};
 use chrono::NaiveDate;
@@ -566,9 +568,17 @@ struct ImportOutcome {
     status: ImportStatus,
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     settlement: Option<ImportSettlement>,
-    /// Stored lines of a committed posting, in input order.
+    /// Existing transaction that a skipped replay matched.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    existing_id: Option<TransactionId>,
+    /// Stored lines of a committed posting, or of the existing transaction of
+    /// a skipped replay, in posting order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     entries: Vec<ImportedEntry>,
+    /// For a skipped replay, each submitted line that named a project and
+    /// whether the existing line already carries that attribution.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    project_attribution: Vec<replay::ReplayAttribution>,
 }
 
 /// A stored line and its project split, when the import named one.
@@ -671,7 +681,9 @@ fn post_import(
                 description: prepared.description,
                 reference: reference.into(),
                 status: ImportStatus::Imported,
+                existing_id: None,
                 entries: Vec::new(),
+                project_attribution: Vec::new(),
                 settlement: Some(ImportSettlement::new(
                     matched.settlement,
                     ctx.company.as_str(),
@@ -716,19 +728,61 @@ fn post_import(
         on_conflict: ctx.strategy,
         actor: ctx.actor,
     };
-    let (id, status, entries) = commit(ctx, skip_source, &params, &prepared)?;
+    let committed = commit(ctx, skip_source, &params, &prepared)?;
     Ok(ImportOutcome {
-        id,
+        id: committed.id,
         date: prepared.date.to_string(),
         description: prepared.description,
         reference: reference.into(),
-        status,
+        status: committed.status,
         settlement: None,
-        entries,
+        existing_id: committed.existing_id,
+        entries: committed.entries,
+        project_attribution: committed.project_attribution,
     })
 }
 
-type Committed = (Option<TransactionId>, ImportStatus, Vec<ImportedEntry>);
+/// The stored result of one journal in the batch.
+struct Committed {
+    id: Option<TransactionId>,
+    existing_id: Option<TransactionId>,
+    status: ImportStatus,
+    entries: Vec<ImportedEntry>,
+    project_attribution: Vec<replay::ReplayAttribution>,
+}
+
+impl Committed {
+    const fn imported(id: Option<TransactionId>, entries: Vec<ImportedEntry>) -> Self {
+        Self {
+            id,
+            existing_id: None,
+            status: ImportStatus::Imported,
+            entries,
+            project_attribution: Vec::new(),
+        }
+    }
+
+    /// A skipped replay writes nothing. It reports the existing transaction so
+    /// the caller can tell an attributed line from one that still needs a split.
+    fn skipped(
+        ctx: &ImportContext<'_>,
+        existing: TransactionId,
+        prepared: &PreparedTransaction,
+    ) -> Result<Self, CliError> {
+        let found = replay::describe(
+            &Company::bind(ctx.db.read(), ctx.company.clone())?,
+            existing,
+            &prepared.entries,
+        )?;
+        Ok(Self {
+            id: None,
+            existing_id: Some(existing),
+            status: ImportStatus::Skipped,
+            entries: found.entries,
+            project_attribution: found.attribution,
+        })
+    }
+}
 
 /// Post one journal, or validate a skipped replay, then record its project splits.
 fn commit(
@@ -740,7 +794,14 @@ fn commit(
     let source = transactions::PostingSource::Import;
     if skip_source {
         transactions::build_journal(ctx.db.read(), params, source)?;
-        return Ok((None, ImportStatus::Skipped, Vec::new()));
+        let reference = params.reference.unwrap_or_default();
+        let existing = transactions::find_reference(ctx.db.read(), ctx.company, reference)?
+            .ok_or_else(|| {
+                CliError::Database(format!(
+                    "skipped reference '{reference}' has no transaction"
+                ))
+            })?;
+        return Committed::skipped(ctx, existing, prepared);
     }
     let posted = Granted::<Post>::with_db(ctx.db, ctx.actor, |grant| {
         transactions::post_from_source(grant, params, source)
@@ -750,12 +811,12 @@ fn commit(
             // A dry run still validates the splits before its rollback.
             let entries = record_lines(ctx, id, prepared)?;
             Ok(if ctx.dry_run {
-                (None, ImportStatus::Imported, Vec::new())
+                Committed::imported(None, Vec::new())
             } else {
-                (Some(id), ImportStatus::Imported, entries)
+                Committed::imported(Some(id), entries)
             })
         }
-        transactions::PostResult::Skipped(_) => Ok((None, ImportStatus::Skipped, Vec::new())),
+        transactions::PostResult::Skipped(existing) => Committed::skipped(ctx, existing, prepared),
     }
 }
 
@@ -949,8 +1010,22 @@ pub(crate) fn render_result(
         result.imported, result.skipped
     );
     if matched > 0 {
-        use std::fmt::Write as _;
         let _ = write!(summary, " Matched {matched} card holds to posted charges.");
+    }
+    // A skipped duplicate records no project split. Say where each requested
+    // project stands on the existing transaction.
+    for row in &result.transactions {
+        if row.project_attribution.is_empty() {
+            continue;
+        }
+        let _ = write!(
+            summary,
+            "\nSkipped {}: no project split was recorded.",
+            row.reference
+        );
+        for line in &row.project_attribution {
+            let _ = write!(summary, "\n  {}", line.notice());
+        }
     }
     Ok(Some(summary))
 }
