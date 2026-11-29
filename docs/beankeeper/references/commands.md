@@ -2145,7 +2145,15 @@ bk --company acme rule delete "$RULE_ID" --force
     defaults to the book's only currency. A line in another currency does
     not match.
   - `--counterparty ID`: the transaction's linked counterparty, or when it
-    has none, the counterparty's name appearing in the description.
+    has none, the counterparty's name appearing in the description. Both
+    sides are split into words of letters and digits and compared without
+    case or accents (Unicode NFKD with combining marks removed), so "Café
+    Ñandú" matches "CAFE NANDU MERIDA". Every word of the name must appear as
+    a whole word of the description, together and in the same order, and the
+    name must have at least one word of three or more letters or digits.
+    "AT&T", "BP" or "3M" therefore match only through a link, and `create`
+    and `amend` return a `warnings` entry for such a name (printed on stderr
+    in table output).
 
   A rule fires when all of its conditions hold. Actions run when it fires:
   `--set-counterparty ID` links an unlinked transaction to that counterparty,
@@ -2159,9 +2167,18 @@ bk --company acme rule delete "$RULE_ID" --force
   ascending rule ID. JSON `data` is an array of `{id, company_slug, contains,
   account_code, priority}` objects. A rule that cannot fire because its
   account, counterparty or project is archived adds `inactive`, a list of
-  `{target, id}` with `target` `account`, `set_counterparty` or `set_project`;
-  tables show it in the `inactive` column. `create` and `amend` return a one-element
-  array. Amended rules also carry `supersedes` with the prior rule ID.
+  `{target, id}` with `target` `account`, `set_counterparty` or `set_project`.
+  Table and CSV output has the columns `id`, `contains`, `account_code`,
+  `priority`, `conditions` (every condition in plain words, so a rule without
+  `contains` still shows what it matches), `actions` and `inactive`. `create`
+  and `amend` return a one-element array, with `warnings` when the rule can
+  match its counterparty only through a link. Amended rules also carry
+  `supersedes` with the prior rule ID. Creating or amending a rule with
+  `--set-counterparty` or `--set-project` needs the capability
+  `counterparty associate` and `project split` need (bookkeeping access for a
+  direct credential, correction proposals for a propose-only one); otherwise
+  it returns `FORBIDDEN` (exit 7). Rules without actions need only posting
+  access.
 - `amend ID --account CODE [conditions] [actions] [--priority INTEGER]`
   supersedes an active rule with the full replacement terms, including the
   default priority when omitted. Use the returned ID for subsequent changes.
@@ -2172,13 +2189,22 @@ bk --company acme rule delete "$RULE_ID" --force
 - `apply --account CODE [--from DATE] [--to DATE] [--rule ID] [--dry-run]
   [--selection-token TOKEN] [--posting-reference REF [--on-conflict skip]]`
   checks every line on a category or suspense account in the date range
-  against one rule or every active rule. An asset or liability account, the
-  bank or card side that rules never move, returns `RULE_STATEMENT_ACCOUNT`
-  (exit 3) with `details.account` and `details.account_type`. A line's
-  direction comes from the transaction's bank-side line; without exactly one,
-  a direction condition does not hold. Each line a rule fires for moves to the
+  against one rule or every active rule. Rules are not applied to asset or
+  liability accounts, which hold the bank or card side of each transaction:
+  such an account returns `RULE_STATEMENT_ACCOUNT` (exit 3) with
+  `details.account` and `details.account_type`. To move lines that sit on
+  one, use `txn bulk recategorize`. A line's direction comes from the
+  transaction's single bank-side line (the one asset or liability line
+  besides it): the line is an inflow or outflow only when it is on the
+  opposite side of that line. With no bank-side line, more than one, or a
+  line on the same side (such as a fee beside the bank line), a direction
+  condition does not hold. Each line a rule fires for moves to the
   rule's account through the audited recategorize path, then gets the rule's
-  actions. A line already on the rule's account gets only the actions it is
+  actions. A move is dated on the line's date, or on the day the line's last
+  move was undone when that is later, so applying again after an undo needs
+  no extra input; such a line's `effect` carries `move_date` and the result
+  counts them in `moves_dated_after_undo`. A line in a closed period is
+  listed in `blocked` and never moved into another period. A line already on the rule's account gets only the actions it is
   missing (`change: "actions_only"`). Lines a single-line guard refuses, such
   as reconciled or closed-period lines or a rule account already on the
   transaction, are left out and listed in `blocked` (`count`, at most 10
@@ -2189,13 +2215,20 @@ bk --company acme rule delete "$RULE_ID" --force
   each line's `rule`, `change`, `effect` (the planned destination, link and
   project), `set_counterparty`, `set_project`, `counterparty_receipt_id`,
   `project_receipt_id` and `skipped_actions`. The `selection_token` covers each
-  changed line's rule version, destination and actions. The batch is atomic,
-  selects at most 500 lines and returns one `receipt_id`; an exact retry
-  returns the original lines and rule effects. Undoing the receipt reverses
-  every moved line and their project attributions; counterparty links stay and
-  are listed in `remaining_counterparty_links` (`transaction`, `counterparty`,
-  `receipt`). Receipts of actions-only lines are not part of the batch. A rule
-  with actions is refused with `FORBIDDEN` for a credential that cannot link
+  changed line's rule version, destination and actions. The batch is atomic
+  and selects at most 500 lines; an exact retry returns the original lines
+  and rule effects. The batch `receipt_id` is the receipt of the first moved
+  line. When no line moves (every changed line got actions only), there is no
+  batch receipt: the result has `no_batch_receipt: "actions_only"` and each
+  link or attribution has its own receipt on its line. Undoing the batch
+  receipt reverses every moved line. It does not remove links or
+  attributions: counterparty links made on moved lines are listed in
+  `remaining_counterparty_links` (`transaction`, `counterparty`, `receipt`),
+  and links and attributions made on actions-only lines are not part of the
+  batch and are not listed. Undo cannot remove a link (its receipt returns
+  `UNDO_UNSUPPORTED`); change one with `counterparty associate` and another
+  counterparty, and change an attribution with `project split`. A rule with
+  actions is refused with `FORBIDDEN` for a credential that cannot link
   counterparties or attribute projects. Propose-only access queues one
   proposal that freezes each line's rule version, destination and actions; an
   approver other than the proposer applies exactly those, and approval fails
@@ -2219,10 +2252,19 @@ line's `rule` field and report what its actions did: `set_counterparty`,
 only) and `skipped_actions`, each `{action, reason, message}` with `reason`
 `currency` (the project uses another currency), `permission` (the credential
 cannot link counterparties or attribute projects), `linked_elsewhere`,
-`attributed_elsewhere` or `proposed` (the posting awaits approval). A skipped
-action never fails the import; the line is still categorized. Bank-feed
-posting and setup statement imports run the same actions, and bank-feed review
-names the suggesting rule in `suggested_rule`. A result adds `inactive_rules`
+`attributed_elsewhere`, `proposed` (the posting awaits approval) or
+`statement_batch` (a reviewed setup statement batch). A skipped action never
+fails the import; the line is still categorized. Bank-feed posting and
+`ledger_setup_statement_import` with a direct credential run the same actions
+(a propose-only one reports them as `proposed`), and bank-feed review names
+the suggesting rule in `suggested_rule`. The reviewed setup path
+(`ledger_setup_statement_preview`, then `ledger_setup_statement_commit`)
+posts exactly the previewed journals and runs no actions: each previewed row
+and each created row of the commit receipt reports `rule` and
+`skipped_actions` with reason `statement_batch`. After the commit, run
+`rule apply` on the rule's account to add the missing links and projects.
+Table output prints each row's rule effects and skipped actions, and every
+`inactive_rules` message, after the import summary. A result adds `inactive_rules`
 when a rule that would have matched first cannot fire because its account,
 counterparty or project is archived: each notice has `rule_id`,
 `account_code`, `reasons` (`{target, id}`), `lines` and `message`. JSON

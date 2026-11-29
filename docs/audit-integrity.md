@@ -334,10 +334,18 @@ receipts in the same write. Each move's `batch` tag also records the rule
 version and the actions it planned and skipped, so an exact retry reports the
 same rule effects and receipts. Undoing the batch reverses every moved line and
 mirrors their project attributions onto the reversals. Counterparty links have
-no undo and stay in place; the undo result lists them in
-`remaining_counterparty_links`. A rule never replaces an existing link. Lines
-already on the rule's account get only their missing actions; those
-`counterparty` and `project` receipts are not members of the batch.
+no undo and stay in place; the undo result lists the links made on moved
+lines in `remaining_counterparty_links`. A rule never replaces an existing
+link. Lines already on the rule's account get only their missing actions;
+those `counterparty` and `project` receipts are not members of the batch, are
+not listed by its undo, and leave a batch of actions only without a batch
+receipt (`no_batch_receipt`). The batch receipt is the first move's receipt.
+
+A move is dated on the line's date, or on the date of the line's last
+recategorize undo when that is later, which the recategorize guard requires.
+The move's `recategorize` receipt then records that date in its request. A line
+in a closed period is refused before the date is chosen, so a move never
+carries a line into another period.
 
 A bulk proposal stores its frozen lines with each line's previewed effect: the
 linked counterparty for an association, the current project attribution for an

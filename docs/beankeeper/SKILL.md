@@ -1058,28 +1058,51 @@ Besides `contains`, a rule can match `direction` (`inflow` or `outflow`),
 `amount_eq`, `amount_gt` or `amount_lt` in major units, and `counterparty`.
 Give at least one condition. A rule fires only when all of its conditions
 hold, so use `direction` to send a merchant's refunds somewhere other than its
-charges. Optional `set_counterparty` and `set_project` link the counterparty and
-attribute the categorized line to a project when the rule fires. CSV, OFX,
-bank-feed and setup statement imports run these actions and name the firing
-rule in each line's `rule` field. An action that cannot run is reported in
+charges. A `counterparty` condition uses the transaction's link, or when it
+has none, the counterparty's name as whole words of the description, compared
+without case or accents. The name needs one word of three or more letters or
+digits, so a name like "AT&T" or "BP" matches only through a link; `rule_create`
+and `rule_amend` then return a `warnings` entry to relay to the owner.
+Optional `set_counterparty` and `set_project` link the counterparty and
+attribute the categorized line to a project when the rule fires. Writing a rule
+with either action needs the same access as `counterparty_associate` and
+`project_split`; without it `rule_create` and `rule_amend` return `FORBIDDEN`.
+CSV, OFX, bank-feed and `ledger_setup_statement_import` imports run these
+actions and name the firing rule in each line's `rule` field. The reviewed
+setup path (`ledger_setup_statement_preview` and
+`ledger_setup_statement_commit`) runs no actions and reports them skipped with
+reason `statement_batch`; after the commit, offer `rule_apply` on the rule's
+account to add them. An action that cannot run is reported in
 `skipped_actions` with a `reason` (`currency`, `permission`,
-`linked_elsewhere`, `attributed_elsewhere` or `proposed`) and the line is still
-categorized; tell the owner. `rule_list` marks a rule with an archived account,
+`linked_elsewhere`, `attributed_elsewhere`, `proposed` or `statement_batch`)
+and the line is still categorized; tell the owner. `rule_list` marks a rule with an archived account,
 counterparty or project in `inactive`, and imports, bank-feed review and
 `rule_apply` return an `inactive_rules` notice when such a rule would have
 matched. Offer to restore the target or amend the rule.
 
 To categorize lines already posted, call `rule_apply` or `bk rule apply` with
 the source category or suspense `account`, an optional `from` and `to`, and an
-optional `rule`. Never name the bank or card account: that returns
-`RULE_STATEMENT_ACCOUNT`. Call it first with `dry_run: true` and report the
+optional `rule`. Rules are not applied to asset or liability accounts: naming
+one returns `RULE_STATEMENT_ACCOUNT`, and lines sitting on such an account are
+moved with `txn_bulk_recategorize` instead. A `direction` condition holds only
+for a line on the opposite side of the transaction's single bank-side line.
+Call it first with `dry_run: true` and report the
 matched count, totals and sample lines, including which rule fired for each
 and what it would link or attribute (`effect`), any `actions_only` lines, the
 `blocked` lines with their reasons, and any `inactive_rules`. Then apply with
-the dry run's `selection_token`. The applied batch returns one `receipt_id`;
-offer undo with `audit_undo`. Undo reverses the moved lines and their project
-attributions but keeps counterparty links, which it lists in
-`remaining_counterparty_links`. Propose-only access returns one pending
+the dry run's `selection_token`. When lines move, the batch returns one
+`receipt_id`, the first move's receipt; offer undo with `audit_undo`. When no
+line moves, the result has `no_batch_receipt: "actions_only"` and no batch
+receipt: each link or attribution has its own receipt on its line. Undo
+reverses the moved lines and their project attributions but never removes a
+counterparty link. It lists the links made on moved lines in
+`remaining_counterparty_links`; links and attributions made on actions-only
+lines are not part of the batch and are not listed. To change a link, call
+`counterparty_associate` with the right counterparty; to change an
+attribution, call `project_split`. Applying again after an undo needs no extra
+input: a move is dated on the day the line's earlier move was undone when that
+is later than the line's date, shown as `move_date` in its `effect`; tell the
+owner which date was used. Propose-only access returns one pending
 proposal that freezes each line's rule, destination and actions.
 
 ### Save standing instructions and the inform preference

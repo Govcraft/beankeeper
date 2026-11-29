@@ -1409,11 +1409,19 @@ currency unless `--currency` is given), and on `--counterparty ID`. Give at
 least one condition; the description becomes optional. A rule fires only when
 all of its conditions hold, so one description can route charges and refunds
 to different accounts. A counterparty condition uses the transaction's linked
-counterparty when there is one; otherwise the counterparty's name must appear
-in the description. When a rule fires, `--set-counterparty ID` links the
+counterparty when there is one; otherwise every word of the counterparty's
+name must appear as a whole word of the description, together and in order,
+compared without case or accents ("Café Ñandú" matches "CAFE NANDU MERIDA").
+The name needs one word of three or more letters or digits, so "AT&T" or "BP"
+match only through a link, and `rule create` warns about such a name. When a
+rule fires, `--set-counterparty ID` links the
 transaction to a counterparty if none is linked yet, and `--set-project ID`
 attributes the categorized income or expense line to a project in the same
-currency. CSV, OFX, bank-feed and setup statement imports run these actions.
+currency. Writing a rule with either action needs the access that linking and
+attributing need directly. CSV, OFX, bank-feed and direct setup statement
+imports run these actions. The reviewed setup statement preview and commit
+post exactly what was previewed and report the actions as skipped
+(`statement_batch`); run `rule apply` afterwards to add them.
 Import results name the rule that categorized each line in `rule` and list any
 action they could not run in `skipped_actions`, for example a project in
 another currency; the line is still categorized. `rule list` marks a rule whose
@@ -1430,17 +1438,23 @@ bk --company personal rule apply --account 9000 --from 2026-01-01 --to 2026-03-3
 ```
 
 `rule apply` checks every line on a category or suspense account in the date
-range against one `--rule` or all active rules in priority order. It refuses
-the bank or card account with `RULE_STATEMENT_ACCOUNT` and reads each line's
-direction from the transaction's bank-side line. Each line a rule fires for
+range against one `--rule` or all active rules in priority order. Rules are
+not applied to asset or liability accounts, which return
+`RULE_STATEMENT_ACCOUNT`; use `txn bulk recategorize` for lines sitting on
+one. A line is an inflow or outflow only when it is on the opposite side of
+the transaction's single bank-side line. Each line a rule fires for
 moves to the rule's account through the audited recategorize path, then gets
 the rule's counterparty and project; a line already on the rule's account gets
 only the missing actions. Reconciled, closed-period and other blocked lines
 are left out and listed in `blocked`. Pass the dry run's `--selection-token`
 to apply exactly what it showed. The batch is atomic, holds up to 500 selected
-lines and returns one receipt. Undoing it reverses every moved line and nets
-out their project attributions. Counterparty links stay in place and the undo
-lists them.
+lines and returns the first move's receipt; when no line moves there is no
+batch receipt and the result says so (`no_batch_receipt`). Undoing it reverses
+every moved line and nets out their project attributions. Counterparty links
+stay in place: the undo lists those made on moved lines, and links on lines
+that only got actions are not part of the batch. Applying again after an undo
+dates each move on the day of that undo when it is later than the line's
+date (`move_date`).
 
 Use `bk --company COMPANY rule undo RULE_ID` or MCP `rule_undo` with a signed
 `ledger/admin` credential to undo a creation in one step. The rule stops
