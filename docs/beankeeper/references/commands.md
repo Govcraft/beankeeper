@@ -303,7 +303,7 @@ rejected. See the [HTTP client example](../../../README.md#streamable-http) and
 | `account_rename` | `company`, existing account `code`, and the new display `name` |
 | `account_classify` | `company`, existing account `code`, and `cash_class` (`non_cash`, `cash`, or `cash_equivalent`) |
 | `txn_link` | `company`, `source_id`, `target_id`, `kind` |
-| `txn_import` | Import balanced JSON journals into one company. Pass `transactions` and optionally `currency`, `on_conflict`, or `dry_run`. An entry may set `project` (and `billable`) to split its full amount in the same batch. Results list each new transaction's entry IDs. Requires Direct posting authority. |
+| `txn_import` | Import balanced JSON journals into one company. Pass `transactions` and optionally `currency`, `on_conflict`, or `dry_run`. An entry may set `project` (and `billable`) to split its full amount in the same batch. Results list each new transaction's entry IDs. A skipped duplicate records no split and returns `existing_id`, its `entries`, and `project_attribution` with each requested line's `state` and `entry`. Requires Direct posting authority. |
 | `txn_post` | `company`, `description`, `debits`, `credits`; optional `status`, `date`, `currency`, `reference`, `on_conflict`, `metadata`, `meta`, `tax`, `correlate`. Posted results include `entries` with each line's `id`, `account_code` and `direction` |
 | `txn_settle_hold` | `company`, `hold` as `{"id":42}` or `{"reference":"hold-1"}`, positive decimal `amount`, posting `date`, posted `reference` |
 | `txn_propose` | Same posting arguments as `txn_post`; requires a verified proposer, reserves the reference and waits for approval without posting |
@@ -1124,10 +1124,38 @@ Transaction `date` (`YYYY-MM-DD`), `description`, and `entries` are required.
 `tax_category`, `project` and `billable` are optional. A `project` on a revenue
 or expense entry records a split of that line's full amount in the same atomic
 batch, effective on the journal date. `billable` (`internal` or `billable`)
-needs a `project`. Projects do not change derived references. A replay skipped
-as a duplicate records no new split. The JSON result lists each new
-transaction's `entries` with `id`, `account_code`, `direction` and any
-`project_split` receipt. Account tax defaults apply when a category is
+needs a `project`. Projects do not change derived references, so a journal
+that differs from a posted one only by its projects is also a duplicate. The
+JSON result lists each new transaction's `entries` with `id`, `account_code`,
+`direction` and any `project_split` receipt.
+
+A replay skipped as a duplicate never writes and records no split, even when
+it now names a project. Its row reports `existing_id` and the existing
+transaction's `entries` (`id`, `account_code`, `direction`). If the replay
+named projects, `project_attribution` has one item per such line:
+
+```json
+{"status":"skipped","reference":"JOB-2","existing_id":42,
+ "entries":[{"id":101,"account_code":"5000","direction":"debit"},
+            {"id":102,"account_code":"1000","direction":"credit"}],
+ "project_attribution":[{"line":1,"account_code":"5000","project":"project_…",
+   "billable":"billable","state":"unattributed","transaction_id":42,"entry":101}]}
+```
+
+`line` is the entry's position in the submitted journal, starting at 1.
+`entry` is the stored line with the same account, direction and amount, and is
+omitted when there is none. `state` is one of these values:
+
+| `state` | Meaning |
+|---------|---------|
+| `attributed` | The stored line already gives its full amount to the project with the requested `billable` state |
+| `unattributed` | The stored line has no project split. Attribute it with `project_split` using `transaction_id`, `account_code` as `account`, and `entry` |
+| `different` | The stored line has another distribution, such as other projects, a partial share or another `billable` state. Review it before changing it |
+| `unmatched` | No stored line has this account, direction and amount |
+
+Table output prints the same facts after the summary, with the `bk project
+split` command for each `unattributed` line. With `--on-conflict error`, a
+replay fails the whole batch instead. Account tax defaults apply when a category is
 omitted. All entries share the transaction currency and must balance through
 the same journal validation as `txn post`. JSON decimal amounts must be
 strings; integer numbers are accepted as whole **major units**. Fractional

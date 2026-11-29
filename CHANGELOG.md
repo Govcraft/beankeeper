@@ -8,7 +8,7 @@ releases use `beankeeper-cli-vX.Y.Z`; library releases have independent versions
 
 ### Added
 
-- Attribute a posted line to projects by transaction ID or reference plus account, with decimal major-unit amounts or one project for the full line. Set `project` on `txn_import` journal entries to record splits in the same batch. `txn post` and `txn import` results now list entry IDs. An ambiguous account returns `AMBIGUOUS_ENTRY` with the candidate entry IDs, and `amount_minor` remains accepted. ([#380](https://github.com/Govcraft/beankeeper/issues/380))
+- Attribute a posted line to projects by transaction ID or reference plus account, with decimal major-unit amounts or one project for the full line. Set `project` on `txn_import` journal entries to record splits in the same batch. `txn post` and `txn import` results now list entry IDs. A skipped import replay records no split and reports the existing transaction, its entries and whether each requested project is already on the line. An ambiguous account returns `AMBIGUOUS_ENTRY` with the candidate entry IDs, and `amount_minor` remains accepted. ([#380](https://github.com/Govcraft/beankeeper/issues/380))
 
 ### Fixed
 
