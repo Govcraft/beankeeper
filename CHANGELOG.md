@@ -9,6 +9,7 @@ releases use `beankeeper-cli-vX.Y.Z`; library releases have independent versions
 ### Added
 
 - Link a payment to a transaction ID unambiguously with `"applies_to":"txn:122"`. Posting, proposal and import results report in `settlement_link` what an `applies_to` value resolves to now, with warnings, and never reject the write. ([#387](https://github.com/Govcraft/beankeeper/issues/387))
+- Let a local agent preview or import a statement by naming a file saved in the `imports` folder beside the ledger, instead of pasting its contents. Links, paths and remote connections are refused with a typed `STATEMENT_FILE` error, previews report `row_count`, and `bk setup statement-import` accepts a file path. ([#379](https://github.com/Govcraft/beankeeper/issues/379))
 
 ### Changed
 

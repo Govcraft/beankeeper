@@ -75,26 +75,31 @@ impl StatementPreviewArgs {
     }
 }
 
+fn read_statement(source: &InputSource) -> Result<StatementContent, CliError> {
+    match source {
+        InputSource::Stdin => StatementContent::read(io::stdin().lock()),
+        InputSource::Path(path) => StatementContent::read(File::open(path)?),
+    }
+}
+
 impl TryFrom<&StatementPreviewArgs> for StatementRequest {
     type Error = CliError;
 
     fn try_from(args: &StatementPreviewArgs) -> Result<Self, Self::Error> {
-        let content = match &args.file {
-            InputSource::Stdin => StatementContent::read(io::stdin().lock())?,
-            InputSource::Path(path) => StatementContent::read(File::open(path)?)?,
-        };
         Ok(Self {
             generation: args.generation,
-            input: (&args.statement, content).try_into()?,
+            input: (&args.statement, read_statement(&args.file)?).try_into()?,
         })
     }
 }
 
-/// Import a bounded CSV or OFX statement from standard input.
+/// Import a bounded CSV or OFX statement from a local file or standard input.
 #[derive(Debug, Args)]
 pub struct StatementImportArgs {
     #[command(flatten)]
     statement: StatementArgs,
+    /// Statement file, or '-' or omitted for standard input.
+    file: Option<InputSource>,
     #[command(flatten)]
     matching: HoldMatchOptions,
 }
@@ -110,7 +115,11 @@ impl TryFrom<&StatementImportArgs> for StatementImport {
 
     fn try_from(args: &StatementImportArgs) -> Result<Self, Self::Error> {
         Ok(Self {
-            input: (&args.statement, StatementContent::read(io::stdin().lock())?).try_into()?,
+            input: (
+                &args.statement,
+                read_statement(args.file.as_ref().unwrap_or(&InputSource::Stdin))?,
+            )
+                .try_into()?,
             matching: args.matching,
         })
     }

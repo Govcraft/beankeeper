@@ -474,6 +474,9 @@ fn build_router<H: HostToolHandler>(
 /// Every request verifies a bearer credential, including when capability
 /// enforcement is off. The passphrase is resolved once without prompting. Any
 /// older ledger is upgraded only after publishing a verified local backup.
+/// A loopback bind reads named statement files from each ledger's import folder.
+/// A remote bind, or any bind started with remote access allowed, accepts inline
+/// statement content only.
 ///
 /// # Errors
 ///
@@ -487,7 +490,8 @@ pub fn serve_http(
     serve_http_router(bind, allow_remote, |config| {
         let passphrase = cli.resolve_passphrase()?;
         let targets = open_targets(cli, |path| cli.open_standalone_ledger(path, passphrase))?;
-        let server = host_server(cli, read_only, NoHostTools)?;
+        let mut server = host_server(cli, read_only, NoHostTools)?;
+        server.ledger.statement_files = statement_files_for(bind, allow_remote);
         Ok(build_router(cli, targets, config, server))
     })
 }
@@ -509,6 +513,19 @@ pub fn serve_http_with_targets(
     serve_http_router(bind, allow_remote, |config| {
         http_router_with_ledger_targets(cli, targets, read_only, config, NoHostTools)
     })
+}
+
+/// Whether a standalone HTTP service may read named statement files.
+///
+/// Only a loopback bind that was not opened to remote clients reads the
+/// owner's import folder. `--allow-remote` signals that callers may be on
+/// another machine, for example behind a tunnel, even on a loopback bind.
+fn statement_files_for(bind: SocketAddr, allow_remote: bool) -> super::StatementFiles {
+    if bind.ip().is_loopback() && !allow_remote {
+        super::StatementFiles::LocalFolder
+    } else {
+        super::StatementFiles::InlineOnly
+    }
 }
 
 fn serve_http_router(
@@ -546,4 +563,32 @@ fn serve_http_router(
                 .await;
             result.map_err(CliError::from)
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::statement_files_for;
+    use crate::mcp::statement_file::StatementFiles;
+    use std::net::SocketAddr;
+
+    #[test]
+    fn only_a_private_loopback_bind_reads_statement_files() -> Result<(), std::net::AddrParseError>
+    {
+        let cases = [
+            ("127.0.0.1:0", false, StatementFiles::LocalFolder),
+            ("[::1]:0", false, StatementFiles::LocalFolder),
+            ("127.0.0.1:0", true, StatementFiles::InlineOnly),
+            ("0.0.0.0:0", true, StatementFiles::InlineOnly),
+            ("192.0.2.1:0", true, StatementFiles::InlineOnly),
+        ];
+        for (bind, allow_remote, expected) in cases {
+            let bind: SocketAddr = bind.parse()?;
+            assert_eq!(
+                statement_files_for(bind, allow_remote),
+                expected,
+                "{bind} {allow_remote}"
+            );
+        }
+        Ok(())
+    }
 }
