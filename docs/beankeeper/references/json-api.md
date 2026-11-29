@@ -63,6 +63,8 @@ The `companies` array contains the exported companies with their accounts and tr
 | `UNDO_INELIGIBLE` | Current ledger state blocks the receipt's undo (exit 3) |
 | `UNAUTHORIZED` | Missing required, invalid, expired, revoked or untrusted agent token (exit 6) |
 | `FORBIDDEN` | Verified token lacks the required capability (exit 7) |
+| `BATCH_LIMIT_EXCEEDED` | A bulk correction matched more lines than one batch allows (exit 3). `error.details` has `limit` and `matched`. |
+| `SELECTION_CHANGED` | A bulk correction's lines differ from its dry run or frozen proposal, so nothing was written (exit 3). `error.details` has `previewed` and `current`, and `ineligible` lines for a proposal. |
 | `STATEMENT_FILE` | A named statement file cannot be used (exit 3). `error.details.reason` is `unavailable`, `folder_unavailable`, `missing`, `not_regular`, `too_large` or `unreadable`. Details may include `file`, `folder` and `max_bytes`, never file contents. |
 | `GENERAL` | Other error |
 | `IO` | File I/O error |

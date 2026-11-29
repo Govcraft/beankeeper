@@ -1,3 +1,5 @@
+use std::fmt::Write as _;
+
 use serde::Serialize;
 
 use crate::{
@@ -240,6 +242,31 @@ fn undo_message(outcome: &ReceiptUndoOutcome) -> String {
         }
         ReceiptUndoOutcome::Single(UndoOutcome::Archived { account, .. }) => {
             format!("Archived account {account}. Its history is still in your books.")
+        }
+        ReceiptUndoOutcome::Single(UndoOutcome::BatchReversed {
+            batch_receipt,
+            reversals,
+            already_reversed,
+            ..
+        }) => {
+            let plural = if reversals.len() == 1 { "" } else { "s" };
+            let mut message = format!(
+                "Reversed {} recategorization{plural} of batch receipt #{batch_receipt}.",
+                reversals.len()
+            );
+            if !already_reversed.is_empty() {
+                let earlier = if already_reversed.len() == 1 {
+                    " was"
+                } else {
+                    "s were"
+                };
+                let _ = write!(
+                    message,
+                    " {} recategorization{earlier} already reversed and left unchanged.",
+                    already_reversed.len()
+                );
+            }
+            message
         }
     }
 }

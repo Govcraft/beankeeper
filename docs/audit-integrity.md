@@ -296,3 +296,17 @@ leave the live books. New posting references must resolve when appended, and
 verification checks references in the current bookkeeping history. Restoring
 keeps the live high-water marks for bookkeeping IDs so later writes cannot
 reuse IDs already present in history.
+
+## Schema v56 bulk correction receipts
+
+A bulk recategorization records one ordinary `recategorize` receipt per moved
+line, so each receipt keeps the hash format, posting link, and verification of
+the single form. Each receipt's payload also carries a `batch` object with a
+shared key, the line's position, and the batch size. The first receipt also
+stores the bulk request, which an exact retry by reference must match.
+
+An undo of any receipt in the batch reverses every line in one write. Each
+line's reversal links back to that line's receipt through `undo_of`, so a
+retry returns the recorded outcome and a partial undo cannot be recorded.
+Schema v56 adds no tables. It stops older binaries, which would undo only one
+line, from opening a ledger that may hold batch receipts or bulk proposals.

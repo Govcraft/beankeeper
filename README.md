@@ -615,6 +615,7 @@ Use the [contractor worksheet](docs/contractor-tax.md) to review actual payments
 | `account_list`, `account_show`, `account_create`, `account_rename`, `account_classify` | Inspect, create, rename, and classify accounts |
 | `txn_import` | Import balanced JSON journals into one company. Pass `transactions` and optionally `currency`, `on_conflict`, or `dry_run`. Requires Direct posting authority. |
 | `txn_post`, `txn_settle_hold`, `txn_reverse`, `txn_recategorize`, `txn_meta_set`, `txn_meta_unset` | Record and correct postings, settle holds, or edit annotations |
+| `txn_bulk_recategorize`, `txn_bulk_associate`, `txn_bulk_attribute` | Correct up to 500 lines matched by `txn_list` filters in one atomic batch, with a dry run first |
 | `txn_link` | Record an undoable relationship between two transactions in the same book |
 | `txn_list`, `txn_show`, `txn_clear`, `txn_reconcile` | Inspect transactions, clear entries and check intercompany links |
 | `txn_propose`, `txn_proposals`, `txn_approve`, `txn_reject` | Submit, inspect and resolve pending proposals |
@@ -776,6 +777,18 @@ nets sales, fees, and chargebacks, pass `split` lines instead of
 `--tax ACCOUNT=CATEGORY` on the CLI. Amounts are on the source line's side, negative for the opposite side,
 and must total the source line. The split posts one journal with one receipt
 and undoes as a unit.
+
+To correct many lines at once, call `txn_bulk_recategorize` with the source
+`account`, `to_account`, and the `txn_list` filters, or run
+`bk txn bulk recategorize`. Pass `dry_run: true` first to see the matched count,
+debit, credit and net totals per currency, a sample and a `selection_token`,
+then pass that token to apply exactly those lines. If the lines changed in the
+meantime, the call returns `SELECTION_CHANGED` and writes nothing. The batch
+moves each line as `txn_recategorize` would, applies atomically up to 500
+lines, and returns one `receipt_id` that `audit_undo` reverses as a unit.
+`txn_bulk_associate` and `txn_bulk_attribute` use the same filters to link a
+counterparty or attribute a project. Association skips transactions linked to
+another counterparty unless `replace_existing` is true.
 
 See the [MCP command reference](docs/beankeeper/references/commands.md#mcp) for
 tool arguments and the [intentional CLI-only mutations](docs/beankeeper/references/commands.md#intentional-cli-only-mutations)

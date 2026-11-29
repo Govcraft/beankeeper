@@ -60,6 +60,7 @@ pub use corrections::{
     CorrectionProposal, approve as approve_correction, get as get_correction,
     list as list_corrections, reject as reject_correction,
 };
+pub mod bulk;
 pub mod recategorize;
 pub use account_rename::DuplicateAccountName;
 pub(super) mod catalog;

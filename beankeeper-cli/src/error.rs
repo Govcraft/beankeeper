@@ -147,6 +147,10 @@ pub enum CliError {
     RecategorizeBlocked(RecategorizeBlock),
     /// A request did not identify exactly one posted line.
     LineSelection(LineSelectionError),
+    /// A bulk correction selector matched more lines than one batch may change.
+    BatchLimit(crate::db::audit::bulk::BatchLimit),
+    /// A bulk correction would change other lines than the ones reviewed.
+    SelectionChanged(crate::db::audit::bulk::SelectionChanged),
     /// Cleared entries do not match the statement ending balance.
     StatementDiscrepancy(StatementDiscrepancy),
     /// A named statement file cannot be read from the import folder.
@@ -197,6 +201,10 @@ pub enum ErrorCode {
     RecategorizeBlocked,
     /// An account occurs on several lines of the selected transaction.
     AmbiguousEntry,
+    /// A bulk correction selector matched more than the batch limit.
+    BatchLimitExceeded,
+    /// A bulk correction's lines differ from the reviewed dry run or proposal.
+    SelectionChanged,
     /// Cleared entries do not match the statement ending balance.
     StatementDiscrepancy,
     /// A named statement file is unavailable, missing, oversized, or unreadable.
@@ -236,6 +244,8 @@ impl ErrorCode {
             Self::DuplicateAccountName => "DUPLICATE_ACCOUNT_NAME",
             Self::RecategorizeBlocked => "RECATEGORIZE_BLOCKED",
             Self::AmbiguousEntry => "AMBIGUOUS_ENTRY",
+            Self::BatchLimitExceeded => "BATCH_LIMIT_EXCEEDED",
+            Self::SelectionChanged => "SELECTION_CHANGED",
             Self::StatementDiscrepancy => "STATEMENT_DISCREPANCY",
             Self::StatementFile => "STATEMENT_FILE",
             Self::UndoUnsupported => "UNDO_UNSUPPORTED",
@@ -259,6 +269,8 @@ impl ErrorCode {
             | Self::DuplicateAccountName
             | Self::RecategorizeBlocked
             | Self::AmbiguousEntry
+            | Self::BatchLimitExceeded
+            | Self::SelectionChanged
             | Self::StatementDiscrepancy
             | Self::StatementFile
             | Self::UndoOwnerOnly
@@ -315,6 +327,8 @@ impl CliError {
             ) => ErrorCode::NotFound,
             Self::RecategorizeBlocked(_) => ErrorCode::RecategorizeBlocked,
             Self::LineSelection(LineSelectionError::Ambiguous { .. }) => ErrorCode::AmbiguousEntry,
+            Self::BatchLimit(_) => ErrorCode::BatchLimitExceeded,
+            Self::SelectionChanged(_) => ErrorCode::SelectionChanged,
             Self::ReceiptUndo(ReceiptUndoError::OwnerOnly { .. }) => ErrorCode::UndoOwnerOnly,
             Self::ReceiptUndo(ReceiptUndoError::Unsupported(_)) => ErrorCode::UndoUnsupported,
             Self::ReceiptUndo(ReceiptUndoError::Ineligible { .. }) => ErrorCode::UndoIneligible,
@@ -388,6 +402,8 @@ impl fmt::Display for CliError {
             Self::ReversalBlocked(e) => write!(f, "{e}"),
             Self::RecategorizeBlocked(e) => write!(f, "{e}"),
             Self::LineSelection(e) => write!(f, "{e}"),
+            Self::BatchLimit(e) => write!(f, "{e}"),
+            Self::SelectionChanged(e) => write!(f, "{e}"),
             Self::StatementDiscrepancy(e) => write!(f, "{e}"),
             Self::StatementFile(e) => write!(f, "{e}"),
             Self::SchemaMismatch { stored, expected } => write!(
@@ -411,6 +427,8 @@ impl std::error::Error for CliError {
             Self::ReversalBlocked(e) => Some(e),
             Self::RecategorizeBlocked(e) => Some(e),
             Self::LineSelection(e) => Some(e),
+            Self::BatchLimit(e) => Some(e),
+            Self::SelectionChanged(e) => Some(e),
             Self::StatementDiscrepancy(e) => Some(e),
             Self::StatementFile(e) => Some(e),
             Self::WriteDenied { reason, .. } => Some(reason),

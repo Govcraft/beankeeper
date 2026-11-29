@@ -251,6 +251,30 @@ listing is empty, or read `net_debit_total` and `net_credit_total` from
 `report` with `kind: "balance"` (`net_total_debits` and `net_total_credits`
 per account for `kind: "ledger"`). Undoing a move restores the original
 listing.
+To correct many lines at once, use `txn_bulk_recategorize` or
+`bk txn bulk recategorize`. Select lines with the `txn_list` filters plus the
+required source `account`. Every bulk call needs a narrowing filter (an
+account, date, description, amount bound, reference, metadata or tax
+category) and refuses empty text filters. Always call it first with
+`dry_run: true` and report the matched count, the per-currency `debit`,
+`credit` and `net` totals, any `excluded` lines and the sample to the owner.
+Then apply with the dry run's `selection_token`. If the filters now match
+other lines, the call returns `SELECTION_CHANGED` with `details.previewed` and
+`details.current` and writes nothing; run a new dry run and confirm again.
+Lines of earlier corrections are listed but not moved again, and appear in
+`excluded` with reason `correction_posting`. The applied batch posts one
+correction per line, exactly as `txn_recategorize` does, and returns one
+`receipt_id`. Undoing that receipt, or any line's receipt, with `audit_undo`
+reverses every move still in effect and lists moves already reversed another
+way in `already_reversed`. A selector that matches more than 500 lines returns
+`BATCH_LIMIT_EXCEEDED` with `details.limit` and `details.matched`. Narrow it,
+for example by date range, and run each part. Use `txn_bulk_associate` to link
+matched transactions to one customer or vendor. It skips transactions linked
+to another customer or vendor unless `replace_existing` is true, and reports
+the counts in `association`. Use `txn_bulk_attribute` to attribute each
+matched entry in full to one project. Under propose-only access each call
+returns one pending proposal that freezes the matched lines; approval applies
+exactly those lines or fails with `SELECTION_CHANGED` and `details.ineligible`.
 
 For a card authorization, use `txn_post` with `status: "pending"` or
 `bk txn post --status pending`. Supply one debit and one credit on different
@@ -656,6 +680,7 @@ older binaries. `verify` detects mismatched or missing cutoff state.
 | `bk txn settle-hold` | Replace a card authorization with the actual posted charge and retain its history. |
 | `bk txn reverse ID` | Apply or propose a linked mirror transaction (alias `void`). Reconciled originals cannot be reversed. |
 | `bk txn recategorize` | Move one posted line to another account, or split it across several, and return a receipt for one-step undo. |
+| `bk txn bulk recategorize/associate/attribute` | Correct up to 500 lines matched by `txn list` filters in one atomic batch; `--dry-run` previews the count, totals, sample and selection token for `--selection-token`. |
 | `bk txn show ID` | Display a single transaction with entries, their cleared/remaining amounts and individual clearings |
 | `bk bank-feed connect/disconnect/sync` | Map a Plaid account, disconnect it, or poll it using host credentials. Sync stages activity for review. |
 | `bk bank-feed connections/show/list/review` | Inspect the connection and staged transactions before choosing a match. |

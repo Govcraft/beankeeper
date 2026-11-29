@@ -374,6 +374,152 @@ pub(crate) struct RecategorizeSplitLine {
     pub memo: Option<String>,
 }
 
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TxnBulkRecategorize {
+    pub company: Company,
+    /// Source account. Selects the line to move in each matched transaction.
+    pub account: Account,
+    /// Active account to receive each matched line.
+    pub to_account: Account,
+    /// First transaction date to match (inclusive).
+    pub from: Option<Date>,
+    /// Last transaction date to match (inclusive).
+    pub to: Option<Date>,
+    /// Case-insensitive substring of the transaction description.
+    pub description: Option<String>,
+    /// Exclusive minimum entry amount in major units.
+    pub amount_gt: Option<Amount>,
+    /// Exclusive maximum entry amount in major units.
+    pub amount_lt: Option<Amount>,
+    /// Exact entry amount in major units.
+    pub amount_eq: Option<Amount>,
+    /// Currency code. Required with an amount filter if the company uses multiple currencies.
+    #[serde(default, deserialize_with = "deserialize_optional_currency")]
+    #[schemars(with = "Option<Text<Currency>>")]
+    pub currency: Option<Currency>,
+    /// Exact reference of the original transactions to match.
+    pub reference: Option<Reference>,
+    /// Case-insensitive substring of the transaction metadata.
+    pub metadata: Option<String>,
+    /// Exact `KEY=VALUE` matches on top-level metadata keys, combined with AND.
+    #[serde(default, deserialize_with = "deserialize_structured")]
+    pub meta: Vec<String>,
+    /// Exact entry tax category to match.
+    pub tax_category: Option<String>,
+    #[serde(default)]
+    #[schemars(schema_with = "optional_direction_schema")]
+    pub direction: Option<DebitOrCredit>,
+    /// Validate the batch and return the matched count, totals, a sample and a `selection_token` without writing.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// The `selection_token` from a dry run. If the filters now match other lines, nothing is written and `SELECTION_CHANGED` is returned.
+    pub selection_token: Option<Text<crate::db::audit::bulk::SelectionToken>>,
+    /// YYYY-MM-DD posting date. Defaults to each source transaction's date.
+    pub date: Option<Date>,
+    /// Tax category for each destination line. Defaults to each source line's category.
+    pub to_tax_category: Option<String>,
+    /// Description for each correcting posting.
+    pub posting_description: Option<String>,
+    /// Idempotency reference for the batch. Use `on_conflict` "skip" for an exact retry.
+    pub posting_reference: Option<Reference>,
+    pub on_conflict: Option<OnConflictArg>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TxnBulkAssociate {
+    pub company: Company,
+    /// Active customer or vendor to link to each matched transaction.
+    pub counterparty: crate::db::counterparties::CounterpartyId,
+    /// Replace links to other customers or vendors. By default those transactions are skipped and counted.
+    #[serde(default)]
+    pub replace_existing: bool,
+    /// Optional entry account that matched transactions must use.
+    pub account: Option<Account>,
+    /// First transaction date to match (inclusive).
+    pub from: Option<Date>,
+    /// Last transaction date to match (inclusive).
+    pub to: Option<Date>,
+    /// Case-insensitive substring of the transaction description.
+    pub description: Option<String>,
+    /// Exclusive minimum entry amount in major units.
+    pub amount_gt: Option<Amount>,
+    /// Exclusive maximum entry amount in major units.
+    pub amount_lt: Option<Amount>,
+    /// Exact entry amount in major units.
+    pub amount_eq: Option<Amount>,
+    /// Currency code. Required with an amount filter if the company uses multiple currencies.
+    #[serde(default, deserialize_with = "deserialize_optional_currency")]
+    #[schemars(with = "Option<Text<Currency>>")]
+    pub currency: Option<Currency>,
+    /// Exact reference of the original transactions to match.
+    pub reference: Option<Reference>,
+    /// Case-insensitive substring of the transaction metadata.
+    pub metadata: Option<String>,
+    /// Exact `KEY=VALUE` matches on top-level metadata keys, combined with AND.
+    #[serde(default, deserialize_with = "deserialize_structured")]
+    pub meta: Vec<String>,
+    /// Exact entry tax category to match.
+    pub tax_category: Option<String>,
+    #[serde(default)]
+    #[schemars(schema_with = "optional_direction_schema")]
+    pub direction: Option<DebitOrCredit>,
+    /// Validate the batch and return the matched count, totals, a sample and a `selection_token` without writing.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// The `selection_token` from a dry run. If the filters now match other lines, nothing is written and `SELECTION_CHANGED` is returned.
+    pub selection_token: Option<Text<crate::db::audit::bulk::SelectionToken>>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TxnBulkAttribute {
+    pub company: Company,
+    /// Revenue or expense account. Selects the entry to attribute in each matched transaction.
+    pub account: Account,
+    /// Project to receive the full amount of each matched entry.
+    pub project: crate::db::projects::ProjectId,
+    /// First transaction date to match (inclusive).
+    pub from: Option<Date>,
+    /// Last transaction date to match (inclusive).
+    pub to: Option<Date>,
+    /// Case-insensitive substring of the transaction description.
+    pub description: Option<String>,
+    /// Exclusive minimum entry amount in major units.
+    pub amount_gt: Option<Amount>,
+    /// Exclusive maximum entry amount in major units.
+    pub amount_lt: Option<Amount>,
+    /// Exact entry amount in major units.
+    pub amount_eq: Option<Amount>,
+    /// Currency code. Required with an amount filter if the company uses multiple currencies.
+    #[serde(default, deserialize_with = "deserialize_optional_currency")]
+    #[schemars(with = "Option<Text<Currency>>")]
+    pub currency: Option<Currency>,
+    /// Exact reference of the original transactions to match.
+    pub reference: Option<Reference>,
+    /// Case-insensitive substring of the transaction metadata.
+    pub metadata: Option<String>,
+    /// Exact `KEY=VALUE` matches on top-level metadata keys, combined with AND.
+    #[serde(default, deserialize_with = "deserialize_structured")]
+    pub meta: Vec<String>,
+    /// Exact entry tax category to match.
+    pub tax_category: Option<String>,
+    #[serde(default)]
+    #[schemars(schema_with = "optional_direction_schema")]
+    pub direction: Option<DebitOrCredit>,
+    /// Validate the batch and return the matched count, totals, a sample and a `selection_token` without writing.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// The `selection_token` from a dry run. If the filters now match other lines, nothing is written and `SELECTION_CHANGED` is returned.
+    pub selection_token: Option<Text<crate::db::audit::bulk::SelectionToken>>,
+    /// YYYY-MM-DD effective date. Defaults to each entry's transaction date.
+    pub date: Option<Date>,
+    /// Whether each split may be billed to the project's customer. Defaults to internal.
+    #[serde(default)]
+    pub billable: crate::db::projects::BillableState,
+}
+
 /// Exactly one way to identify the original authorization.
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(untagged, deny_unknown_fields)]
@@ -1248,7 +1394,7 @@ pub(crate) struct AgingInput {
     #[schemars(with = "Option<Text<Currency>>")]
     pub currency: Option<Currency>,
     /// How payments meet charges. `specific` (default) applies document
-    /// allocations exactly, then a linked payment (a `txn_link` kind payment
+    /// allocations exactly, then a linked payment (a `payment` transaction
     /// link, else `link_key` metadata) to its charge, and the rest
     /// oldest-first; `fifo` ignores allocations and links.
     pub method: Option<AgingMethodArg>,
