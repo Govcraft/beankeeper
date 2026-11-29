@@ -2213,6 +2213,8 @@ pub struct PostingArgs {
     pub correlate: Option<PartnerTransactionId>,
 
     /// Idempotency key -- rejects duplicate posts with the same reference per company.
+    /// Must not start with the reserved `txn:` prefix (any case), which settlement
+    /// links use for transaction IDs.
     #[arg(short = 'r', long)]
     pub reference: Option<String>,
 
@@ -3023,12 +3025,14 @@ EXAMPLES:\n  \
     /// apply debit-side settlements, so the same command works for AR and AP.
     #[command(after_help = "\
 MATCHING (--method):\n  \
+    specific  a settlement linked to a charge is applied to that charge first;\n            \
+    any excess, and unlinked settlements, fall back to FIFO (default).\n            \
+    Books without links age exactly as under fifo.\n  \
     fifo      every settlement (payment, credit note, reversal) is applied to\n            \
-    the oldest open charges first (default).\n  \
-    specific  a settlement whose metadata links to a charge is applied to that\n            \
-    charge first; any excess, and unlinked settlements, fall back to FIFO.\n\
+    the oldest open charges first; links are ignored.\n\
 \n  \
-    The link lives in the settlement's JSON metadata under --link-key\n  \
+    A settlement links to a charge with `txn link PAYMENT CHARGE --kind\n  \
+    payment`, or through its JSON metadata under --link-key\n  \
     (default `applies_to`): the charge's reference (string, as given to\n  \
     `txn post -r`; \"#42\" is a reference too), its transaction id written\n  \
     \"txn:42\" (or the number 42), or an array of these (applied in order).\n  \
@@ -3039,11 +3043,20 @@ MATCHING (--method):\n  \
     link to a missing transaction, to one that is not a charge on this\n  \
     account, to a later charge, or to another counterparty's charge is\n  \
     ignored with a warning naming the transaction it resolved to, the\n  \
-    settlement is applied FIFO, and it is listed under `unmatched_links`.\n\
+    settlement is applied FIFO, and it is listed under `unmatched_links`.\n  \
+    Payment links get the same checks. When a settlement has payment links\n  \
+    they are used, and a metadata link naming other transactions is listed\n  \
+    as `disagrees_with_payment_link`.\n\
+\n\
+MATCHING SUMMARY:\n  \
+    Every format reports how many settlements, and how much money, were\n  \
+    applied by link and how much oldest-first (FIFO); the table adds a note\n  \
+    when anything was applied FIFO. With --detail each open charge lists the\n  \
+    settlements applied to it and how (JSON open items always carry them).\n\
 \n\
 CREDITS AND REVERSALS:\n  \
     Any net decrease (payment, credit note, write-off, invoice reversal) is a\n  \
-    settlement; link it with --method specific to cancel a particular charge.\n  \
+    settlement; link it to cancel a particular charge.\n  \
     Any net increase (invoice, refund paid out, payment chargeback) is a charge\n  \
     that first consumes unapplied credit. Settlements beyond the open charges\n  \
     are unapplied credit: the Net column is then negative and marked CR.\n\
@@ -3086,8 +3099,9 @@ EXAMPLES:\n  \
     Disputed receivables only (at their original age):\n    \
     $ bk --company acme report aging --account 1100 --filter-metadata status=disputed\n\
     \n  \
-    Payments linked to invoices via -m '{\"applies_to\":\"INV-101\"}':\n    \
-    $ bk --company acme report aging --account 1100 --method specific\n\
+    Payments linked to invoices (txn link 57 42 --kind payment, or\n    \
+    -m '{\"applies_to\":\"INV-101\"}') are honoured by default; for FIFO:\n    \
+    $ bk --company acme report aging --account 1100 --method fifo\n\
     \n  \
     Custom buckets, grouped by the `customer` metadata key:\n    \
     $ bk --company acme report aging --account 1100 --buckets 15,45 --group-by-metadata customer\
@@ -3108,7 +3122,8 @@ EXAMPLES:\n  \
     AR/AP statement payments, with short pays kept on their original charges:\n    \
     $ bk --company acme report reconciliation --mode settlement --account 1210 --statement S1 --statement-balance 1620\n\n\
     Settlement mode requires --statement and an asset or liability account.\n  \
-    Link credits with transaction metadata applies_to (or --link-key KEY).\
+    Link credits with txn link PAYMENT CHARGE --kind payment, or with\n  \
+    transaction metadata applies_to (or --link-key KEY).\
 ")]
     Reconciliation(ReconciliationCommandArgs),
 
@@ -3169,13 +3184,13 @@ pub struct AgingCommandArgs {
     #[arg(long)]
     pub currency: Option<Currency>,
 
-    /// How settlements are matched to charges.
+    /// How settlements are matched to charges (default: specific).
     #[arg(long, value_enum)]
     pub method: Option<AgingMethodArg>,
 
     /// Metadata key holding a settlement's link to a charge (reference, or
-    /// transaction id as `txn:<id>`); default `applies_to`. Only used with
-    /// `--method specific`.
+    /// transaction id as `txn:<id>`); default `applies_to`. Not used with
+    /// `--method fifo`.
     #[arg(long, value_name = "KEY")]
     pub link_key: Option<String>,
 
@@ -3372,9 +3387,9 @@ fn account_type_parser() -> impl clap::builder::TypedValueParser<Value = Account
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AgingMethodArg {
     /// Apply every settlement to the oldest open charges.
-    #[default]
     Fifo,
-    /// Apply linked settlements to their charge first, then FIFO.
+    /// Apply linked settlements to their charge first, then FIFO (default).
+    #[default]
     Specific,
 }
 

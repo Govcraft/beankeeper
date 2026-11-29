@@ -663,3 +663,139 @@ fn typed_settlement_exposes_charge_and_payment_money() -> Result<(), Box<dyn std
     assert_eq!(cli["applied_settlements"][0]["amount_display"], "90.00");
     Ok(())
 }
+
+impl Ledger {
+    /// Record `txn link PAYMENT CHARGE --kind payment`.
+    fn link_payment(&self, payment: i64, charge: i64) {
+        self.ok(&[
+            "txn",
+            "link",
+            &payment.to_string(),
+            &charge.to_string(),
+            "--kind",
+            "payment",
+        ]);
+    }
+}
+
+#[test]
+fn typed_payment_links_settle_charges_and_win_over_disagreeing_metadata() {
+    for payable in [false, true] {
+        let l = Ledger::new(payable);
+        let p1 = l.post("P1", "100", false, "", "2026-10-01");
+        let p2 = l.post("P2", "50", false, "", "2026-10-02");
+        // Only a typed link: no missing_link reason.
+        let pay = l.post("PAY", "100", true, "", "2026-10-20");
+        l.link_payment(pay, p1);
+        // The metadata names P1 but the typed link names P2.
+        let other = l.post("PAY2", "50", true, r#"{"applies_to":"P1"}"#, "2026-10-21");
+        l.link_payment(other, p2);
+        for (reference, amount) in [("P1", "100"), ("P2", "50")] {
+            l.clear(reference, amount, "S1", "2026-10-31");
+        }
+        let d = l.report("150", &[]);
+        assert_eq!(d["uncleared_count"], 0, "{d}");
+        let applied = d["applied_settlements"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(applied.len(), 2, "{d}");
+        assert_eq!(
+            applied[0]["charge_transaction_ids"],
+            serde_json::json!([p1])
+        );
+        assert_eq!(applied[0]["reasons"], serde_json::json!([]));
+        let link = &applied[0]["links"][0];
+        assert_eq!(link["source"], "payment_link");
+        assert_eq!(link["link"], format!("txn:{p1}"));
+        assert_eq!(link["resolved"]["resolved_by"], "payment_link");
+        assert!(link["reason"].is_null());
+
+        assert_eq!(
+            applied[1]["charge_transaction_ids"],
+            serde_json::json!([p2])
+        );
+        assert_eq!(
+            applied[1]["reasons"],
+            serde_json::json!(["disagrees_with_payment_link"])
+        );
+        // The applied payment link first, then the metadata link it overrides.
+        let links = applied[1]["links"].as_array().cloned().unwrap_or_default();
+        assert_eq!(links[0]["source"], "payment_link");
+        assert!(links[0]["reason"].is_null());
+        assert_eq!(links[1]["source"], "metadata");
+        assert_eq!(links[1]["link"], "P1");
+        assert_eq!(links[1]["reason"], "disagrees_with_payment_link");
+    }
+}
+
+#[test]
+fn a_typed_payment_link_to_a_non_charge_keeps_the_settlement_unmatched() {
+    let l = Ledger::new(false);
+    l.post("P1", "100", false, "", "2026-10-01");
+    let earlier = l.post("PAY0", "5", true, "", "2026-10-05");
+    let pay = l.post("PAY", "10", true, "", "2026-10-20");
+    l.link_payment(pay, earlier);
+    l.clear("PAY", "10", "S1", "2026-10-31");
+    let d = l.report("10", &[]);
+    let unmatched = d["unmatched_settlements"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let row = unmatched
+        .iter()
+        .find(|s| s["reference"] == "PAY")
+        .unwrap_or_else(|| panic!("PAY unmatched: {d}"));
+    assert_eq!(row["reasons"], serde_json::json!(["not_a_charge"]));
+    assert_eq!(row["links"][0]["source"], "payment_link");
+    assert_eq!(row["links"][0]["reason"], "not_a_charge");
+    assert_eq!(row["charge_transaction_ids"], serde_json::json!([]));
+}
+
+#[test]
+fn a_payment_link_reversed_on_the_statement_account_has_its_own_reason() {
+    let l = Ledger::new(false);
+    l.ok(&["account", "create", "1300", "1300", "--type", "asset"]);
+    l.post("P1", "100", false, "", "2026-10-01");
+    // A transfer between two receivables and its return: T settles 1200 and
+    // charges 1300; S charges 1200 and settles 1300.
+    let transfer = |reference: &str, debit: &str, credit: &str, date: &str| {
+        let text = l.ok(&[
+            "--json",
+            "txn",
+            "post",
+            "-d",
+            reference,
+            "--date",
+            date,
+            "--debit",
+            &format!("{debit}:50"),
+            "--credit",
+            &format!("{credit}:50"),
+            "--reference",
+            reference,
+        ]);
+        let json: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("post: {e}"));
+        json["data"]["id"]
+            .as_i64()
+            .unwrap_or_else(|| panic!("post id: {json}"))
+    };
+    let t = transfer("XFER-T", "1300", "1200", "2026-10-10");
+    let s = transfer("XFER-S", "1200", "1300", "2026-10-11");
+    // Correct on 1300 (S pays T), so `txn link` accepts it.
+    l.link_payment(s, t);
+    l.clear("XFER-T", "50", "S1", "2026-10-31");
+    let d = l.report("50", &[]);
+    let row = d["unmatched_settlements"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .find(|s| s["reference"] == "XFER-T")
+        .unwrap_or_else(|| panic!("XFER-T unmatched: {d}"));
+    assert_eq!(row["reasons"], serde_json::json!(["reversed_direction"]));
+    assert_eq!(row["links"][0]["source"], "payment_link");
+    assert_eq!(row["links"][0]["link"], format!("txn:{s}"));
+    assert_eq!(row["links"][0]["reason"], "reversed_direction");
+    assert_eq!(row["charge_transaction_ids"], serde_json::json!([]));
+}

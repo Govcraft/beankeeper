@@ -11,8 +11,8 @@ use serde::{Serialize, Serializer, ser::SerializeMap};
 
 use super::{EntryQuery, EntryRow, ReconciliationReport, UnclearedEntry, minor, money, sum_money};
 use crate::commands::report_aging::{
-    self, CompanyLinks, LinkResolver as _, LinkSpec, Movement, ResolvedLink, TargetIndex,
-    UnmatchedReason,
+    self, CompanyLinks, LinkResolver as _, LinkSource, Movement, PaymentLinks, PlanEntry,
+    ResolvedLink, TargetIndex, UnmatchedReason,
 };
 use crate::db::{companies::Company, connection::ReadConn};
 use crate::error::CliError;
@@ -71,6 +71,8 @@ pub struct Settlement {
 /// One link target of a settlement and what it resolved to.
 #[derive(Debug, Clone, Serialize)]
 pub struct SettlementLink {
+    /// `payment_link` or `metadata`.
+    pub source: LinkSource,
     /// The target as written (trimmed).
     pub link: serde_json::Value,
     /// The transaction it resolved to (`null` when it names none).
@@ -181,6 +183,7 @@ fn postings(
     rows: Vec<EntryRow>,
     normal: DebitOrCredit,
     link_key: &str,
+    payment_links: &PaymentLinks,
 ) -> Result<Vec<Posting>, CliError> {
     let mut grouped: BTreeMap<TransactionId, Vec<EntryRow>> = BTreeMap::new();
     for row in rows {
@@ -211,7 +214,8 @@ fn postings(
             row.reference.clone(),
             row.amount.into(),
             report_aging::parse_link_spec(row.metadata.as_deref(), link_key),
-        )?;
+        )?
+        .with_payment_links(payment_links);
         result.push(Posting { row, movement });
     }
     result.sort_by_key(|p| {
@@ -298,10 +302,10 @@ pub(super) fn apply(
     let (all, selected) = load_postings(conn, company.slug().as_str(), &report, link_key)?;
     let index = TargetIndex::new(all.iter().map(|p| &p.movement));
     let mut links = CompanyLinks::default();
-    links.add(
+    links.add_movements(
         conn,
         company.slug().as_str(),
-        all.iter().filter_map(|p| p.movement.links()),
+        all.iter().map(|p| &p.movement),
     )?;
     let mut charges: BTreeMap<TransactionId, Charge> = all
         .iter()
@@ -416,6 +420,10 @@ fn load_postings(
         )?,
         report.normal_balance,
         link_key,
+        // A statement is reconciled after its period ends, so links recorded
+        // while reconciling it must count: every active link applies here,
+        // whatever the date it was recorded (unlike `report aging --as-of`).
+        &PaymentLinks::load(conn, company, None)?,
     )?;
     Ok((all, selected))
 }
@@ -458,17 +466,13 @@ fn apply_settlements(
             reversals.insert(posting.row.transaction_id);
         }
     }
-    for (posting, amount, link_spec) in ctx
+    for (posting, amount) in ctx
         .all
         .iter()
         .filter(|p| !reversals.contains(&p.row.transaction_id))
-        .filter_map(|p| {
-            p.movement
-                .settlement()
-                .map(|(amount, links)| (p, amount, links))
-        })
+        .filter_map(|p| p.movement.settlement().map(|(amount, _)| (p, amount)))
     {
-        let settlement = match_settlement(ctx, posting, amount, link_spec, &mut linked, charges)?;
+        let settlement = match_settlement(ctx, posting, amount, &mut linked, charges)?;
         // Linked settlements follow charge selection even if their own metadata
         // lacks the filter key. Unmatched credits use their own metadata.
         if settlement
@@ -518,7 +522,6 @@ fn match_settlement(
     ctx: &MatchContext<'_>,
     posting: &Posting,
     amount: i64,
-    link_spec: &LinkSpec,
     linked: &mut BTreeMap<TransactionId, i64>,
     charges: &BTreeMap<TransactionId, Charge>,
 ) -> Result<Settlement, CliError> {
@@ -545,57 +548,75 @@ fn match_settlement(
         reasons: Vec::new(),
         links: Vec::new(),
     };
-    let targets = match link_spec {
-        LinkSpec::None => {
-            result.reasons.push(SettlementReason::MissingLink);
-            return Ok(result);
-        }
-        LinkSpec::Invalid(_) => {
-            result
-                .reasons
-                .push(SettlementReason::Unmatched(UnmatchedReason::Invalid));
-            return Ok(result);
-        }
-        LinkSpec::Targets(targets) => targets,
-    };
+    let check = |r| index.check(r, &posting.movement);
+    let is_charge = |id| index.is_charge(id);
+    let plan = posting.movement.plan_links(links, &check, &is_charge);
+    if plan.entries.is_empty() {
+        result.reasons.push(SettlementReason::MissingLink);
+        return Ok(result);
+    }
     let mut found = Vec::new();
-    for target in targets {
-        let resolved = links.resolve(target);
-        let checked = resolved.map_or(Err(target.unresolved_reason()), |r| {
-            index.check(r, &posting.movement)
-        });
-        let reason = match checked {
-            Ok(charge) => {
+    for entry in plan.entries {
+        let problem = match entry {
+            PlanEntry::Apply(target, charge) => {
                 if !found.contains(&charge) {
                     found.push(charge);
                 }
-                None
+                result.links.push(SettlementLink {
+                    source: target.source(),
+                    link: target.to_json(),
+                    resolved: links.resolve(&target).and_then(|r| links.describe(r)),
+                    reason: None,
+                });
+                continue;
             }
-            Err(mut reason) => {
-                if reason == UnmatchedReason::NotFound
-                    && let Some(r) = resolved
-                {
-                    let on_account: bool = conn.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM entries e JOIN posted_transactions t ON t.id=e.transaction_id AND t.company_slug=e.company_slug WHERE t.id=?1 AND t.company_slug=?2 AND e.account_code=?3 AND t.currency=?4)",
-                        rusqlite::params![r.transaction_id, company, account, currency.code()],
-                        |r| r.get(0),
-                    )?;
-                    reason = if on_account {
-                        UnmatchedReason::AfterAsOf
-                    } else {
-                        UnmatchedReason::NotOnAccount
-                    };
-                }
-                result.reasons.push(SettlementReason::Unmatched(reason));
-                Some(reason)
-            }
+            PlanEntry::Problem(problem) => problem,
         };
+        let mut reason = problem.reason;
+        if reason == UnmatchedReason::NotFound
+            && let Some(r) = problem.resolved
+        {
+            let on_account: bool = conn
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM entries e JOIN posted_transactions t \
+                     ON t.id=e.transaction_id AND t.company_slug=e.company_slug \
+                     WHERE t.id=?1 AND t.company_slug=?2 AND e.account_code=?3 AND t.currency=?4)",
+                )?
+                .query_row(
+                    rusqlite::params![r.transaction_id, company, account, currency.code()],
+                    |r| r.get(0),
+                )?;
+            reason = if on_account {
+                UnmatchedReason::AfterAsOf
+            } else {
+                UnmatchedReason::NotOnAccount
+            };
+        }
+        result.reasons.push(SettlementReason::Unmatched(reason));
         result.links.push(SettlementLink {
-            link: target.to_json(),
-            resolved: resolved.and_then(|r| links.describe(r)),
-            reason,
+            source: problem
+                .target
+                .as_ref()
+                .map_or(LinkSource::Metadata, report_aging::LinkTarget::source),
+            link: problem.link,
+            resolved: problem.resolved.and_then(|r| links.describe(r)),
+            reason: Some(reason),
         });
     }
+    let excess = allocate(&found, amount, linked, charges, &mut result)?;
+    result.excess = money(excess, currency);
+    Ok(result)
+}
+
+/// Fill the usable linked charges in link order, recording each on `result`;
+/// the excess stays on the last one and is returned.
+fn allocate(
+    found: &[report_aging::ResolvedCharge],
+    amount: i64,
+    linked: &mut BTreeMap<TransactionId, i64>,
+    charges: &BTreeMap<TransactionId, Charge>,
+    result: &mut Settlement,
+) -> Result<i64, CliError> {
     let mut excess = amount;
     for (pos, &charge) in found.iter().enumerate() {
         let already = linked.get(&charge.transaction_id).copied().unwrap_or(0);
@@ -619,8 +640,7 @@ fn match_settlement(
             excess = take.checked_sub(room).ok_or_else(super::overflow)?;
         }
     }
-    result.excess = money(excess, currency);
-    Ok(result)
+    Ok(excess)
 }
 
 impl SettlementDetails {
