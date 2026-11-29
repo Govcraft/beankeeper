@@ -15,6 +15,7 @@ use super::input_values::{
     CalendarDate, CompanySlug, DecimalAmount, Month, NonEmpty, PageLimit, PageOffset,
     SecuritySymbol, Text,
 };
+use super::statement_file::{StatementFileError, StatementFileName};
 use crate::cli::ActorFilterArg;
 use crate::commands::{
     reference::TransactionReference,
@@ -598,22 +599,90 @@ struct LedgerStatementSource {
     currency: Currency,
     /// CSV or OFX. QFX is accepted as OFX.
     format: StatementFormat,
-    /// The statement contents.
-    content: StatementContent,
+    /// The statement contents. Supply this or `file`, not both.
+    content: Option<StatementContent>,
+    /// Instead of `content`, the name of a statement file the owner saved in the
+    /// `imports` folder beside a local ledger. Remote connections accept only `content`.
+    file: Option<StatementFileName>,
     /// Optional CSV headers, date format, and amount direction.
     #[serde(default, deserialize_with = "deserialize_structured")]
     csv: Option<CsvMapping>,
+}
+
+/// A statement tool input that can name a file instead of carrying its contents.
+pub(crate) trait StatementFileInput {
+    /// The file to read before conversion, when it is the only source supplied.
+    fn requested_file(&self) -> Option<&StatementFileName>;
+
+    /// Replace the file reference with the contents read from the import folder.
+    #[must_use]
+    fn with_file_content(self, content: StatementContent) -> Self;
+}
+
+impl StatementFileInput for LedgerStatementSource {
+    fn requested_file(&self) -> Option<&StatementFileName> {
+        self.file.as_ref().filter(|_| self.content.is_none())
+    }
+
+    fn with_file_content(self, content: StatementContent) -> Self {
+        Self {
+            content: Some(content),
+            file: None,
+            ..self
+        }
+    }
+}
+
+impl StatementFileInput for LedgerSetupStatementPreview {
+    fn requested_file(&self) -> Option<&StatementFileName> {
+        self.statement.requested_file()
+    }
+
+    fn with_file_content(self, content: StatementContent) -> Self {
+        Self {
+            statement: self.statement.with_file_content(content),
+            ..self
+        }
+    }
+}
+
+impl StatementFileInput for LedgerSetupStatementImport {
+    fn requested_file(&self) -> Option<&StatementFileName> {
+        self.statement.requested_file()
+    }
+
+    fn with_file_content(self, content: StatementContent) -> Self {
+        Self {
+            statement: self.statement.with_file_content(content),
+            ..self
+        }
+    }
 }
 
 impl TryFrom<LedgerStatementSource> for (SetupReference, StatementInput) {
     type Error = CliError;
 
     fn try_from(input: LedgerStatementSource) -> Result<Self, Self::Error> {
+        let content = match (input.content, input.file) {
+            (Some(content), None) => content,
+            // Only a local service resolves file names, before this conversion.
+            (None, Some(_)) => return Err(StatementFileError::Unavailable.into()),
+            (Some(_), Some(_)) => {
+                return Err(CliError::Validation(
+                    "supply statement content or file, not both".into(),
+                ));
+            }
+            (None, None) => {
+                return Err(CliError::Validation(
+                    "supply statement content or file".into(),
+                ));
+            }
+        };
         let request = StatementInput {
             company: input.company.into_inner(),
             accounts: (input.bank.into_inner(), input.suspense.into_inner()).try_into()?,
             currency: input.currency,
-            source: StatementSource::try_from((input.format, input.content, input.csv))?,
+            source: StatementSource::try_from((input.format, content, input.csv))?,
         };
         Ok((input.reference.into_inner(), request))
     }

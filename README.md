@@ -1579,6 +1579,12 @@ The bounded import also matches holds through `bk setup statement-import` and
 `hold_posting_window_days`. Direct grants return an audited batch receipt for
 one-step undo. Propose-only grants return proposal IDs and their matched hold IDs.
 
+A local MCP agent can import a statement without pasting it. Save the export
+in the `imports` folder beside the ledger file, such as `~/books/imports/` for
+`~/books/beankeeper.db`, and the agent passes `file: "january.csv"` instead of
+`content`. Only plain names inside that folder are read. Paths, links and remote
+connections are refused with `STATEMENT_FILE`.
+
 ### Output Formats
 
 Every command supports `--format table` (default), `--format json`, and `--format csv`. The output `--format`/`--json` options work before or after the subcommand (e.g. `bk txn list --format csv`). Import and export use `--input-format` and `--output-format` for their file formats; their legacy local `--format` aliases remain supported. Use `--json` as shorthand:

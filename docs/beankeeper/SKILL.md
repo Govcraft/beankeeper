@@ -51,7 +51,12 @@ bookkeeper in either write mode can call `ledger_setup_book_create`, `ledger_set
 
 Use `ledger_setup_opening_post` for opening balances and
 `ledger_setup_statement_import` for CSV or OFX/QFX statement text. Reuse
-the same reference and inputs on a retry. Report completed changes in plain
+the same reference and inputs on a retry. On a local connection, ask the owner
+to save the export in the `imports` folder beside the ledger file and pass its
+name as `file` instead of pasting `content`. Supply exactly one of the two.
+Confirm the preview's `row_count` and `source_sha256` with the owner. On
+`STATEMENT_FILE`, explain `details.reason` in plain words. For reason
+`unavailable`, send `content` instead. Report completed changes in plain
 language, distinguish newly imported postings from preexisting matches, and
 offer owner undo using the returned `receipt_id`. With an existing propose-only
 credential, opening balances return a `proposal_id` and statement imports
