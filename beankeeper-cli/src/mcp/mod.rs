@@ -122,7 +122,10 @@ impl LedgerAccess {
     /// so clients see the same tools before and after the books are set up.
     #[must_use]
     pub fn tools(self) -> Vec<rmcp::model::Tool> {
-        catalog::router(self).list_all()
+        let mut tools = catalog::router(self).list_all();
+        // A host that lists tools without a ledger never reads named files.
+        StatementFiles::InlineOnly.publish(&mut tools);
+        tools
     }
 }
 
@@ -431,6 +434,7 @@ impl ServerHandler for LedgerServer {
             .map_err(|_| rmcp::ErrorData::internal_error("tool discovery failed", None))?
             .map_err(|error| http::protocol_error(&error))?;
         }
+        self.statement_files.publish(&mut tools);
         let mut result = rmcp::model::ListToolsResult {
             tools,
             ..Default::default()
@@ -762,6 +766,60 @@ mod tests {
                 .map_err(|error| CliError::General(error.to_string()))?;
             dispatch::report(input)?.execute(&db, &Actor::for_mcp(None, None, None))?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn only_connections_that_read_files_offer_the_file_input() -> Result<(), CliError> {
+        const STATEMENT_TOOLS: [&str; 2] = [
+            "ledger_setup_statement_preview",
+            "ledger_setup_statement_import",
+        ];
+        let server = LedgerServer::new(Db::open_in_memory()?, LedgerAccess::ReadWrite);
+        let registered = server.tool_router.list_all();
+        let mut local = registered.clone();
+        StatementFiles::LocalFolder.publish(&mut local);
+        assert_eq!(local, registered);
+        let mut inline = registered.clone();
+        StatementFiles::InlineOnly.publish(&mut inline);
+        assert_eq!(inline, LedgerAccess::ReadWrite.tools());
+
+        for (before, after) in registered.iter().zip(&inline) {
+            if !STATEMENT_TOOLS.contains(&before.name.as_ref()) {
+                assert_eq!(before, after, "{} must be untouched", before.name);
+                continue;
+            }
+            assert!(before.input_schema["properties"]["file"].is_object());
+            let schema = serde_json::to_string(&after.input_schema)
+                .map_err(|error| CliError::General(error.to_string()))?;
+            let description = after.description.as_deref().unwrap_or_default();
+            assert!(after.input_schema["properties"].get("file").is_none());
+            for text in [schema.as_str(), description] {
+                assert!(!text.contains("imports folder"), "{text}");
+                assert!(!text.contains("`file`"), "{text}");
+                assert!(!text.contains("file name"), "{text}");
+            }
+            assert_eq!(
+                after.input_schema["properties"]["content"]["description"],
+                "The statement contents."
+            );
+            assert!(after.input_schema["properties"]["content"].is_object());
+        }
+        let described = |name: &str| {
+            inline
+                .iter()
+                .find(|tool| tool.name == name)
+                .and_then(|tool| tool.description.clone())
+                .unwrap_or_default()
+        };
+        assert!(
+            described("ledger_setup_statement_preview")
+                .ends_with("in an active setup generation. Supply content.")
+        );
+        assert!(
+            described("ledger_setup_statement_import")
+                .starts_with("Submit bounded CSV or OFX statement contents. Direct grants post")
+        );
         Ok(())
     }
 

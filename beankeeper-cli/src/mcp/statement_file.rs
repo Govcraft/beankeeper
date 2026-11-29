@@ -31,6 +31,62 @@ pub(crate) enum StatementFiles {
     LocalFolder,
 }
 
+/// Said in a statement tool's description on connections that read named files.
+const FILE_CLAUSE: &str = ", or on a local connection the file name of a statement saved in the imports folder beside the ledger";
+/// Said in the `content` field's description on connections that read named files.
+const EITHER_SOURCE: &str = " Supply this or `file`, not both.";
+/// The input field that names a statement file.
+const FILE_FIELD: &str = "file";
+
+impl StatementFiles {
+    /// Publish only what this connection accepts.
+    ///
+    /// A connection that takes inline content only does not offer the `file`
+    /// field, so an agent is never shown an input that can only be refused.
+    /// The field still deserializes there and returns the typed
+    /// `STATEMENT_FILE` error, for clients that kept an older tool list.
+    pub(crate) fn publish(self, tools: &mut [rmcp::model::Tool]) {
+        if self == Self::LocalFolder {
+            return;
+        }
+        for tool in tools {
+            hide_file_input(tool);
+        }
+    }
+}
+
+/// Remove the file input and every mention of it from one tool definition.
+/// Tools that never offered it are left untouched.
+fn hide_file_input(tool: &mut rmcp::model::Tool) {
+    let offers_file = tool
+        .input_schema
+        .get("properties")
+        .and_then(|properties| properties.get(FILE_FIELD))
+        .and_then(|field| field.get("description"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|description| description.contains(IMPORT_FOLDER));
+    if !offers_file {
+        return;
+    }
+    let mut schema = (*tool.input_schema).clone();
+    if let Some(properties) = schema
+        .get_mut("properties")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        properties.remove(FILE_FIELD);
+        if let Some(serde_json::Value::String(description)) = properties
+            .get_mut("content")
+            .and_then(|content| content.get_mut("description"))
+        {
+            *description = description.replace(EITHER_SOURCE, "");
+        }
+    }
+    tool.input_schema = std::sync::Arc::new(schema);
+    if let Some(description) = &tool.description {
+        tool.description = Some(description.replace(FILE_CLAUSE, "").into());
+    }
+}
+
 /// One plain file name, without a directory, drive, or traversal component.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StatementFileName(Box<str>);
