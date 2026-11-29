@@ -719,12 +719,13 @@ fn typed_payment_links_settle_charges_and_win_over_disagreeing_metadata() {
             applied[1]["reasons"],
             serde_json::json!(["disagrees_with_payment_link"])
         );
+        // The applied payment link first, then the metadata link it overrides.
         let links = applied[1]["links"].as_array().cloned().unwrap_or_default();
-        assert_eq!(links[0]["source"], "metadata");
-        assert_eq!(links[0]["link"], "P1");
-        assert_eq!(links[0]["reason"], "disagrees_with_payment_link");
-        assert_eq!(links[1]["source"], "payment_link");
-        assert!(links[1]["reason"].is_null());
+        assert_eq!(links[0]["source"], "payment_link");
+        assert!(links[0]["reason"].is_null());
+        assert_eq!(links[1]["source"], "metadata");
+        assert_eq!(links[1]["link"], "P1");
+        assert_eq!(links[1]["reason"], "disagrees_with_payment_link");
     }
 }
 

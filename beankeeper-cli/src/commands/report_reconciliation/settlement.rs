@@ -11,7 +11,7 @@ use serde::{Serialize, Serializer, ser::SerializeMap};
 
 use super::{EntryQuery, EntryRow, ReconciliationReport, UnclearedEntry, minor, money, sum_money};
 use crate::commands::report_aging::{
-    self, CompanyLinks, LinkResolver as _, LinkSource, MatchLinks, Movement, PaymentLinks,
+    self, CompanyLinks, LinkResolver as _, LinkSource, Movement, PaymentLinks, PlanEntry,
     ResolvedLink, TargetIndex, UnmatchedReason,
 };
 use crate::db::{companies::Company, connection::ReadConn};
@@ -420,7 +420,10 @@ fn load_postings(
         )?,
         report.normal_balance,
         link_key,
-        &PaymentLinks::load(conn, company)?,
+        // A statement is reconciled after its period ends, so links recorded
+        // while reconciling it must count: every active link applies here,
+        // whatever the date it was recorded (unlike `report aging --as-of`).
+        &PaymentLinks::load(conn, company, None)?,
     )?;
     Ok((all, selected))
 }
@@ -545,70 +548,59 @@ fn match_settlement(
         reasons: Vec::new(),
         links: Vec::new(),
     };
-    let match_links = posting.movement.match_links(links);
-    match &match_links {
-        MatchLinks::None => {
-            result.reasons.push(SettlementReason::MissingLink);
-            return Ok(result);
-        }
-        MatchLinks::Invalid(_) => {
-            result
-                .reasons
-                .push(SettlementReason::Unmatched(UnmatchedReason::Invalid));
-            return Ok(result);
-        }
-        MatchLinks::Payment {
-            overrides: Some(raw),
-            ..
-        } => {
-            let reason = UnmatchedReason::DisagreesWithPaymentLink;
-            result.reasons.push(SettlementReason::Unmatched(reason));
-            result.links.push(SettlementLink {
-                source: LinkSource::Metadata,
-                link: raw.clone(),
-                resolved: None,
-                reason: Some(reason),
-            });
-        }
-        MatchLinks::Metadata(_) | MatchLinks::Payment { .. } => {}
+    let check = |r| index.check(r, &posting.movement);
+    let is_charge = |id| index.is_charge(id);
+    let plan = posting.movement.plan_links(links, &check, &is_charge);
+    if plan.entries.is_empty() {
+        result.reasons.push(SettlementReason::MissingLink);
+        return Ok(result);
     }
     let mut found = Vec::new();
-    for target in match_links.targets() {
-        let resolved = links.resolve(target);
-        let checked = resolved.map_or(Err(target.unresolved_reason()), |r| {
-            index.check(r, &posting.movement)
-        });
-        let reason = match checked {
-            Ok(charge) => {
+    for entry in plan.entries {
+        let problem = match entry {
+            PlanEntry::Apply(target, charge) => {
                 if !found.contains(&charge) {
                     found.push(charge);
                 }
-                None
+                result.links.push(SettlementLink {
+                    source: target.source(),
+                    link: target.to_json(),
+                    resolved: links.resolve(&target).and_then(|r| links.describe(r)),
+                    reason: None,
+                });
+                continue;
             }
-            Err(mut reason) => {
-                if reason == UnmatchedReason::NotFound
-                    && let Some(r) = resolved
-                {
-                    let on_account: bool = conn.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM entries e JOIN posted_transactions t ON t.id=e.transaction_id AND t.company_slug=e.company_slug WHERE t.id=?1 AND t.company_slug=?2 AND e.account_code=?3 AND t.currency=?4)",
-                        rusqlite::params![r.transaction_id, company, account, currency.code()],
-                        |r| r.get(0),
-                    )?;
-                    reason = if on_account {
-                        UnmatchedReason::AfterAsOf
-                    } else {
-                        UnmatchedReason::NotOnAccount
-                    };
-                }
-                result.reasons.push(SettlementReason::Unmatched(reason));
-                Some(reason)
-            }
+            PlanEntry::Problem(problem) => problem,
         };
+        let mut reason = problem.reason;
+        if reason == UnmatchedReason::NotFound
+            && let Some(r) = problem.resolved
+        {
+            let on_account: bool = conn
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM entries e JOIN posted_transactions t \
+                     ON t.id=e.transaction_id AND t.company_slug=e.company_slug \
+                     WHERE t.id=?1 AND t.company_slug=?2 AND e.account_code=?3 AND t.currency=?4)",
+                )?
+                .query_row(
+                    rusqlite::params![r.transaction_id, company, account, currency.code()],
+                    |r| r.get(0),
+                )?;
+            reason = if on_account {
+                UnmatchedReason::AfterAsOf
+            } else {
+                UnmatchedReason::NotOnAccount
+            };
+        }
+        result.reasons.push(SettlementReason::Unmatched(reason));
         result.links.push(SettlementLink {
-            source: target.source(),
-            link: target.to_json(),
-            resolved: resolved.and_then(|r| links.describe(r)),
-            reason,
+            source: problem
+                .target
+                .as_ref()
+                .map_or(LinkSource::Metadata, report_aging::LinkTarget::source),
+            link: problem.link,
+            resolved: problem.resolved.and_then(|r| links.describe(r)),
+            reason: Some(reason),
         });
     }
     let excess = allocate(&found, amount, linked, charges, &mut result)?;

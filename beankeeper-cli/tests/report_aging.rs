@@ -22,7 +22,14 @@ struct Ref<'a>(&'a str, Option<&'a str>);
 struct Ledger {
     _dir: TempDir,
     db: String,
+    /// Post and report in 2099 instead of 2026 (same weekdays and day
+    /// counts: neither year is a leap year), so that payment links, which
+    /// count only from the date they are recorded, apply at the as-of date.
+    future: bool,
 }
+
+/// The as-of date of a [`Ledger::future`] ledger.
+const FUTURE_AS_OF: &str = "2099-06-30";
 
 struct Out {
     ok: bool,
@@ -33,6 +40,27 @@ struct Out {
 
 impl Ledger {
     fn new() -> Self {
+        Self::create(false)
+    }
+
+    /// A ledger whose `2026-` dates and as-of date are moved to 2099.
+    fn future() -> Self {
+        Self::create(true)
+    }
+
+    /// `date`, moved to 2099 on a future ledger.
+    fn date(&self, date: &str) -> String {
+        match date.strip_prefix("2026-") {
+            Some(rest) if self.future => format!("2099-{rest}"),
+            _ => date.to_string(),
+        }
+    }
+
+    const fn as_of(&self) -> &'static str {
+        if self.future { FUTURE_AS_OF } else { AS_OF }
+    }
+
+    fn create(future: bool) -> Self {
         let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
         let db = dir
             .path()
@@ -40,7 +68,11 @@ impl Ledger {
             .to_str()
             .unwrap_or_else(|| panic!("utf-8 path"))
             .to_string();
-        let l = Self { _dir: dir, db };
+        let l = Self {
+            _dir: dir,
+            db,
+            future,
+        };
         l.ok(&["init"]);
         l.ok(&["company", "create", CO, "Acme Inc"]);
         for (code, name, ty) in [
@@ -93,6 +125,7 @@ impl Ledger {
     fn post(&self, date: &str, debit: &str, credit: &str, amount: &str, meta: Option<&str>) {
         let d = format!("{debit}:{amount}");
         let c = format!("{credit}:{amount}");
+        let date = self.date(date);
         let mut args = vec![
             "--company",
             CO,
@@ -101,7 +134,7 @@ impl Ledger {
             "-d",
             "txn",
             "--date",
-            date,
+            &date,
             "--debit",
             &d,
             "--credit",
@@ -119,6 +152,7 @@ impl Ledger {
         let Ref(reference, meta) = tag;
         let d = format!("{debit}:{amount}");
         let c = format!("{credit}:{amount}");
+        let date = self.date(date);
         let mut args = vec![
             "--company",
             CO,
@@ -129,7 +163,7 @@ impl Ledger {
             "-r",
             reference,
             "--date",
-            date,
+            &date,
             "--debit",
             &d,
             "--credit",
@@ -179,21 +213,28 @@ impl Ledger {
             "report",
             "aging",
             "--as-of",
-            AS_OF,
+            self.as_of(),
         ];
         args.extend_from_slice(extra);
         self.ok(&args)
     }
 
     fn aging(&self, extra: &[&str]) -> Value {
-        let mut args = vec!["report", "aging", "--as-of", AS_OF];
+        let mut args = vec!["report", "aging", "--as-of", self.as_of()];
         args.extend_from_slice(extra);
         self.json(&args)
     }
 
     /// Balance in the account's normal direction as of `AS_OF`, via `report balance`.
     fn normal_balance(&self, account: &str, asset: bool) -> i64 {
-        let v = self.json(&["report", "balance", "--account", account, "--to", AS_OF]);
+        let v = self.json(&[
+            "report",
+            "balance",
+            "--account",
+            account,
+            "--to",
+            self.as_of(),
+        ]);
         let dr = int(&v["data"]["debit_total"]);
         let cr = int(&v["data"]["credit_total"]);
         if asset { dr - cr } else { cr - dr }
@@ -445,7 +486,7 @@ fn group_by_metadata_including_non_json() {
     assert_eq!(
         lines[0],
         "row_type,account,counterparty,Current,1-30,31-60,61-90,90+,total_open,\
-         unapplied_credit,net,linked_settlements,linked_amount,fifo_settlements,fifo_amount"
+         unapplied_credit,net,allocated_settlements,allocated_amount,linked_settlements,linked_amount,fifo_settlements,fifo_amount"
     );
     assert!(
         lines
@@ -457,7 +498,7 @@ fn group_by_metadata_including_non_json() {
     assert!(!lines.iter().any(|l| l.starts_with("account,")), "{csv}");
     assert_eq!(
         lines.last().copied(),
-        Some("total,,,0,14000,0,0,10000,24000,0,24000,0,0,1,20000")
+        Some("total,,,0,14000,0,0,10000,24000,0,24000,0,0,0,0,1,20000")
     );
 }
 
@@ -879,12 +920,12 @@ fn net_credit_account_is_obvious_in_all_formats() {
     let csv = l.aging_text("csv", &args);
     let lines: Vec<&str> = csv.lines().collect();
     assert!(
-        lines.contains(&"counterparty,1100,Globex,0,0,0,0,0,0,15000,-15000,0,0,1,10000"),
+        lines.contains(&"counterparty,1100,Globex,0,0,0,0,0,0,15000,-15000,0,0,0,0,1,10000"),
         "{csv}"
     );
     assert_eq!(
         lines.last().copied(),
-        Some("total,,,0,7000,0,0,0,7000,15000,-8000,0,0,1,10000")
+        Some("total,,,0,7000,0,0,0,7000,15000,-8000,0,0,0,0,1,10000")
     );
 
     let table = l.aging_text("table", &args);
@@ -951,7 +992,7 @@ fn detail_lists_open_items_in_table_csv_and_json() {
         lines[0],
         "row_type,account,counterparty,transaction_id,date,reference,description,age_days,bucket,\
          original_amount,open_amount,Current,1-30,31-60,61-90,90+,total_open,\
-         unapplied_credit,net,linked_settlements,linked_amount,fifo_settlements,fifo_amount,applied"
+         unapplied_credit,net,allocated_settlements,allocated_amount,linked_settlements,linked_amount,fifo_settlements,fifo_amount,applied"
     );
     // The unlinked PAY-1 went oldest-first to INV-101 (issue #386).
     let pay_1 = int(&globex["open_items"][0]["applied"][0]["settlement_transaction_id"]);
@@ -962,25 +1003,25 @@ fn detail_lists_open_items_in_table_csv_and_json() {
     );
     let item_101 = format!(
         "item,1100,Globex,{id_101},2026-01-01,INV-101,INV-101,180,90+,40000,30000,,,,,30000,30000,,,\
-         0,0,1,10000,{pay_1}:10000:fifo"
+         0,0,0,0,1,10000,{pay_1}:10000:fifo"
     );
     let item_ini = format!(
-        "item,1100,Initech,{id_ini},2026-06-20,,txn,10,1-30,7000,7000,,7000,,,,7000,,,0,0,0,0,"
+        "item,1100,Initech,{id_ini},2026-06-20,,txn,10,1-30,7000,7000,,7000,,,,7000,,,0,0,0,0,0,0,"
     );
     assert_eq!(lines[1], item_101);
     assert!(lines[2].starts_with("item,1100,Globex,"), "{csv}");
     assert_eq!(
         lines[3],
-        "counterparty,1100,Globex,,,,,,,,,0,30000,0,0,30000,60000,0,60000,0,0,1,10000,"
+        "counterparty,1100,Globex,,,,,,,,,0,30000,0,0,30000,60000,0,60000,0,0,0,0,1,10000,"
     );
     assert_eq!(lines[4], item_ini);
     assert_eq!(
         lines[5],
-        "counterparty,1100,Initech,,,,,,,,,0,7000,0,0,0,7000,0,7000,0,0,0,0,"
+        "counterparty,1100,Initech,,,,,,,,,0,7000,0,0,0,7000,0,7000,0,0,0,0,0,0,"
     );
     assert_eq!(
         lines[6],
-        "total,,,,,,,,,,,0,37000,0,0,30000,67000,0,67000,0,0,1,10000,"
+        "total,,,,,,,,,,,0,37000,0,0,30000,67000,0,67000,0,0,0,0,1,10000,"
     );
     assert_eq!(lines.len(), 7);
 }
@@ -1082,7 +1123,10 @@ fn payable_specific_identification() {
 /// 1100 control account, holding charges, payments (one linked across
 /// accounts), an overpayment and a charge after `AS_OF`.
 fn sub_ledgers() -> Ledger {
-    let l = Ledger::new();
+    sub_ledgers_on(Ledger::new())
+}
+
+fn sub_ledgers_on(l: Ledger) -> Ledger {
     for (code, name) in [("1110", "AR East"), ("1120", "AR West")] {
         l.ok(&[
             "--company",
@@ -1382,16 +1426,16 @@ fn grouping_within_and_across_accounts_in_csv() {
         lines,
         [
             "row_type,account,counterparty,Current,1-30,31-60,61-90,90+,total_open,\
-             unapplied_credit,net,linked_settlements,linked_amount,fifo_settlements,fifo_amount",
-            "counterparty,1110,Globex,0,0,0,0,25000,25000,0,25000,0,0,1,15000",
-            "counterparty,1110,Initech,0,0,30000,0,0,30000,0,30000,0,0,0,0",
-            "account,1110,,0,0,30000,0,25000,55000,0,55000,0,0,1,15000",
+             unapplied_credit,net,allocated_settlements,allocated_amount,linked_settlements,linked_amount,fifo_settlements,fifo_amount",
+            "counterparty,1110,Globex,0,0,0,0,25000,25000,0,25000,0,0,0,0,1,15000",
+            "counterparty,1110,Initech,0,0,30000,0,0,30000,0,30000,0,0,0,0,0,0",
+            "account,1110,,0,0,30000,0,25000,55000,0,55000,0,0,0,0,1,15000",
             // The west Globex payment predates INV-W2: it was unapplied
             // credit until INV-W2 consumed it (oldest-first, so FIFO).
-            "counterparty,1120,Globex,0,5000,0,0,0,5000,0,5000,0,0,1,3000",
-            "counterparty,1120,Initech,0,0,0,0,15000,15000,0,15000,1,10000,0,0",
-            "account,1120,,0,5000,0,0,15000,20000,0,20000,1,10000,1,3000",
-            "total,,,0,5000,30000,0,40000,75000,0,75000,1,10000,2,18000",
+            "counterparty,1120,Globex,0,5000,0,0,0,5000,0,5000,0,0,0,0,1,3000",
+            "counterparty,1120,Initech,0,0,0,0,15000,15000,0,15000,0,0,1,10000,0,0",
+            "account,1120,,0,5000,0,0,15000,20000,0,20000,0,0,1,10000,1,3000",
+            "total,,,0,5000,30000,0,40000,75000,0,75000,0,0,1,10000,2,18000",
         ],
         "{csv}"
     );
@@ -1402,11 +1446,11 @@ fn grouping_within_and_across_accounts_in_csv() {
     assert_eq!(
         lines[1..],
         [
-            "counterparty,,Globex,0,5000,0,0,25000,30000,0,30000,0,0,2,18000",
-            "counterparty,,Initech,0,0,30000,0,15000,45000,0,45000,1,10000,0,0",
-            "account,1110,,0,0,30000,0,25000,55000,0,55000,0,0,1,15000",
-            "account,1120,,0,5000,0,0,15000,20000,0,20000,1,10000,1,3000",
-            "total,,,0,5000,30000,0,40000,75000,0,75000,1,10000,2,18000",
+            "counterparty,,Globex,0,5000,0,0,25000,30000,0,30000,0,0,0,0,2,18000",
+            "counterparty,,Initech,0,0,30000,0,15000,45000,0,45000,0,0,1,10000,0,0",
+            "account,1110,,0,0,30000,0,25000,55000,0,55000,0,0,0,0,1,15000",
+            "account,1120,,0,5000,0,0,15000,20000,0,20000,0,0,1,10000,1,3000",
+            "total,,,0,5000,30000,0,40000,75000,0,75000,0,0,1,10000,2,18000",
         ],
         "{csv}"
     );
@@ -2121,10 +2165,7 @@ fn the_default_aging_method_honours_links() {
     );
     let r = l.aging(&["--account", "1100"]);
     assert_eq!(r["data"]["method"], "specific");
-    assert_eq!(
-        r["data"]["basis"],
-        "specific-then-fifo-by-transaction-date"
-    );
+    assert_eq!(r["data"]["basis"], "specific-then-fifo-by-transaction-date");
     // The link is honoured: PAY-1 settles INV-B.
     assert_eq!(
         open_items(&r["data"]["groups"][0]),
@@ -2143,8 +2184,9 @@ impl Ledger {
         let Ref(reference, meta) = tag;
         let d = format!("{debit}:{amount}");
         let c = format!("{credit}:{amount}");
+        let date = self.date(date);
         let mut args = vec![
-            "txn", "post", "-d", reference, "-r", reference, "--date", date, "--debit", &d,
+            "txn", "post", "-d", reference, "-r", reference, "--date", &date, "--debit", &d,
             "--credit", &c,
         ];
         if let Some(m) = meta {
@@ -2291,8 +2333,8 @@ fn default_honours_links_and_reports_what_was_matched_oldest_first() {
     let table = l.aging_text("table", &["--account", "1100"]);
     assert!(
         table.contains(
-            "Matching: 1 settlement (500.00) applied by link; 0 settlements (0.00) applied \
-             oldest-first (FIFO)."
+            "Matching: 0 settlements (0.00) applied by document allocation; 1 settlement \
+             (500.00) applied by link; 0 settlements (0.00) applied oldest-first (FIFO)."
         ),
         "{table}"
     );
@@ -2332,12 +2374,13 @@ fn default_honours_links_and_reports_what_was_matched_oldest_first() {
     let csv = l.aging_text("csv", &args);
     assert!(
         csv.lines()
-            .any(|line| line == "counterparty,1100,Globex,0,0,0,0,38000,38000,0,38000,0,0,1,12000"),
+            .any(|line| line
+                == "counterparty,1100,Globex,0,0,0,0,38000,38000,0,38000,0,0,0,0,1,12000"),
         "{csv}"
     );
     assert_eq!(
         csv.lines().last(),
-        Some("total,,,0,0,0,0,38000,38000,0,38000,1,50000,1,12000")
+        Some("total,,,0,0,0,0,38000,38000,0,38000,0,0,1,50000,1,12000")
     );
     assert_ties_to_balance(&l, &r, "1100", true);
 }
@@ -2380,7 +2423,7 @@ fn detail_lists_each_settlement_applied_to_an_open_charge() {
 
 #[test]
 fn typed_payment_links_are_links_and_win_over_disagreeing_metadata() {
-    let l = Ledger::new();
+    let l = Ledger::future();
     l.post_ref("2026-01-01", "1100", "4000", "400", Ref("INV-1", None));
     let inv_2 = l.post_id("2026-05-01", "1100", "4000", "300", Ref("INV-2", None));
     // A typed link only.
@@ -2436,13 +2479,13 @@ fn typed_payment_links_are_links_and_win_over_disagreeing_metadata() {
         "report",
         "aging",
         "--as-of",
-        AS_OF,
+        FUTURE_AS_OF,
         "--account",
         "1100",
     ]);
     let warning = format!(
-        "settlement txn {pay_3} (2026-06-03, 30.00): link applies_to=\"INV-1\" ignored -- the \
-         settlement's payment links (txn link --kind payment) name other transactions; the \
+        "settlement txn {pay_3} (2099-06-03, 30.00): link applies_to=\"INV-1\" ignored -- the \
+         settlement's payment links (txn link --kind payment) name other transactions; its \
          payment links are applied instead"
     );
     assert!(out.stderr.contains(&warning), "{}", out.stderr);
@@ -2459,7 +2502,7 @@ fn typed_payment_links_are_links_and_win_over_disagreeing_metadata() {
 
 #[test]
 fn broken_payment_links_are_unmatched_with_the_metadata_reasons() {
-    let l = Ledger::new();
+    let l = Ledger::future();
     l.post_ref("2026-01-01", "1100", "4000", "400", Ref("INV-1", None));
     let other = l.post_id("2026-01-02", "1000", "4000", "10", Ref("CASH-SALE", None));
     let earlier = l.post_id("2026-01-15", "1000", "1100", "20", Ref("PAY-0", None));
@@ -2512,7 +2555,7 @@ fn broken_payment_links_are_unmatched_with_the_metadata_reasons() {
 
 #[test]
 fn payment_links_in_grouped_and_multi_account_runs_tie_out() {
-    let l = sub_ledgers();
+    let l = sub_ledgers_on(Ledger::future());
     let ids = l.aging(&["--account", "1110", "--account", "1120"]);
     let id_of = |reference: &str| {
         ids["data"]["accounts"]

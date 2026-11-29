@@ -244,6 +244,8 @@ fn assert_report_matches_cli(
 #[test]
 fn default_aging_honours_payment_links_and_summarises_matching_over_both_transports() -> TestResult
 {
+    // Dated after any real link-creation date: payment links count only from
+    // the day they are recorded.
     let dir = tempdir()?;
     let path = dir.path().join("default.db");
     seed(&path)?;
@@ -252,8 +254,8 @@ fn default_aging_honours_payment_links_and_summarises_matching_over_both_transpo
         "account_create",
         &json!({"company":"acme", "code":"1200", "name":"Receivables", "account_type":"asset"}),
     )?;
-    let old = id(&client.success("txn_post", &charge("INV-1", "400.00", "2026-01-05"))?)?;
-    let recent = id(&client.success("txn_post", &charge("INV-2", "300.00", "2026-03-01"))?)?;
+    let old = id(&client.success("txn_post", &charge("INV-1", "400.00", "2099-01-05"))?)?;
+    let recent = id(&client.success("txn_post", &charge("INV-2", "300.00", "2099-03-01"))?)?;
     // A typed payment link, a metadata link that disagrees with its typed
     // link, and an unlinked payment.
     let unlinked_payment = |reference: &str, amount: &str, date: &str| {
@@ -261,10 +263,10 @@ fn default_aging_honours_payment_links_and_summarises_matching_over_both_transpo
         posting.as_object_mut().map(|fields| fields.remove("meta"));
         posting
     };
-    let typed = id(&client.success("txn_post", &unlinked_payment("P-1", "100.00", "2026-03-10"))?)?;
+    let typed = id(&client.success("txn_post", &unlinked_payment("P-1", "100.00", "2099-03-10"))?)?;
     let disagree =
-        id(&client.success("txn_post", &payment("P-2", "50.00", "2026-03-11", "INV-1"))?)?;
-    let unlinked = client.success("txn_post", &unlinked_payment("P-3", "25.00", "2026-03-12"))?;
+        id(&client.success("txn_post", &payment("P-2", "50.00", "2099-03-11", "INV-1"))?)?;
+    let unlinked = client.success("txn_post", &unlinked_payment("P-3", "25.00", "2099-03-12"))?;
     for settlement in [typed, disagree] {
         client.success(
             "txn_link",
@@ -275,7 +277,7 @@ fn default_aging_honours_payment_links_and_summarises_matching_over_both_transpo
 
     let report = client.success(
         "report",
-        &json!({"company":"acme", "kind":"aging", "account":["1200"], "as_of":"2026-03-31"}),
+        &json!({"company":"acme", "kind":"aging", "account":["1200"], "as_of":"2099-03-31"}),
     )?;
     assert_eq!(report["method"], "specific");
     assert_eq!(report["matching"]["linked"]["settlements"], 2);
@@ -310,13 +312,13 @@ fn default_aging_honours_payment_links_and_summarises_matching_over_both_transpo
             "--account",
             "1200",
             "--as-of",
-            "2026-03-31",
+            "2099-03-31",
         ],
     )?;
     assert_eq!(cli["data"], report);
     let fifo = client.success(
         "report",
-        &json!({"company":"acme", "kind":"aging", "account":["1200"], "as_of":"2026-03-31",
+        &json!({"company":"acme", "kind":"aging", "account":["1200"], "as_of":"2099-03-31",
             "method":"fifo"}),
     )?;
     assert_eq!(fifo["matching"]["linked"]["settlements"], 0);
@@ -329,7 +331,7 @@ fn default_aging_honours_payment_links_and_summarises_matching_over_both_transpo
             "--account",
             "1200",
             "--as-of",
-            "2026-03-31",
+            "2099-03-31",
             "--method",
             "fifo",
         ],

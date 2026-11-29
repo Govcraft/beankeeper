@@ -1,6 +1,6 @@
 //! Read-only attention facts, with explicit limits where the ledger lacks a model.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use beankeeper::core::{RecurrenceError, occurrence_date};
 use beankeeper::types::{Currency, Money};
@@ -350,20 +350,31 @@ fn aged(
 ) -> Result<AttentionItem, CliError> {
     let mut count = 0_usize;
     let mut total = 0;
-    let payment_links = report_aging::PaymentLinks::load(context.conn, context.company.as_str())?;
-    for account in accounts {
-        let movements = load_movements(context, account, payable, &payment_links)?;
-        // Links resolve company-wide, exactly as in `report aging`.
-        let mut links = report_aging::CompanyLinks::default();
-        links.add_movements(
+    let company = context.company.as_str();
+    let sources = LinkSources {
+        payment_links: report_aging::PaymentLinks::load(
             context.conn,
-            context.company.as_str(),
-            movements.values().flatten(),
-        )?;
-        for item in movements
+            company,
+            Some(context.as_of),
+        )?,
+        allocations: report_aging::Allocations::load(context.conn, company, context.as_of)?,
+    };
+    for account in accounts {
+        let movements = load_movements(context, account, payable, &sources)?;
+        // Allocations and links apply exactly as in `report aging`, and
+        // links resolve company-wide.
+        let mut links = report_aging::CompanyLinks::default();
+        links.add_movements(context.conn, company, movements.values().flatten())?;
+        let account_charges: HashSet<_> = movements
             .values()
-            .flat_map(|group| report_aging::apply_specific_with(group, &links).open_items)
-        {
+            .flatten()
+            .filter(|m| m.is_charge())
+            .map(|m| m.transaction_id)
+            .collect();
+        for item in movements.values().flat_map(|group| {
+            report_aging::apply_specific_in(group, &links, &|id| account_charges.contains(&id))
+                .open_items
+        }) {
             if (context.as_of - item.date).num_days() > 30 {
                 count += 1;
                 total = add(total, item.open)?;
@@ -383,7 +394,7 @@ fn aged(
         } else {
             "open-charges-by-transaction-date-specific-then-fifo"
         },
-        "Open charges more than 30 days old after linked settlements and FIFO matching. Age does not establish that payment is overdue.",
+        "Open charges more than 30 days old after document allocations, linked settlements and FIFO matching. Age does not establish that payment is overdue.",
     );
     item.details = Some(Details::Aged {
         older_than_days: 30,
@@ -391,11 +402,17 @@ fn aged(
     Ok(item)
 }
 
+/// The typed link sources aging honours, loaded once per summary.
+struct LinkSources {
+    payment_links: report_aging::PaymentLinks,
+    allocations: report_aging::Allocations,
+}
+
 fn load_movements(
     context: &AttentionContext<'_>,
     account: &str,
     payable: bool,
-    payment_links: &report_aging::PaymentLinks,
+    sources: &LinkSources,
 ) -> Result<BTreeMap<Option<String>, Vec<Movement>>, CliError> {
     let mut statement = context.conn.prepare(
         "SELECT t.id, t.date, t.description, t.reference, t.metadata,
@@ -446,7 +463,8 @@ fn load_movements(
             .into(),
             report_aging::parse_link_spec(metadata.as_deref(), report_aging::DEFAULT_LINK_KEY),
         )?
-        .with_payment_links(payment_links);
+        .with_payment_links(&sources.payment_links)
+        .with_allocations(&sources.allocations);
         movements.entry(group).or_default().push(movement);
     }
     Ok(movements)
@@ -616,6 +634,46 @@ mod tests {
 
     #[test]
     fn attention_honours_typed_payment_links_like_aging() -> TestResult {
+        // Dated after any real link-creation date, so the link (recorded
+        // today) counts at the as-of date.
+        let db = setup()?;
+        post(
+            &db,
+            "2099-01-01",
+            ("1100", "4000"),
+            10000,
+            Some("old"),
+            None,
+        )?;
+        let recent = post(
+            &db,
+            "2099-01-25",
+            ("1100", "4000"),
+            8000,
+            Some("recent"),
+            None,
+        )?;
+        let payment = post(&db, "2099-02-01", ("1000", "1100"), 6000, None, None)?;
+        // Without a link the payment goes to the old charge.
+        assert_eq!(
+            attention(&db, "2099-02-01")?["aged_receivables"]["total"],
+            4000
+        );
+        Granted::<Post>::with_db(&db, &Actor::new("test".parse()?), |grant| {
+            db::audit::txn_links::create(
+                grant,
+                "co".parse()?,
+                (payment, recent, db::audit::txn_links::TxnLinkKind::Payment).try_into()?,
+            )
+        })?;
+        let facts = attention(&db, "2099-02-01")?;
+        assert_eq!(facts["aged_receivables"]["count"], 1);
+        assert_eq!(facts["aged_receivables"]["total"], 10000);
+        Ok(())
+    }
+
+    #[test]
+    fn attention_ignores_a_payment_link_recorded_after_the_as_of_date() -> TestResult {
         let db = setup()?;
         post(
             &db,
@@ -634,11 +692,6 @@ mod tests {
             None,
         )?;
         let payment = post(&db, "2024-02-01", ("1000", "1100"), 6000, None, None)?;
-        // Without a link the payment goes to the old charge.
-        assert_eq!(
-            attention(&db, "2024-02-01")?["aged_receivables"]["total"],
-            4000
-        );
         Granted::<Post>::with_db(&db, &Actor::new("test".parse()?), |grant| {
             db::audit::txn_links::create(
                 grant,
@@ -646,9 +699,12 @@ mod tests {
                 (payment, recent, db::audit::txn_links::TxnLinkKind::Payment).try_into()?,
             )
         })?;
-        let facts = attention(&db, "2024-02-01")?;
-        assert_eq!(facts["aged_receivables"]["count"], 1);
-        assert_eq!(facts["aged_receivables"]["total"], 10000);
+        // The link was recorded after 2024-02-01, so that date still ages
+        // the payment oldest-first, as it did before the link existed.
+        assert_eq!(
+            attention(&db, "2024-02-01")?["aged_receivables"]["total"],
+            4000
+        );
         Ok(())
     }
 
