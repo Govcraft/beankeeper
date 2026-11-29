@@ -8,6 +8,7 @@ releases use `beankeeper-cli-vX.Y.Z`; library releases have independent versions
 
 ### Added
 
+- Let a local agent preview or import a statement by naming a file saved in the `imports` folder beside the ledger, instead of pasting its contents. Links, paths and remote connections are refused with a typed `STATEMENT_FILE` error, previews report `row_count`, and `bk setup statement-import` accepts a file path. ([#379](https://github.com/Govcraft/beankeeper/issues/379))
 - Split one posted line across several accounts in a single recategorization with `txn_recategorize` `split` lines or repeated `bk txn recategorize --split ACCOUNT:AMOUNT[:MEMO]` with `--tax ACCOUNT=CATEGORY`, posting one journal with one receipt that undoes as a unit. A line kept on the source account keeps the source line's tax category. ([#383](https://github.com/Govcraft/beankeeper/issues/383))
 
 ### Changed

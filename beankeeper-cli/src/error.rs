@@ -8,6 +8,7 @@ use crate::db::audit::{
 use crate::db::connection::WriteDenied;
 use crate::db::{SchemaVersion, periods::ClosedPostingPeriod, statement::StatementDiscrepancy};
 use crate::ledger_target::LedgerTarget;
+use crate::mcp::StatementFileError;
 use crate::output::json::EnvelopeError;
 
 /// A foreign-currency posting or account configuration could not be applied.
@@ -145,6 +146,8 @@ pub enum CliError {
     RecategorizeBlocked(RecategorizeBlock),
     /// Cleared entries do not match the statement ending balance.
     StatementDiscrepancy(StatementDiscrepancy),
+    /// A named statement file cannot be read from the import folder.
+    StatementFile(StatementFileError),
     /// Database error (I/O, corruption). Exit code 4.
     Database(String),
     /// The ledger's supported schema is older than the one required by this open.
@@ -191,6 +194,8 @@ pub enum ErrorCode {
     RecategorizeBlocked,
     /// Cleared entries do not match the statement ending balance.
     StatementDiscrepancy,
+    /// A named statement file is unavailable, missing, oversized, or unreadable.
+    StatementFile,
     /// The receipt's change has no undo operation.
     UndoUnsupported,
     /// This structural correction requires owner authority.
@@ -226,6 +231,7 @@ impl ErrorCode {
             Self::DuplicateAccountName => "DUPLICATE_ACCOUNT_NAME",
             Self::RecategorizeBlocked => "RECATEGORIZE_BLOCKED",
             Self::StatementDiscrepancy => "STATEMENT_DISCREPANCY",
+            Self::StatementFile => "STATEMENT_FILE",
             Self::UndoUnsupported => "UNDO_UNSUPPORTED",
             Self::UndoOwnerOnly => "UNDO_OWNER_ONLY",
             Self::UndoIneligible => "UNDO_INELIGIBLE",
@@ -247,6 +253,7 @@ impl ErrorCode {
             | Self::DuplicateAccountName
             | Self::RecategorizeBlocked
             | Self::StatementDiscrepancy
+            | Self::StatementFile
             | Self::UndoOwnerOnly
             | Self::UndoUnsupported
             | Self::UndoIneligible => 3,
@@ -289,6 +296,7 @@ impl CliError {
             | Self::ReversalBlocked(_) => ErrorCode::Validation,
             Self::DuplicateAccountName(_) => ErrorCode::DuplicateAccountName,
             Self::StatementDiscrepancy(_) => ErrorCode::StatementDiscrepancy,
+            Self::StatementFile(_) => ErrorCode::StatementFile,
             Self::RecategorizeBlocked(
                 RecategorizeBlock::TransactionMissing
                 | RecategorizeBlock::EntryMissing
@@ -368,6 +376,7 @@ impl fmt::Display for CliError {
             Self::ReversalBlocked(e) => write!(f, "{e}"),
             Self::RecategorizeBlocked(e) => write!(f, "{e}"),
             Self::StatementDiscrepancy(e) => write!(f, "{e}"),
+            Self::StatementFile(e) => write!(f, "{e}"),
             Self::SchemaMismatch { stored, expected } => write!(
                 f,
                 "ledger schema version {stored} must be upgraded to at least {expected} using a verified backup"
@@ -389,6 +398,7 @@ impl std::error::Error for CliError {
             Self::ReversalBlocked(e) => Some(e),
             Self::RecategorizeBlocked(e) => Some(e),
             Self::StatementDiscrepancy(e) => Some(e),
+            Self::StatementFile(e) => Some(e),
             Self::WriteDenied { reason, .. } => Some(reason),
             Self::Sqlite(e) => Some(e),
             Self::Io(e) => Some(e),
@@ -402,6 +412,12 @@ impl std::error::Error for CliError {
             | Self::General(_)
             | Self::Unimplemented(_) => None,
         }
+    }
+}
+
+impl From<StatementFileError> for CliError {
+    fn from(error: StatementFileError) -> Self {
+        Self::StatementFile(error)
     }
 }
 

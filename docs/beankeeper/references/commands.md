@@ -439,6 +439,20 @@ The optional `csv` field describes CSV headers and amount direction. Both
 write modes identify identical `preexisting` matches. Direct imports also
 return the `created` postings and Direct openings return a `transaction_id`.
 
+Instead of `content`, a local connection accepts `file`: the plain name of a
+statement the owner saved in the `imports` folder beside the ledger file, for
+example `~/books/imports/january.csv` for `~/books/beankeeper.db`. Supply
+exactly one of `content` and `file`. `ledger_setup_statement_preview` accepts
+the same choice. A file must be a regular file, not a link, within the same
+1 MiB bound and UTF-8 check as `content`, and both sources produce the same
+`source_sha256`. Paths, traversal and links are refused. A missing, oversized
+or unreadable file returns `STATEMENT_FILE` with `details.reason` and never
+echoes its contents. Stdio `bk mcp serve` and a loopback `--http` bind read
+files. A remote bind and a host-embedded server return `STATEMENT_FILE` with
+reason `unavailable`, so send `content` there. The preview includes
+`row_count` and `source_sha256` to confirm the file matches the owner's
+export. The CLI reads any local path: `bk setup statement-import home january.csv ...`.
+
 In propose-only mode, an opening returns `proposal_id` and an import returns
 `proposals` with a `reference` and `proposal_id` for each new row. The import
 reserves all new rows together. A reviewer can resolve them individually with
