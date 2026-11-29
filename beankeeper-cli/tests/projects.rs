@@ -9,6 +9,9 @@ use std::{
 use assert_cmd::prelude::*;
 use serde_json::{Value, json};
 
+#[path = "projects/attribution.rs"]
+mod attribution;
+
 type TestResult = Result<(), Box<dyn Error>>;
 
 struct Books {

@@ -137,6 +137,58 @@ fn import_with_project(project: &Value) -> Value {
     }]})
 }
 
+/// A replay that MCP skips by default tells the agent which line still needs a
+/// split, and the reported transaction and entry select it for `project_split`.
+#[test]
+fn skipped_import_replay_reports_the_line_to_attribute() -> TestResult {
+    let directory = tempdir()?;
+    let path = directory.path().join("books.db");
+    seed(&path)?;
+    let mut command = bk(&path)?;
+    command.args(["mcp", "serve"]);
+    let mut client = Client::spawn(command)?;
+    client.initialize()?;
+    let project = customer_project(&mut client)?;
+    let posted = client.success(
+        "txn_post",
+        &json!({
+            "company":"acme","date":"2026-01-08","description":"Dock deposit","reference":"DOCK-1",
+            "debits":[{"account":"1000","amount":"75.25"}],
+            "credits":[{"account":"4000","amount":"75.25"}],
+        }),
+    )?;
+    let replay = client.success("txn_import", &import_with_project(&project))?;
+    assert_eq!(replay["skipped"], 1, "{replay}");
+    let row = &replay["transactions"][0];
+    assert_eq!(row["status"], "skipped");
+    assert_eq!(row["existing_id"], posted["id"]);
+    assert_eq!(row["entries"], posted["entries"]);
+    let attribution = &row["project_attribution"][0];
+    assert_eq!(attribution["state"], "unattributed", "{attribution}");
+    assert_eq!(attribution["line"], 2);
+    assert_eq!(attribution["transaction_id"], posted["id"]);
+    assert_eq!(attribution["entry"], posted["entries"][1]["id"]);
+    assert_eq!(revenue_minor(&mut client)?, 0);
+
+    client.success(
+        "project_split",
+        &json!({
+            "company":"acme","transaction_id":attribution["transaction_id"],
+            "account":attribution["account_code"],"entry":attribution["entry"],
+            "date":"2026-01-08","project":attribution["project"],
+        }),
+    )?;
+    assert_eq!(revenue_minor(&mut client)?, 7525);
+    let again = client.success("txn_import", &import_with_project(&project))?;
+    assert_eq!(
+        again["transactions"][0]["project_attribution"][0]["state"],
+        "attributed"
+    );
+    assert_eq!(revenue_minor(&mut client)?, 7525);
+    client.success("verify", &json!({}))?;
+    Ok(())
+}
+
 /// The ambiguity error is identical through MCP and the CLI.
 fn assert_ambiguous_like_cli(
     client: &mut Client,
@@ -315,5 +367,130 @@ fn undoing_an_imported_posting_withdraws_its_project_split() -> TestResult {
     assert_eq!(report["projects"][0]["revenue_minor"], -7525, "{report}");
     assert_eq!(report["unallocated"]["revenue_minor"], 0);
     local.success("verify", &json!({}))?;
+    Ok(())
+}
+
+fn issue_split_proposer(path: &Path, passphrase: &Path) -> Result<Value, Box<dyn Error>> {
+    let output = bk(path)?
+        .arg("--passphrase-file")
+        .arg(passphrase)
+        .args([
+            "--json",
+            "agent",
+            "issue",
+            "--name",
+            "split_proposer",
+            "--generate-key",
+            "--caps",
+            "ledger/read,ledger/propose,ledger/post",
+            "--write-mode",
+            "propose-only",
+        ])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(serde_json::from_slice::<Value>(&output.stdout)?["data"].clone())
+}
+
+fn revenue_minor(client: &mut Client) -> Result<Value, Box<dyn Error>> {
+    let report = client.success(
+        "project_report",
+        &json!({"company":"acme","month":"2026-01","currency":"USD"}),
+    )?;
+    Ok(report["projects"][0]["revenue_minor"].clone())
+}
+
+/// The new selectors and decimal amounts keep the existing grants: a read-only
+/// credential is denied, a proposal-only credential queues the split, and an
+/// import cannot attribute projects without the bookkeeping grant.
+#[test]
+fn credentials_gate_attribution_by_account_and_at_import() -> TestResult {
+    use beankeeper_cli::db::Db;
+
+    let directory = tempdir()?;
+    let path = directory.path().join("grants.db");
+    let passphrase = directory.path().join("passphrase");
+    let reader = identity_ledger(&path, &passphrase)?;
+    let secret = secrecy::SecretString::from("mcp-test-passphrase");
+    let db = Db::open_existing(&path, Some(&secret))?;
+    let owner = proposal_identity(
+        &db,
+        "grant_owner",
+        &[
+            "ledger/read",
+            "ledger/post",
+            "ledger/admin",
+            "ledger/approve",
+        ],
+    )?;
+    let proposer = issue_split_proposer(&path, &passphrase)?;
+    let mut owner = identity_client(&path, &passphrase, owner["token"].as_str(), false)?;
+    let mut reader = identity_client(&path, &passphrase, reader["token"].as_str(), false)?;
+    let mut proposer = identity_client(&path, &passphrase, proposer["token"].as_str(), false)?;
+    let project = customer_project(&mut owner)?;
+    owner.success(
+        "txn_post",
+        &json!({
+            "company":"acme","date":"2026-01-02","description":"Survey","reference":"SALE-2",
+            "debits":[{"account":"1000","amount":"90.00"}],
+            "credits":[{"account":"4000","amount":"90.00"}],
+        }),
+    )?;
+    let selection = json!({
+        "company":"acme","reference":"SALE-2","account":"4000","date":"2026-01-02",
+        "splits":[{"project":project,"amount":"12.34"}],
+    });
+
+    let listed = reader.request("tools/list", &json!({}))?;
+    assert!(!tool_names(&listed)?.contains("project_split"));
+    let denied = reader.call("project_split", &selection)?;
+    assert!(
+        denied.get("error").is_some() || denied["result"]["isError"] == true,
+        "{denied}"
+    );
+    assert_eq!(revenue_minor(&mut owner)?, 0);
+
+    let queued = proposer.success("project_split", &selection)?;
+    assert_eq!(queued["status"], "pending", "{queued}");
+    assert_eq!(revenue_minor(&mut owner)?, 0);
+    let approved = owner.success(
+        "txn_approve",
+        &json!({"company":"acme","id":queued["proposal_id"]}),
+    )?;
+    assert_eq!(approved["status"], "approved", "{approved}");
+    assert_eq!(revenue_minor(&mut owner)?, 1234);
+
+    let mut import = json!({"company":"acme","transactions":[
+        {"date":"2026-01-03","description":"Plain","reference":"PLAIN-1","entries":[
+            {"account_code":"1000","direction":"debit","amount":"5.00"},
+            {"account_code":"4000","direction":"credit","amount":"5.00"},
+        ]},
+        {"date":"2026-01-04","description":"Tagged","reference":"TAGGED-1","entries":[
+            {"account_code":"1000","direction":"debit","amount":"7.00"},
+            {"account_code":"4000","direction":"credit","amount":"7.00","project":project},
+        ]},
+    ]});
+    let refused = reader.call("txn_import", &import)?;
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    let error = payload(&refused)?;
+    assert_eq!(error["code"], "FORBIDDEN", "{error}");
+    assert!(
+        error["message"]
+            .as_str()
+            .is_some_and(|text| text.contains("import transaction 2")),
+        "{error}"
+    );
+    let listed = owner.success("txn_list", &json!({"company":"acme"}))?;
+    assert_eq!(listed.as_array().map(Vec::len), Some(1), "{listed}");
+    import["transactions"][1]["entries"][1]
+        .as_object_mut()
+        .ok_or("entry is not an object")?
+        .remove("project");
+    assert_eq!(reader.success("txn_import", &import)?["imported"], 2);
+    assert_eq!(revenue_minor(&mut owner)?, 1234);
+    owner.success("verify", &json!({}))?;
     Ok(())
 }
