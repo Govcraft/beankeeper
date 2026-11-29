@@ -542,7 +542,7 @@ impl PaymentLinks {
         as_of: Option<NaiveDate>,
     ) -> Result<Self, CliError> {
         let mut stmt = conn.prepare_cached(
-            "SELECT link.source_id, link.target_id, date(receipt.changed_at) \
+            "SELECT link.source_id, link.target_id, receipt.changed_at \
              FROM active_transaction_links link \
              JOIN audit_log receipt ON receipt.id = link.receipt \
              WHERE link.company_slug = ?1 AND link.link_kind = 'payment' \
@@ -558,7 +558,7 @@ impl PaymentLinks {
         let mut links = Self::default();
         for row in rows {
             let (source, target, created) = row?;
-            let created = created.and_then(|d| d.parse::<NaiveDate>().ok());
+            let created = created.and_then(|at| recorded_on(&at, &chrono::Local));
             links.insert(source, target, created_after(created, as_of));
         }
         Ok(links)
@@ -603,6 +603,17 @@ impl PaymentLinks {
         }
         self
     }
+}
+
+/// The calendar day, in `zone`, on which an audit receipt was recorded.
+///
+/// Receipts are stamped in UTC (`YYYY-MM-DD HH:MM:SS`), while transaction
+/// dates and the as-of date are the owner's local calendar days. A link
+/// recorded at 19:00 in UTC-6 belongs to that local day, not to the next UTC
+/// day. `None` when the timestamp cannot be read.
+fn recorded_on<Tz: chrono::TimeZone>(changed_at: &str, zone: &Tz) -> Option<NaiveDate> {
+    let utc = chrono::NaiveDateTime::parse_from_str(changed_at, "%Y-%m-%d %H:%M:%S").ok()?;
+    Some(zone.from_utc_datetime(&utc).naive_local().date())
 }
 
 /// Whether a link created on `created` is recorded after `as_of`. A link
@@ -6649,6 +6660,40 @@ mod tests {
             vec![(3, UnmatchedReason::LinkAfterAsOf, LinkSource::PaymentLink)]
         );
         Ok(())
+    }
+
+    #[test]
+    fn a_receipt_is_dated_on_the_local_day_it_was_recorded() {
+        // 19:00 on 30 June in UTC-6 is 01:00 UTC on 1 July: the link was
+        // recorded on 30 June for an owner whose as-of dates are local.
+        let west = chrono::FixedOffset::west_opt(6 * 3600);
+        let east = chrono::FixedOffset::east_opt(9 * 3600);
+        let (Some(west), Some(east)) = (west, east) else {
+            panic!("fixed offsets within a day are valid");
+        };
+        assert_eq!(
+            recorded_on("2026-07-01 01:00:00", &west),
+            Some(d("2026-06-30"))
+        );
+        assert!(!created_after(
+            recorded_on("2026-07-01 01:00:00", &west),
+            Some(d("2026-06-30"))
+        ));
+        // 08:00 on 1 July in UTC+9 is 23:00 UTC on 30 June: recorded after a
+        // 30 June period end, so it must not change that report.
+        assert_eq!(
+            recorded_on("2026-06-30 23:00:00", &east),
+            Some(d("2026-07-01"))
+        );
+        assert!(created_after(
+            recorded_on("2026-06-30 23:00:00", &east),
+            Some(d("2026-06-30"))
+        ));
+        assert_eq!(
+            recorded_on("2026-06-30 23:00:00", &chrono::Utc),
+            Some(d("2026-06-30"))
+        );
+        assert_eq!(recorded_on("not a timestamp", &chrono::Utc), None);
     }
 
     #[test]
