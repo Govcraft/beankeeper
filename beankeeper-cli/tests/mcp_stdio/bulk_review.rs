@@ -323,20 +323,6 @@ fn bulk_proposals_freeze_the_reviewed_lines() -> TestResult {
     assert_eq!(remaining["matched"], 1);
     assert_eq!(remaining["lines"][0]["transaction_id"], late[0]);
 
-    // The exact retry reports the recorded batch and files nothing, in every mode.
-    for dry_run in [true, false] {
-        let replay = proposer.success(
-            "txn_bulk_recategorize",
-            &with(&request, &json!({"dry_run":dry_run})),
-        )?;
-        assert_eq!(replay["skipped"], true, "{replay}");
-        assert_eq!(replay["dry_run"], dry_run);
-        assert_eq!(replay["receipt_id"], applied["receipt_id"]);
-        assert!(replay.get("proposal_id").is_none());
-    }
-    let open = owner.success("txn_proposals", &json!({"company":"acme"}))?;
-    assert_eq!(open.as_array().map(Vec::len), Some(0), "{open}");
-
     // If a frozen line stops matching, approval fails whole and names it.
     let second = proposer.success("txn_bulk_recategorize", &recategorize_args())?;
     agent.success(
@@ -813,5 +799,41 @@ fn spend_limits_apply_across_the_whole_batch() -> TestResult {
         agent.success("txn_bulk_recategorize", &recategorize_args())?["changed"],
         3
     );
+    Ok(())
+}
+
+#[test]
+fn propose_only_retries_report_the_recorded_batch_without_a_new_proposal() -> TestResult {
+    let fixture = Fixture::new()?;
+    post_sales(&mut fixture.client(&fixture.bookkeeper()?)?, "retry", 2)?;
+    let credential = fixture.issue(
+        "bulk_retrier",
+        "ledger/read,ledger/post,ledger/propose",
+        &["--write-mode", "propose-only"],
+    )?;
+    let mut proposer = fixture.client(&credential)?;
+    let mut owner = fixture.client(&fixture.owner)?;
+    let request = with(
+        &recategorize_args(),
+        &json!({"posting_reference":"retry-fix","on_conflict":"skip"}),
+    );
+    let proposal = proposer.success("txn_bulk_recategorize", &request)?;
+    let applied = owner.success(
+        "txn_approve",
+        &json!({"company":"acme","id":proposal["proposal_id"]}),
+    )?;
+    for dry_run in [true, false] {
+        let replay = proposer.success(
+            "txn_bulk_recategorize",
+            &with(&request, &json!({"dry_run":dry_run})),
+        )?;
+        assert_eq!(replay["skipped"], true, "{replay}");
+        assert_eq!(replay["dry_run"], dry_run);
+        assert_eq!(replay["matched"], 2);
+        assert_eq!(replay["receipt_id"], applied["receipt_id"]);
+        assert!(replay.get("proposal_id").is_none(), "{replay}");
+    }
+    let open = owner.success("txn_proposals", &json!({"company":"acme"}))?;
+    assert_eq!(open.as_array().map(Vec::len), Some(0), "{open}");
     Ok(())
 }
