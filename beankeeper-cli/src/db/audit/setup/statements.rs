@@ -49,6 +49,11 @@ impl StatementContent {
             .map_err(|_| CliError::Validation("statement content must be UTF-8".into()))?
             .try_into()
     }
+
+    #[cfg(test)]
+    pub(crate) const fn hash(&self) -> &Sha256Hex {
+        &self.hash
+    }
 }
 
 impl TryFrom<String> for StatementContent {
