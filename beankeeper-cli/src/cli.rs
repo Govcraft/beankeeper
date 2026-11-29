@@ -621,7 +621,8 @@ EXAMPLES:\n  \
         #[arg(long)]
         force: bool,
 
-        /// Populate the database with multi-company sample data and feature examples.
+        /// Populate the database with multi-company sample data and feature examples,
+        /// dated over the current month and the two months before it.
         #[arg(long)]
         demo: bool,
 
@@ -629,6 +630,12 @@ EXAMPLES:\n  \
         /// Requires --demo and a fresh path.
         #[arg(long, value_name = "JSON_OR_PATH")]
         profile: Option<OsString>,
+
+        /// Last date of the demo books (YYYY-MM-DD, default: today). Activity
+        /// covers that month and the two before it; nothing is dated later.
+        /// Requires --demo.
+        #[arg(long, value_name = "DATE")]
+        as_of: Option<CalendarDateArg>,
     },
 
     /// Manage the ledger's local trust root.
@@ -2955,12 +2962,16 @@ MATCHING (--method):\n  \
 \n  \
     The link lives in the settlement's JSON metadata under --link-key\n  \
     (default `applies_to`): the charge's reference (string, as given to\n  \
-    `txn post -r`) or its transaction id (number; a string like \"42\" or\n  \
-    \"#42\" is tried as an id when no reference matches), or an array of\n  \
-    these (applied in order). A link to a missing transaction, to one that is\n  \
-    not a charge on this account, to a later charge, or to another\n  \
-    counterparty's charge is ignored with a warning, the settlement is\n  \
-    applied FIFO, and it is listed under `unmatched_links` in JSON.\n\
+    `txn post -r`; \"#42\" is a reference too), its transaction id written\n  \
+    \"txn:42\" (or the number 42), or an array of these (applied in order).\n  \
+    A plain integer string like \"42\" (no sign or leading zeros) is used as\n  \
+    an id only when no transaction in the company has that reference\n  \
+    (integer fallback). New references may not start with \"txn:\"; an older\n  \
+    reference equal to a \"txn:\" link still wins. A\n  \
+    link to a missing transaction, to one that is not a charge on this\n  \
+    account, to a later charge, or to another counterparty's charge is\n  \
+    ignored with a warning naming the transaction it resolved to, the\n  \
+    settlement is applied FIFO, and it is listed under `unmatched_links`.\n\
 \n\
 CREDITS AND REVERSALS:\n  \
     Any net decrease (payment, credit note, write-off, invoice reversal) is a\n  \
@@ -3094,8 +3105,9 @@ pub struct AgingCommandArgs {
     #[arg(long, value_enum)]
     pub method: Option<AgingMethodArg>,
 
-    /// Metadata key holding a settlement's link to a charge (reference or
-    /// transaction id); default `applies_to`. Only used with `--method specific`.
+    /// Metadata key holding a settlement's link to a charge (reference, or
+    /// transaction id as `txn:<id>`); default `applies_to`. Only used with
+    /// `--method specific`.
     #[arg(long, value_name = "KEY")]
     pub link_key: Option<String>,
 

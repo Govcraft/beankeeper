@@ -577,6 +577,17 @@ postings carry the reserved `beankeeper_source` metadata key with value `demo`.
 Use `bk audit log --action demo_seed` or MCP `audit_log` with action `demo_seed`
 to see who initialized the sample books. [Demo report and audit notes](../reports.md)
 
+Demo books are dated over the current month and the two months before it, and
+no posting is later than the day they were created, so default report periods
+show figures. `bk init --demo --as-of YYYY-MM-DD` ends them on another date.
+Invoices and bills post without tax categories; the walkthrough's tax report
+examples are tagged journals paid on receipt this month. Sales are typed invoices and purchases are typed bills for
+fictional customers and vendors, with payments applied by `document_allocate`.
+When the owner asks you to extend the demo, follow the same pattern: create or
+reuse counterparties, issue invoices and bills with `document_draft` and
+`document_issue`, post each payment once and apply it with `document_allocate`.
+Do not record invoices as plain journals linked afterwards with `applies_to`.
+
 To tailor the books, ask about the owner's country, broad work situation, book
 types, account types, and currencies. Send only those choices as a JSON profile.
 Use `bk init --demo --path tailored.db --profile -` with the profile on stdin,
@@ -587,8 +598,9 @@ uses fictional names and amounts and keeps the interview in memory.
 [Profile example and defaults](../../README.md#tailor-the-demo-to-your-situation)
 
 Desktop hosts can provision a separate demo ledger with
-`beankeeper_cli::commands::init::create_demo_ledger_from_profile` or serve
-`beankeeper_cli::mcp::DemoLedgerTool`. Configure the generated ledger's access and
+`beankeeper_cli::commands::init::create_demo_ledger_from_profile`, passing
+`DemoAnchor::today()`, or serve `beankeeper_cli::mcp::DemoLedgerTool`, which
+accepts an optional `as_of` date and reports the date it used in `as_of`. Configure the generated ledger's access and
 policy before serving it. [Host configuration](../mcp-host-tools.md#tailored-demo-books)
 
 ## Period close and locking
@@ -1164,9 +1176,27 @@ keep their original age; unapplied credit is not shown under a filter.
   `(unassigned)`.
 - Settlements are applied FIFO by default. To pay a specific invoice, post the
   invoice with a reference (`-r INV-102`) and the payment, credit note or
-  reversal with `-m '{"applies_to":"INV-102"}'` (a transaction id also works),
-  then run with `--method specific`. Excess and unlinked amounts fall back to
-  FIFO; broken links are warned about and listed in `data.unmatched_links`.
+  reversal with `-m '{"applies_to":"INV-102"}'`, then run with
+  `--method specific`. Excess and unlinked amounts fall back to FIFO; broken
+  links are warned about and listed in `data.unmatched_links`, each naming the
+  transaction it `resolved` to and how (`resolved_by`).
+- Link by transaction id only with `"applies_to":"txn:57"` (or `--meta
+  applies_to=txn:57`). The `txn:` prefix is reserved: posting, proposing and
+  importing reject a new reference that starts with it in any case, so
+  `txn:<id>` cannot collide with a reference created from this release on (an
+  older stored reference equal to the link string still wins, reported as
+  `reference`). Any other string is a reference, so `"#122"` means the
+  reference `#122`. A plain positive integer string such as `"122"` matches a
+  reference first and falls back to transaction id 122 only when no
+  transaction in the company has that reference (`integer_fallback`);
+  zero-padded `"0122"` never falls back. Invoice numbers look like this, so do
+  not write bare numbers. Posting and import return `settlement_link` with
+  what the value resolves to now and `warnings` for a link that matches nothing
+  or falls back; check it before moving on. A dry-run import names a target in
+  the same batch by `batch_row` and `reference`, without an id. With posting
+  but no read access the note keeps only `resolved_by` (and an id you wrote)
+  and sets `details_withheld`. A link may precede its charge, so the write is
+  never rejected.
 - Overpayments become unapplied credit: `net` is negative and `net_credit` is
   `true`. Refunds and chargebacks are charges that consume it.
 - `--as-of` ignores later-dated transactions, so past period ends are stable.
@@ -1284,7 +1314,9 @@ appears in `applied_settlements`, regardless of whether its entry was cleared.
 Clear payment entries too if useful; they do not net away charge applications.
 Inspect `charges[].short_pay` and `charges[].overpay` as well as `reconciled`.
 Unlinked or unusably linked credits appear in `unmatched_settlements` with
-reasons and never reduce open charges through FIFO. Charge reversals reduce
+reasons and never reduce open charges through FIFO. Each settlement's `links[]`
+names the transaction every link resolved to, using the aging rules above.
+Charge reversals reduce
 expected commissions and appear separately as negative charges. Use `--link-key`
 for another metadata key. Filters and grouping select original charge metadata.
 The account-wide explanations include all statements through `--to`; the

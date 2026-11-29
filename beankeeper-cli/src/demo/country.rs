@@ -77,6 +77,14 @@ impl JsonSchema for CountryCode {
 }
 
 impl CountryCode {
+    /// Every assigned code a profile accepts.
+    #[cfg(test)]
+    pub(crate) fn assigned() -> impl Iterator<Item = Self> {
+        COUNTRIES
+            .split_ascii_whitespace()
+            .filter_map(|code| code.parse().ok())
+    }
+
     pub(super) fn default_currency(self) -> Currency {
         match &self.0 {
             b"AU" => Currency::AUD,

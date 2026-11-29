@@ -356,6 +356,17 @@ pub(super) enum PostingOutcome {
     Proposed(proposals::ProposalCreation),
 }
 
+impl PostingOutcome {
+    /// Whether this outcome wrote the posting (or its proposal).
+    const fn wrote(&self) -> bool {
+        matches!(
+            self,
+            Self::Posted(transactions::PostResult::Created(_))
+                | Self::Proposed(proposals::ProposalCreation::Created(_))
+        )
+    }
+}
+
 /// A decoded posting with positive lines and equal debit and credit totals.
 pub struct PostingRequest(PostingDraft);
 
@@ -429,6 +440,66 @@ impl TryFrom<&PostingArgs> for PostingRequest {
             tax: parse_tax_args(&args.tax)?,
         })
     }
+}
+
+impl PostingRequest {
+    /// What the posting's `applies_to` link resolves to before it is written,
+    /// read without writing (`None` without such a link). The posting cannot
+    /// be its own charge, so resolving first is exact and leaves a failed read
+    /// unable to follow a committed write.
+    ///
+    /// A caller that may post but not read transactions learns only whether
+    /// and how each target resolved, never the target's details.
+    fn settlement_link_note(
+        &self,
+        db: &Db,
+        company: &CompanySlug,
+        actor: &db::Actor,
+    ) -> Result<Option<super::report_aging::LinkNote>, CliError> {
+        let metadata =
+            db::metadata::build_post_metadata(self.0.metadata.as_deref(), &self.0.annotations)?;
+        super::report_aging::LinkNote::for_metadata(
+            db.read(),
+            company.as_str(),
+            metadata.as_deref(),
+        )?
+        .map(|note| note.for_reader(db.read(), actor))
+        .transpose()
+    }
+}
+
+/// Execute a posting and report what its `applies_to` link resolves to.
+fn execute_linked_posting(
+    db: &Db,
+    company: &CompanySlug,
+    request: &PostingRequest,
+    actor: &db::Actor,
+) -> Result<response::TxnData, CliError> {
+    db::get_company(db.read(), company)?;
+    let note = request.settlement_link_note(db, company, actor)?;
+    let outcome = execute_posting(db, company, request, actor)?;
+    Ok(response::TxnData::Posted {
+        status: request.0.status,
+        settlement_link: note.filter(|_| outcome.wrote()),
+        entries: request::posted_entries(db, company, &outcome)?,
+        outcome,
+    })
+}
+
+/// Create a proposal and report what its `applies_to` link resolves to.
+fn execute_linked_proposal(
+    db: &Db,
+    company: &CompanySlug,
+    request: &PostingRequest,
+    actor: &db::Actor,
+) -> Result<response::TxnData, CliError> {
+    db::get_company(db.read(), company)?;
+    let note = request.settlement_link_note(db, company, actor)?;
+    let result = execute_proposal_posting(db, company, request, actor)?;
+    Ok(response::TxnData::Proposed {
+        settlement_link: note.filter(|_| matches!(result, proposals::ProposalCreation::Created(_))),
+        result,
+    })
 }
 
 fn execute_posting(

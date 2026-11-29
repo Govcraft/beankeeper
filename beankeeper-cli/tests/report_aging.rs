@@ -1540,3 +1540,552 @@ fn filter_shows_disputed_items_at_original_age_net_of_payments() {
     assert!(!bad.ok);
     assert!(bad.stderr.contains("expected KEY=VALUE"), "{}", bad.stderr);
 }
+
+#[test]
+fn integer_links_prefer_a_reference_anywhere_in_the_company() {
+    let l = Ledger::new();
+    // Transactions 1 and 2 are invoices; an expense elsewhere has the
+    // reference "2". The link "2" names that expense, never invoice 2.
+    l.post_ref("2026-01-01", "1100", "4000", "100", Ref("INV-A", None));
+    l.post_ref("2026-02-01", "1100", "4000", "100", Ref("INV-B", None));
+    l.post_ref("2026-02-05", "5000", "1000", "7", Ref("2", None));
+    l.post_ref(
+        "2026-03-01",
+        "1000",
+        "1100",
+        "100",
+        Ref("PAY-1", Some(r#"{"applies_to":"2"}"#)),
+    );
+    let r = l.aging(&["--account", "1100", "--method", "specific"]);
+    // The broken link falls back to FIFO and clears the older invoice.
+    assert_eq!(
+        open_items(&r["data"]["groups"][0]),
+        items(&[("INV-B", 10_000)])
+    );
+    let u = &r["data"]["unmatched_links"][0];
+    assert_eq!(u["reason"], "not_on_account");
+    assert_eq!(u["resolved"]["reference"], "2");
+    assert_eq!(u["resolved"]["resolved_by"], "reference");
+    assert_eq!(u["resolved"]["date"], "2026-02-05");
+    assert_eq!(int(&u["resolved"]["amount"]), 700);
+    assert_eq!(u["resolved"]["currency"], "USD");
+    assert_ties_to_balance(&l, &r, "1100", true);
+}
+
+#[test]
+fn unmatched_links_name_the_transaction_they_resolved_to() {
+    let l = Ledger::new();
+    l.post_ref("2026-01-01", "1100", "4000", "100", Ref("INV-A", None));
+    l.post_ref("2026-07-05", "1100", "4000", "50", Ref("INV-LATE", None));
+    l.post_ref(
+        "2026-03-01",
+        "1000",
+        "1100",
+        "10",
+        Ref("PAY-1", Some(r#"{"applies_to":"INV-LATE"}"#)),
+    );
+    // Transaction 3 is PAY-1: "3" falls back to it, "#3" is only a reference.
+    l.post_ref(
+        "2026-03-02",
+        "1000",
+        "1100",
+        "10",
+        Ref("PAY-2", Some(r##"{"applies_to":["3","#3","txn:1"]}"##)),
+    );
+    let r = l.aging(&["--account", "1100", "--method", "specific"]);
+    let reasons: Vec<(String, String, Value)> = r["data"]["unmatched_links"]
+        .as_array()
+        .unwrap_or_else(|| panic!("unmatched"))
+        .iter()
+        .map(|u| {
+            (
+                u["link"].to_string(),
+                u["reason"].as_str().unwrap_or_default().to_string(),
+                u["resolved"]["resolved_by"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        reasons,
+        vec![
+            (
+                r#""INV-LATE""#.to_string(),
+                "after_as_of".to_string(),
+                Value::from("reference")
+            ),
+            (
+                r#""3""#.to_string(),
+                "not_a_charge".to_string(),
+                Value::from("integer_fallback")
+            ),
+            (
+                r##""#3""##.to_string(),
+                "not_found".to_string(),
+                Value::Null
+            ),
+        ]
+    );
+    let fallback = &r["data"]["unmatched_links"][1]["resolved"];
+    assert_eq!(int(&fallback["transaction_id"]), 3);
+    assert_eq!(fallback["reference"], "PAY-1");
+    // "txn:1" applied PAY-2 to INV-A and PAY-1 went FIFO there too.
+    assert_eq!(
+        open_items(&r["data"]["groups"][0]),
+        items(&[("INV-A", 8_000)])
+    );
+
+    let mut loud = vec!["--company", CO, "report", "aging", "--as-of", AS_OF];
+    loud.extend_from_slice(&["--account", "1100", "--method", "specific"]);
+    let out = l.run_loud(&loud);
+    assert!(out.ok);
+    assert!(
+        out.stderr.contains(
+            "resolved to transaction #3 (by integer fallback; reference PAY-1, 2026-03-01, \
+             10.00 USD), but that transaction is not a charge on this account"
+        ),
+        "{}",
+        out.stderr
+    );
+}
+
+#[test]
+fn posting_a_link_reports_what_it_resolves_to() {
+    let l = Ledger::new();
+    l.post_ref("2026-01-01", "1100", "4000", "100", Ref("INV-A", None));
+    let post = |reference: &str, link: &str| {
+        let meta = format!("applies_to={link}");
+        l.run_loud(&[
+            "--company",
+            CO,
+            "txn",
+            "post",
+            "-d",
+            reference,
+            "-r",
+            reference,
+            "--date",
+            "2026-02-01",
+            "--debit",
+            "1000:10",
+            "--credit",
+            "1100:10",
+            "--meta",
+            &meta,
+        ])
+    };
+    let out = post("PAY-1", "INV-A");
+    assert!(out.ok, "{}", out.stderr);
+    assert!(
+        out.stderr.contains(
+            r#"[note] applies_to "INV-A" -> transaction #1 (by reference; reference INV-A"#
+        ),
+        "{}",
+        out.stderr
+    );
+    let out = post("PAY-2", "1");
+    assert!(out.ok, "{}", out.stderr);
+    assert!(out.stderr.contains("by integer fallback"), "{}", out.stderr);
+    assert!(out.stderr.contains(r#"write "txn:1""#), "{}", out.stderr);
+    let out = post("PAY-3", "#1");
+    assert!(out.ok, "{}", out.stderr);
+    assert!(
+        out.stderr
+            .contains(r##"[warn] applies_to "#1" matches no transaction yet"##),
+        "{}",
+        out.stderr
+    );
+    let out = post("PAY-4", "txn:01");
+    assert!(out.ok, "{}", out.stderr);
+    assert!(out.stderr.contains("is invalid"), "{}", out.stderr);
+    // The write is never rejected, and a duplicate skip writes nothing.
+    let skipped = l.json(&[
+        "txn",
+        "post",
+        "-d",
+        "dup",
+        "-r",
+        "PAY-1",
+        "--on-conflict",
+        "skip",
+        "--date",
+        "2026-02-01",
+        "--debit",
+        "1000:10",
+        "--credit",
+        "1100:10",
+        "--meta",
+        "applies_to=INV-A",
+    ]);
+    assert_eq!(skipped["data"]["skipped"], true);
+    assert!(skipped["data"].get("settlement_link").is_none());
+}
+
+const RESERVED_ERROR: &str = "starts with the reserved prefix 'txn:', which settlement links \
+     use for transaction IDs; choose a reference that does not start with 'txn:'";
+
+impl Ledger {
+    /// `txn post --json` with a reference and optional metadata; the result.
+    fn post_json(&self, date: &str, accounts: (&str, &str), amount: &str, tag: Ref<'_>) -> Value {
+        let Ref(reference, meta) = tag;
+        let d = format!("{}:{amount}", accounts.0);
+        let c = format!("{}:{amount}", accounts.1);
+        let mut args = vec![
+            "txn", "post", "-d", reference, "-r", reference, "--date", date, "--debit", &d,
+            "--credit", &c,
+        ];
+        if let Some(m) = meta {
+            args.extend(["-m", m]);
+        }
+        self.json(&args)
+    }
+
+    /// A file next to the ledger.
+    fn file(&self, name: &str, content: &str) -> String {
+        let path = std::path::Path::new(&self.db).with_file_name(name);
+        std::fs::write(&path, content).unwrap_or_else(|e| panic!("write {name}: {e}"));
+        path.to_str()
+            .unwrap_or_else(|| panic!("utf-8 path"))
+            .to_string()
+    }
+
+    /// Insert a posted transaction with a reference created before `txn:`
+    /// was reserved, bypassing today's posting checks.
+    fn insert_legacy(&self, date: &str, accounts: (&str, &str), minor: i64, reference: &str) {
+        let conn = rusqlite::Connection::open(&self.db).unwrap_or_else(|e| panic!("open: {e}"));
+        conn.execute(
+            "INSERT INTO transactions (company_slug, description, currency, date, reference) \
+             VALUES (?1, ?2, 'USD', ?3, ?2)",
+            rusqlite::params![CO, reference, date],
+        )
+        .unwrap_or_else(|e| panic!("legacy transaction: {e}"));
+        let id = conn.last_insert_rowid();
+        for (account, direction) in [(accounts.0, "debit"), (accounts.1, "credit")] {
+            conn.execute(
+                "INSERT INTO entries (transaction_id, account_code, company_slug, direction, \
+                 amount, status) VALUES (?1, ?2, ?3, ?4, ?5, 'uncleared')",
+                rusqlite::params![id, account, CO, direction, minor],
+            )
+            .unwrap_or_else(|e| panic!("legacy entry: {e}"));
+        }
+    }
+
+    fn transaction_count(&self) -> i64 {
+        int(&self.json(&["txn", "list", "--count"])["data"]["count"])
+    }
+}
+
+#[test]
+fn new_references_may_not_start_with_the_reserved_txn_prefix() {
+    let l = Ledger::new();
+    for reference in ["txn:5", " TXN:INV-5", "Txn:"] {
+        let out = l.run(&[
+            "--json",
+            "--company",
+            CO,
+            "txn",
+            "post",
+            "-d",
+            "x",
+            "-r",
+            reference,
+            "--date",
+            "2026-01-01",
+            "--debit",
+            "1100:1",
+            "--credit",
+            "4000:1",
+        ]);
+        assert!(!out.ok, "{reference:?} was accepted");
+        assert!(out.stderr.contains("VALIDATION"), "{}", out.stderr);
+        assert!(out.stderr.contains(RESERVED_ERROR), "{}", out.stderr);
+    }
+    // JSON and CSV imports refuse it before writing anything, dry run or not.
+    let json = l.file(
+        "batch.json",
+        r#"[{"date":"2026-01-01","description":"x","reference":"tXn:9",
+            "entries":[{"account_code":"1100","direction":"debit","amount":"1"},
+                       {"account_code":"4000","direction":"credit","amount":"1"}]}]"#,
+    );
+    let csv = l.file(
+        "bank.csv",
+        "date,description,amount,reference\n2026-01-01,x,1.00,txn:3\n",
+    );
+    for args in [
+        vec!["txn", "import", "--file", json.as_str()],
+        vec!["txn", "import", "--file", json.as_str(), "--dry-run"],
+        vec![
+            "txn",
+            "import",
+            "--file",
+            csv.as_str(),
+            "--account",
+            "1000",
+            "--suspense",
+            "5000",
+        ],
+    ] {
+        let mut full = vec!["--json", "--company", CO];
+        full.extend_from_slice(&args);
+        let out = l.run(&full);
+        assert!(!out.ok, "{args:?} was accepted");
+        assert!(out.stderr.contains(RESERVED_ERROR), "{}", out.stderr);
+    }
+    // A reference that merely contains the prefix is fine.
+    l.post_ref("2026-01-01", "1100", "4000", "1", Ref("INV-txn:5", None));
+    assert_eq!(l.transaction_count(), 1);
+}
+
+#[test]
+fn a_stored_txn_reference_wins_and_unknown_reserved_targets_alone_are_invalid() {
+    let l = Ledger::new();
+    l.post_ref("2026-01-01", "1100", "4000", "100", Ref("INV-A", None)); // 1
+    l.post_ref("2026-01-02", "1100", "4000", "100", Ref("INV-B", None)); // 2
+    // References stored before the prefix was reserved.
+    l.insert_legacy("2026-01-03", ("1100", "4000"), 5_000, "txn:1"); // 3
+    l.insert_legacy("2026-01-04", ("1100", "4000"), 3_000, "TXN:INV-5"); // 4
+    // "txn:1" is the stored reference of transaction 3, not transaction 1.
+    let pay = l.post_json(
+        "2026-02-01",
+        ("1000", "1100"),
+        "50",
+        Ref("PAY-1", Some(r#"{"applies_to":"txn:1"}"#)),
+    );
+    let resolved = &pay["data"]["settlement_link"]["targets"][0]["resolved"];
+    assert_eq!(resolved["resolved_by"], "reference");
+    assert_eq!(int(&resolved["transaction_id"]), 3);
+    assert_eq!(resolved["reference"], "txn:1");
+    l.post_ref(
+        "2026-02-02",
+        "1000",
+        "1100",
+        "130",
+        Ref("PAY-2", Some(r#"{"applies_to":["INV-B","TXN:INV-5"]}"#)),
+    );
+    // An unknown reserved string is invalid on its own; INV-A still applies.
+    let pay = l.post_json(
+        "2026-02-03",
+        ("1000", "1100"),
+        "10",
+        Ref("PAY-3", Some(r#"{"applies_to":["INV-A","txn:INV-6"]}"#)),
+    );
+    let note = &pay["data"]["settlement_link"];
+    assert_eq!(note["targets"][0]["resolved"]["reference"], "INV-A");
+    assert_eq!(note["targets"][1]["resolved"], Value::Null);
+    let warning = note["warnings"][0].as_str().unwrap_or_default();
+    assert!(warning.contains(r#""txn:INV-6" is invalid"#), "{warning}");
+
+    let r = l.aging(&["--account", "1100", "--method", "specific"]);
+    assert_eq!(
+        open_items(&r["data"]["groups"][0]),
+        items(&[("INV-A", 9_000)])
+    );
+    let unmatched = r["data"]["unmatched_links"]
+        .as_array()
+        .unwrap_or_else(|| panic!("unmatched"));
+    assert_eq!(unmatched.len(), 1, "{unmatched:?}");
+    assert_eq!(unmatched[0]["link"], "txn:INV-6");
+    assert_eq!(unmatched[0]["reason"], "invalid");
+    assert_ties_to_balance(&l, &r, "1100", true);
+}
+
+#[test]
+fn zero_padded_links_never_fall_back_to_a_transaction_id() {
+    let l = Ledger::new();
+    l.post_ref("2026-01-01", "1100", "4000", "100", Ref("INV-A", None)); // 1
+    l.post_ref("2026-02-01", "1100", "4000", "100", Ref("INV-B", None)); // 2
+    let pay = l.post_json(
+        "2026-03-01",
+        ("1000", "1100"),
+        "100",
+        Ref("PAY-1", Some(r#"{"applies_to":"02"}"#)),
+    );
+    let note = &pay["data"]["settlement_link"];
+    assert_eq!(note["targets"][0]["resolved"], Value::Null);
+    let warning = note["warnings"][0].as_str().unwrap_or_default();
+    assert!(warning.contains("matches no transaction yet"), "{warning}");
+    let r = l.aging(&["--account", "1100", "--method", "specific"]);
+    // The payment goes FIFO to INV-A instead of being applied to transaction 2.
+    assert_eq!(
+        open_items(&r["data"]["groups"][0]),
+        items(&[("INV-B", 10_000)])
+    );
+    let u = &r["data"]["unmatched_links"][0];
+    assert_eq!(u["link"], "02");
+    assert_eq!(u["reason"], "not_found");
+    assert_eq!(u["resolved"], Value::Null);
+}
+
+#[test]
+fn dry_run_import_names_batch_rows_instead_of_rolled_back_ids() {
+    let l = Ledger::new();
+    let batch = l.file(
+        "batch.json",
+        r#"[
+          {"date":"2026-04-02","description":"pay","reference":"PAY-9",
+           "metadata":{"applies_to":"INV-9"},
+           "entries":[{"account_code":"1000","direction":"debit","amount":"25"},
+                      {"account_code":"1100","direction":"credit","amount":"25"}]},
+          {"date":"2026-04-01","description":"invoice","reference":"INV-9",
+           "entries":[{"account_code":"1100","direction":"debit","amount":"25"},
+                      {"account_code":"4000","direction":"credit","amount":"25"}]},
+          {"date":"2026-04-03","description":"fallback","reference":"PAY-10",
+           "metadata":{"applies_to":"2"},
+           "entries":[{"account_code":"1000","direction":"debit","amount":"5"},
+                      {"account_code":"1100","direction":"credit","amount":"5"}]}
+        ]"#,
+    );
+    let preview = l.json(&["txn", "import", "--file", &batch, "--dry-run"]);
+    let rows = &preview["data"]["transactions"];
+    assert_eq!(
+        rows[0]["settlement_link"]["targets"][0]["resolved"],
+        serde_json::json!({"batch_row": 2, "reference": "INV-9", "resolved_by": "reference"})
+    );
+    assert_eq!(
+        rows[0]["settlement_link"]["warnings"],
+        serde_json::json!([])
+    );
+    let fallback = &rows[2]["settlement_link"];
+    assert_eq!(
+        fallback["targets"][0]["resolved"],
+        serde_json::json!({"batch_row": 2, "reference": "INV-9", "resolved_by": "integer_fallback"})
+    );
+    let warning = fallback["warnings"][0].as_str().unwrap_or_default();
+    assert!(
+        warning.contains(r#"write that row's reference "INV-9""#),
+        "{warning}"
+    );
+    assert!(!preview.to_string().contains(r#"\"txn:"#), "{preview}");
+    assert_eq!(l.transaction_count(), 0);
+    // The committed import names the real transaction.
+    let real = l.json(&["txn", "import", "--file", &batch]);
+    let resolved = &real["data"]["transactions"][0]["settlement_link"]["targets"][0]["resolved"];
+    assert_eq!(int(&resolved["transaction_id"]), 2);
+    assert_eq!(resolved["resolved_by"], "reference");
+}
+
+#[test]
+fn table_import_writes_link_notes_to_stderr_like_post() {
+    let l = Ledger::new();
+    l.post_ref("2026-01-01", "1100", "4000", "100", Ref("INV-A", None));
+    let batch = l.file(
+        "batch.json",
+        r#"[{"date":"2026-02-01","description":"pay","reference":"PAY-1",
+             "metadata":{"applies_to":"1"},
+             "entries":[{"account_code":"1000","direction":"debit","amount":"10"},
+                        {"account_code":"1100","direction":"credit","amount":"10"}]}]"#,
+    );
+    let out = l.run_loud(&["--company", CO, "txn", "import", "--file", &batch]);
+    assert!(out.ok, "{}", out.stderr);
+    assert_eq!(
+        out.stdout.trim_end(),
+        "Imported 1 transactions, skipped 0 duplicates."
+    );
+    assert!(
+        out.stderr
+            .contains(r#"PAY-1: [note] applies_to "1" -> transaction #1 (by integer fallback"#),
+        "{}",
+        out.stderr
+    );
+    assert!(
+        out.stderr.contains(r#"PAY-1: [warn] applies_to "1""#),
+        "{}",
+        out.stderr
+    );
+}
+
+#[test]
+fn json_number_links_name_transaction_ids_end_to_end() {
+    let l = Ledger::new();
+    l.post_ref("2026-01-01", "1100", "4000", "100", Ref("INV-A", None)); // 1
+    l.post_ref("2026-02-01", "1100", "4000", "100", Ref("INV-B", None)); // 2
+    l.post_ref("2026-02-05", "5000", "1000", "7", Ref("2", None)); // 3
+    // The number 2 is transaction 2; the string "2" would be reference "2".
+    let pay = l.post_json(
+        "2026-03-01",
+        ("1000", "1100"),
+        "100",
+        Ref("PAY-1", Some(r#"{"applies_to":2}"#)),
+    );
+    let target = &pay["data"]["settlement_link"]["targets"][0];
+    assert_eq!(target["link"], 2);
+    assert_eq!(int(&target["resolved"]["transaction_id"]), 2);
+    assert_eq!(target["resolved"]["resolved_by"], "explicit_id");
+    let r = l.aging(&["--account", "1100", "--method", "specific"]);
+    assert_eq!(
+        open_items(&r["data"]["groups"][0]),
+        items(&[("INV-A", 10_000)])
+    );
+    assert_eq!(r["data"]["unmatched_links"], serde_json::json!([]));
+}
+
+#[test]
+fn duplicate_targets_apply_once_up_to_the_open_amount() {
+    let l = Ledger::new();
+    l.post_ref("2026-01-01", "1100", "4000", "100", Ref("INV-A", None));
+    l.post_ref("2026-02-01", "1100", "4000", "100", Ref("INV-B", None));
+    let pay = l.post_json(
+        "2026-03-01",
+        ("1000", "1100"),
+        "150",
+        Ref("PAY-1", Some(r#"{"applies_to":["INV-B","INV-B"]}"#)),
+    );
+    let note = &pay["data"]["settlement_link"];
+    assert_eq!(note["targets"][0]["resolved"]["reference"], "INV-B");
+    assert_eq!(note["targets"][1]["resolved"]["reference"], "INV-B");
+    assert_eq!(note["warnings"], serde_json::json!([]));
+    let r = l.aging(&["--account", "1100", "--method", "specific"]);
+    // 100 closes INV-B, the repeat finds nothing open, 50 goes FIFO to INV-A.
+    assert_eq!(
+        open_items(&r["data"]["groups"][0]),
+        items(&[("INV-A", 5_000)])
+    );
+    assert_eq!(r["data"]["unmatched_links"], serde_json::json!([]));
+}
+
+#[test]
+fn as_of_keeps_a_later_digit_reference_from_falling_back_to_an_id() {
+    let l = Ledger::new();
+    l.post_ref("2026-01-01", "1100", "4000", "100", Ref("INV-A", None)); // 1
+    l.post_ref("2026-02-01", "1100", "4000", "100", Ref("INV-B", None)); // 2
+    l.post_ref(
+        "2026-03-01",
+        "1000",
+        "1100",
+        "100",
+        Ref("PAY-1", Some(r#"{"applies_to":"2"}"#)),
+    );
+    // Posted after the as-of date, with the reference "2".
+    l.post_ref("2026-08-01", "1100", "4000", "40", Ref("2", None));
+    let r = l.aging(&["--account", "1100", "--method", "specific"]);
+    let u = &r["data"]["unmatched_links"][0];
+    assert_eq!(u["reason"], "after_as_of");
+    assert_eq!(u["resolved"]["resolved_by"], "reference");
+    assert_eq!(int(&u["resolved"]["transaction_id"]), 4);
+    // Not applied to transaction 2: the payment went FIFO to INV-A.
+    assert_eq!(
+        open_items(&r["data"]["groups"][0]),
+        items(&[("INV-B", 10_000)])
+    );
+}
+
+#[test]
+fn the_default_aging_method_is_still_fifo() {
+    let l = Ledger::new();
+    l.post_ref("2026-01-01", "1100", "4000", "100", Ref("INV-A", None));
+    l.post_ref("2026-02-01", "1100", "4000", "100", Ref("INV-B", None));
+    l.post_ref(
+        "2026-03-01",
+        "1000",
+        "1100",
+        "100",
+        Ref("PAY-1", Some(r#"{"applies_to":"INV-B"}"#)),
+    );
+    let r = l.aging(&["--account", "1100"]);
+    assert_eq!(r["data"]["method"], "fifo");
+    assert_eq!(r["data"]["basis"], "fifo-by-transaction-date");
+    // The link is ignored: FIFO settles INV-A.
+    assert_eq!(
+        open_items(&r["data"]["groups"][0]),
+        items(&[("INV-B", 10_000)])
+    );
+}

@@ -17,10 +17,37 @@
 //! - **FIFO** (default): every settlement is applied to the oldest open
 //!   charges.
 //! - **Specific identification**: a settlement whose metadata links to a
-//!   charge (key `applies_to` by default, holding the charge's reference or
-//!   transaction id, or an array of these) is applied to that charge first;
+//!   charge (key `applies_to` by default) is applied to that charge first;
 //!   any excess, and unlinked settlements, fall back to FIFO. Broken links are
 //!   reported as [`UnmatchedLink`]s and the settlement is applied FIFO.
+//!
+//! # Link resolution (issue #387)
+//!
+//! A link value is one target or an array of targets, applied in order. Each
+//! target resolves against every posted transaction in the company
+//! ([`find_link_target`], [`LinkTarget::resolve_with`]):
+//!
+//! - A string resolves first to the transaction whose reference equals it
+//!   exactly ([`LinkResolution::Reference`]), including `#`-prefixed strings
+//!   such as `"#122"`.
+//! - Otherwise `"txn:<id>"` (prefix in any case, a positive integer without
+//!   sign or leading zeros) or a JSON positive integer is a transaction id
+//!   ([`LinkResolution::ExplicitId`]). New references may not start with
+//!   `txn:` ([`super::reference::check_new`]), so only a reference stored
+//!   before that rule can take precedence. Any other `txn:` string that
+//!   matches no reference is invalid ([`LinkTarget::Reserved`]).
+//! - Otherwise a canonical positive integer string (`"122"`, never `"0122"`)
+//!   is used as a transaction id ([`LinkResolution::IntegerFallback`]).
+//!   Prefer `txn:<id>` or the charge's reference: invoice numbers look
+//!   exactly like this fallback.
+//!
+//! Every unmatched link names the transaction it resolved to, if any, with
+//! how it was resolved ([`ResolvedLink`]). Writing the `applies_to` key
+//! (posting or import) reports what the value resolves to now ([`LinkNote`]),
+//! without rejecting the write; a dry-run import names a row of its own batch
+//! by position and reference, and a caller without read access sees only how
+//! each target resolved. Settlement-mode reconciliation and the summary's
+//! aged-balance attention items use the same rules.
 //!
 //! A settlement larger than the open charges becomes an *unapplied credit*,
 //! which is consumed by later charges before they open. Credit-side entries
@@ -213,33 +240,169 @@ impl MatchMethod {
     }
 }
 
+/// Prefix of the explicit transaction-ID form of a link string, `txn:<id>`.
+///
+/// The prefix is matched without regard to ASCII case and is reserved: new
+/// transaction references may not start with it
+/// ([`super::reference::RESERVED_PREFIX`]). A reference stored before it was
+/// reserved still wins when it equals the link string exactly.
+pub const EXPLICIT_ID_PREFIX: &str = super::reference::RESERVED_PREFIX;
+
 /// A reference from a settlement to the charge it pays.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum LinkTarget {
-    /// The charge's `reference`. If no transaction has this reference and the
-    /// string is an integer (optionally `#`-prefixed), it is tried as an id.
+    /// The charge's `reference`, given as any other string. Only when no
+    /// transaction in the company has this reference and the string is a
+    /// canonical positive integer (no sign or leading zeros) is it used as a
+    /// transaction id (an *integer fallback*).
     Reference(String),
-    /// The charge's transaction id.
+    /// The charge's transaction id, given as a JSON integer.
     TransactionId(TransactionId),
+    /// The charge's transaction id, given as a canonical `txn:<id>` string
+    /// (`raw`, trimmed). A stored reference equal to `raw` wins.
+    ExplicitId { raw: String, id: TransactionId },
+    /// A string with the reserved `txn:` prefix that is not a canonical id.
+    /// It resolves only to a stored reference equal to it, and is otherwise
+    /// an invalid link.
+    Reserved(String),
+}
+
+/// How a link target was resolved to a transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkResolution {
+    /// A transaction has the link string as its reference.
+    Reference,
+    /// A JSON integer or a `txn:<id>` string named the transaction id.
+    ExplicitId,
+    /// A digits-only string matched no reference and was used as an id.
+    IntegerFallback,
+}
+
+impl LinkResolution {
+    /// Short phrase used in text output.
+    #[must_use]
+    pub const fn describe(self) -> &'static str {
+        match self {
+            Self::Reference => "by reference",
+            Self::ExplicitId => "by explicit id",
+            Self::IntegerFallback => "by integer fallback",
+        }
+    }
+}
+
+/// The transaction a link target names, and how it was found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedTarget {
+    pub transaction_id: TransactionId,
+    pub resolution: LinkResolution,
 }
 
 impl LinkTarget {
-    /// The link as it appeared in metadata (string or number).
+    /// The link as it appears in metadata (string or number), trimmed.
     #[must_use]
     pub fn to_json(&self) -> Value {
         match self {
-            Self::Reference(s) => Value::String(s.clone()),
+            Self::Reference(s) | Self::ExplicitId { raw: s, .. } | Self::Reserved(s) => {
+                Value::String(s.clone())
+            }
             Self::TransactionId(id) => Value::from(id.get()),
         }
     }
 
-    /// The transaction id a reference string falls back to, if any.
-    fn fallback_id(&self) -> Option<TransactionId> {
+    /// Parse one string link value (`None` for an empty string).
+    ///
+    /// A string with the `txn:` prefix (any ASCII case) followed by a
+    /// positive integer without sign or leading zeros is an explicit id; any
+    /// other `txn:` string is [`LinkTarget::Reserved`]. Everything else is a
+    /// reference.
+    #[must_use]
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        let value = raw.trim();
+        if value.is_empty() {
+            return None;
+        }
+        let target = if super::reference::is_reserved(value) {
+            match canonical_id(&value[EXPLICIT_ID_PREFIX.len()..]) {
+                Some(id) => Self::ExplicitId {
+                    raw: value.to_string(),
+                    id,
+                },
+                None => Self::Reserved(value.to_string()),
+            }
+        } else {
+            Self::Reference(value.to_string())
+        };
+        Some(target)
+    }
+
+    /// Why a target that names no transaction is not honoured: a reserved
+    /// `txn:` string that is not a canonical id is [`UnmatchedReason::Invalid`],
+    /// anything else [`UnmatchedReason::NotFound`].
+    #[must_use]
+    pub const fn unresolved_reason(&self) -> UnmatchedReason {
         match self {
-            Self::Reference(s) => s.strip_prefix('#').unwrap_or(s).parse().ok(),
-            Self::TransactionId(id) => Some(*id),
+            Self::Reserved(_) => UnmatchedReason::Invalid,
+            Self::Reference(_) | Self::TransactionId(_) | Self::ExplicitId { .. } => {
+                UnmatchedReason::NotFound
+            }
         }
     }
+
+    /// Apply the resolution rule using the given lookups.
+    ///
+    /// A string resolves first to the transaction whose reference equals it
+    /// exactly. Otherwise a canonical `txn:<id>` (or a JSON integer) resolves
+    /// when that transaction exists, and a canonical positive integer string
+    /// is tried as an id (integer fallback). A JSON integer is never looked
+    /// up as a reference.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first lookup error.
+    pub fn resolve_with<E>(
+        &self,
+        by_reference: impl FnOnce(&str) -> Result<Option<TransactionId>, E>,
+        exists: impl FnOnce(TransactionId) -> Result<bool, E>,
+    ) -> Result<Option<ResolvedTarget>, E> {
+        let found = |id, resolution| ResolvedTarget {
+            transaction_id: id,
+            resolution,
+        };
+        let (reference, by_id) = match self {
+            Self::TransactionId(id) => {
+                return Ok(exists(*id)?.then(|| found(*id, LinkResolution::ExplicitId)));
+            }
+            Self::ExplicitId { raw, id } => (raw, Some((*id, LinkResolution::ExplicitId))),
+            Self::Reserved(raw) => (raw, None),
+            Self::Reference(reference) => (
+                reference,
+                canonical_id(reference).map(|id| (id, LinkResolution::IntegerFallback)),
+            ),
+        };
+        if let Some(id) = by_reference(reference)? {
+            return Ok(Some(found(id, LinkResolution::Reference)));
+        }
+        match by_id {
+            Some((id, resolution)) => Ok(exists(id)?.then(|| found(id, resolution))),
+            None => Ok(None),
+        }
+    }
+}
+
+/// A positive id written without sign, leading zeros or other characters,
+/// that fits the transaction id type.
+fn canonical_id(digits: &str) -> Option<TransactionId> {
+    let canonical = !digits.is_empty()
+        && !digits.starts_with('0')
+        && digits.bytes().all(|b| b.is_ascii_digit());
+    canonical.then(|| digits.parse().ok()).flatten()
+}
+
+/// Resolves link targets to transactions.
+pub trait LinkResolver {
+    /// The transaction `target` names, if any.
+    fn resolve(&self, target: &LinkTarget) -> Option<ResolvedTarget>;
 }
 
 /// A settlement's link specification, parsed from its metadata.
@@ -251,8 +414,19 @@ pub enum LinkSpec {
     /// One or more targets, applied in order.
     Targets(Vec<LinkTarget>),
     /// The key is present but its value is not a non-empty string, a positive
-    /// integer, or an array of those.
+    /// integer, or an array of those, or it is a malformed `txn:` string.
     Invalid(Value),
+}
+
+impl LinkSpec {
+    /// The targets of a valid link (empty for no link or an invalid one).
+    #[must_use]
+    pub fn targets(&self) -> &[LinkTarget] {
+        match self {
+            Self::Targets(targets) => targets,
+            Self::None | Self::Invalid(_) => &[],
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -332,6 +506,12 @@ impl Movement {
             AgedMovement::Charge(_) | AgedMovement::Neutral => None,
         }
     }
+
+    /// The link specification of a settlement (`None` for other movements).
+    #[must_use]
+    pub fn links(&self) -> Option<&LinkSpec> {
+        self.settlement().map(|(_, links)| links)
+    }
 }
 
 fn aging_overflow() -> CliError {
@@ -403,7 +583,8 @@ impl UnmatchedReason {
                 "that charge is on another selected account (links resolve within one account)"
             }
             Self::Invalid => {
-                "the link must be a reference string, a transaction id, or an array of these"
+                "the link must be a reference string, a `txn:<id>` string, a positive \
+                 integer, or an array of these"
             }
         }
     }
@@ -426,6 +607,8 @@ pub struct UnmatchedLink {
     pub link: Value,
     /// The parsed target (`None` for an invalid link).
     pub target: Option<LinkTarget>,
+    /// The transaction the target resolved to (`None` when it names none).
+    pub resolved: Option<ResolvedTarget>,
     pub reason: UnmatchedReason,
     /// The settlement's counterparty (filled in by [`build_report`]).
     pub counterparty: Option<String>,
@@ -497,25 +680,19 @@ impl<'a> TargetIndex<'a> {
         }
     }
 
-    /// A reference match wins over an id match.
-    fn find(&self, target: &LinkTarget) -> Option<&'a Movement> {
-        if let LinkTarget::Reference(r) = target
-            && let Some(&movement) = self.by_reference.get(r.as_str())
-        {
-            return Some(movement);
-        }
-        target
-            .fallback_id()
-            .and_then(|id| self.by_id.get(&id).copied())
-    }
-
-    /// Resolve a specific link without applying a settlement or FIFO fallback.
-    pub(super) fn resolve(
+    /// Check that a resolved link names an earlier charge among these
+    /// movements, without applying a settlement or FIFO fallback.
+    /// [`UnmatchedReason::NotFound`] means the transaction is not here.
+    pub(super) fn check(
         &self,
-        target: &LinkTarget,
+        resolved: ResolvedTarget,
         settlement: &Movement,
     ) -> Result<ResolvedCharge, UnmatchedReason> {
-        let charge = self.find(target).ok_or(UnmatchedReason::NotFound)?;
+        let charge = self
+            .by_id
+            .get(&resolved.transaction_id)
+            .copied()
+            .ok_or(UnmatchedReason::NotFound)?;
         let AgedMovement::Charge(amount) = charge.kind else {
             return Err(UnmatchedReason::NotACharge);
         };
@@ -530,10 +707,23 @@ impl<'a> TargetIndex<'a> {
     }
 }
 
+/// Resolution among these movements only (references and ids they carry).
+impl LinkResolver for TargetIndex<'_> {
+    fn resolve(&self, target: &LinkTarget) -> Option<ResolvedTarget> {
+        let resolved: Result<_, std::convert::Infallible> = target.resolve_with(
+            |reference| Ok(self.by_reference.get(reference).map(|m| m.transaction_id)),
+            |id| Ok(self.by_id.contains_key(&id)),
+        );
+        resolved.unwrap_or_else(|never| match never {})
+    }
+}
+
 /// Mutable state of a matching run.
 struct Matcher<'a> {
     sorted: Vec<&'a Movement>,
     index: Option<TargetIndex<'a>>,
+    /// Resolves link targets; `None` resolves among the movements themselves.
+    resolver: Option<&'a dyn LinkResolver>,
     /// Charges in processing order (including fully settled ones).
     charges: Vec<OpenItem>,
     /// Transaction id -> index into `charges`.
@@ -545,13 +735,18 @@ struct Matcher<'a> {
 }
 
 impl<'a> Matcher<'a> {
-    fn new(movements: &'a [Movement], method: MatchMethod) -> Self {
+    fn new(
+        movements: &'a [Movement],
+        method: MatchMethod,
+        resolver: Option<&'a dyn LinkResolver>,
+    ) -> Self {
         let sorted = sorted_movements(movements);
         let index =
             (method == MatchMethod::Specific).then(|| TargetIndex::new(sorted.iter().copied()));
         Self {
             sorted,
             index,
+            resolver,
             charges: Vec::new(),
             charge_pos: HashMap::new(),
             fifo_start: 0,
@@ -622,6 +817,7 @@ impl<'a> Matcher<'a> {
                     amount,
                     raw.clone(),
                     None,
+                    None,
                     UnmatchedReason::Invalid,
                 ));
                 return payment;
@@ -629,10 +825,14 @@ impl<'a> Matcher<'a> {
             LinkSpec::Targets(targets) => targets,
         };
         for target in targets {
-            let found = self
-                .index
-                .as_ref()
-                .map_or(Err(UnmatchedReason::NotFound), |ix| ix.resolve(target, m));
+            let Some(index) = self.index.as_ref() else {
+                break;
+            };
+            let resolved = match self.resolver {
+                Some(resolver) => resolver.resolve(target),
+                None => index.resolve(target),
+            };
+            let found = resolved.map_or(Err(target.unresolved_reason()), |r| index.check(r, m));
             let reason = match found {
                 Err(reason) => Some(reason),
                 Ok(t) => {
@@ -656,6 +856,7 @@ impl<'a> Matcher<'a> {
                     amount,
                     target.to_json(),
                     Some(target.clone()),
+                    resolved,
                     reason,
                 ));
             }
@@ -669,6 +870,7 @@ fn unmatched(
     amount: PositiveMinorUnits,
     link: Value,
     target: Option<LinkTarget>,
+    resolved: Option<ResolvedTarget>,
     reason: UnmatchedReason,
 ) -> UnmatchedLink {
     UnmatchedLink {
@@ -677,6 +879,7 @@ fn unmatched(
         settlement_amount: amount.minor_units(),
         link,
         target,
+        resolved,
         reason,
         counterparty: None,
         account: None,
@@ -692,7 +895,7 @@ fn unmatched(
 /// amounts, and at most one of the two is non-zero. Links are ignored.
 #[must_use]
 pub fn apply_fifo(movements: &[Movement]) -> MatchResult {
-    Matcher::new(movements, MatchMethod::Fifo).run()
+    Matcher::new(movements, MatchMethod::Fifo, None).run()
 }
 
 /// Apply settlements by specific identification, falling back to FIFO.
@@ -703,10 +906,19 @@ pub fn apply_fifo(movements: &[Movement]) -> MatchResult {
 /// without links, are applied FIFO. A link to a target that is not in
 /// `movements` ([`UnmatchedReason::NotFound`]), is not a charge, or comes
 /// after the settlement is recorded in `unmatched_links` and ignored. The
-/// `total_open() - unapplied_credit` invariant still holds.
+/// `total_open() - unapplied_credit` invariant still holds. Links resolve
+/// among `movements` only; see [`apply_specific_with`].
 #[must_use]
 pub fn apply_specific(movements: &[Movement]) -> MatchResult {
-    Matcher::new(movements, MatchMethod::Specific).run()
+    Matcher::new(movements, MatchMethod::Specific, None).run()
+}
+
+/// Like [`apply_specific`], with link targets resolved by `resolver` (for
+/// example company-wide, so a reference elsewhere in the company is never
+/// mistaken for an integer fallback here).
+#[must_use]
+pub fn apply_specific_with(movements: &[Movement], resolver: &dyn LinkResolver) -> MatchResult {
+    Matcher::new(movements, MatchMethod::Specific, Some(resolver)).run()
 }
 
 /// An aging bucket: amounts aged `min_days..=max_days` (open-ended when
@@ -903,17 +1115,21 @@ pub fn counterparty_from_metadata(metadata: Option<&str>, key: &str) -> String {
 /// Parse a settlement link from metadata.
 ///
 /// Lenient: metadata that is not a JSON object, a missing key, `null` and an
-/// empty array mean no link. A non-empty string is a reference (trimmed), a
-/// positive integer a transaction id, and an array of those several links
-/// applied in order. Anything else is [`LinkSpec::Invalid`].
+/// empty array mean no link. A `txn:<id>` string (prefix in any case) or a
+/// positive integer is a transaction id, any other non-empty string is a
+/// reference (trimmed), and an array of those several links applied in
+/// order. Anything else, including a malformed `txn:` string, is
+/// [`LinkSpec::Invalid`].
 #[must_use]
 pub fn parse_link_spec(metadata: Option<&str>, key: &str) -> LinkSpec {
+    link_spec_from_value(metadata_value(metadata, key))
+}
+
+/// Parse a link value already taken from metadata (see [`parse_link_spec`]).
+fn link_spec_from_value(value: Option<Value>) -> LinkSpec {
     fn one(v: &Value) -> Option<LinkTarget> {
         match v {
-            Value::String(s) => {
-                let t = s.trim();
-                (!t.is_empty()).then(|| LinkTarget::Reference(t.to_string()))
-            }
+            Value::String(s) => LinkTarget::parse_str(s),
             Value::Number(n) => n
                 .as_i64()
                 .and_then(|id| id.try_into().ok())
@@ -921,7 +1137,7 @@ pub fn parse_link_spec(metadata: Option<&str>, key: &str) -> LinkSpec {
             _ => None,
         }
     }
-    match metadata_value(metadata, key) {
+    match value {
         None | Some(Value::Null) => LinkSpec::None,
         Some(Value::Array(items)) if items.is_empty() => LinkSpec::None,
         Some(Value::Array(items)) => match items.iter().map(one).collect::<Option<Vec<_>>>() {
@@ -992,10 +1208,10 @@ impl AgingReport {
 
 /// Run the matching per group and bucket the open amounts.
 ///
-/// Groups are ordered by counterparty name. With the specific method, a link
-/// that is not found in its own group but names a transaction of another
-/// group is reported as [`UnmatchedReason::OtherCounterparty`] (or
-/// [`UnmatchedReason::NotACharge`]).
+/// Groups are ordered by counterparty name. With the specific method, link
+/// targets are resolved by `links`; a link that resolves outside its own
+/// group but to a transaction of another group is reported as
+/// [`UnmatchedReason::OtherCounterparty`] (or [`UnmatchedReason::NotACharge`]).
 ///
 /// # Errors
 ///
@@ -1005,6 +1221,7 @@ pub fn build_report(
     as_of: NaiveDate,
     buckets: Buckets,
     method: MatchMethod,
+    links: &dyn LinkResolver,
 ) -> Result<AgingReport, CliError> {
     let mut by_group: BTreeMap<Option<String>, Vec<Movement>> = BTreeMap::new();
     let mut account_balance = Amount::ZERO;
@@ -1022,7 +1239,7 @@ pub fn build_report(
     for (counterparty, movements) in &by_group {
         let result = match method {
             MatchMethod::Fifo => apply_fifo(movements),
-            MatchMethod::Specific => apply_specific(movements),
+            MatchMethod::Specific => apply_specific_with(movements, links),
         };
         let items: Vec<AgedItem> = result
             .open_items
@@ -1079,7 +1296,9 @@ fn classify_cross_group(
         .iter_mut()
         .filter(|u| u.reason == UnmatchedReason::NotFound)
     {
-        let found = u.target.as_ref().and_then(|t| index.find(t));
+        let found = u
+            .resolved
+            .and_then(|r| index.by_id.get(&r.transaction_id).copied());
         if let Some(m) = found {
             u.reason = if m.is_charge() {
                 UnmatchedReason::OtherCounterparty
@@ -1404,38 +1623,501 @@ fn load_account_transactions(
     rows.collect::<Result<Vec<_>, _>>().map_err(CliError::from)
 }
 
-/// The id of the company transaction a link points at, if any.
-pub(super) fn find_link_target(
+/// The company transaction a link points at, if any, by the resolution rule
+/// of [`LinkTarget::resolve_with`] applied to every posted transaction in the
+/// company.
+///
+/// # Errors
+///
+/// Returns database errors.
+pub(crate) fn find_link_target(
     conn: ReadConn<'_>,
     company: &str,
     target: &LinkTarget,
-) -> Result<Option<TransactionId>, CliError> {
-    if let LinkTarget::Reference(r) = target {
-        let id = conn
-            .query_row(
+) -> Result<Option<ResolvedTarget>, CliError> {
+    target.resolve_with(
+        |reference| {
+            conn.query_row(
                 "SELECT id FROM posted_transactions WHERE company_slug = ?1 AND reference = ?2",
-                params![company, r],
+                params![company, reference],
                 |row| row.get(0),
             )
-            .optional()?;
-        if id.is_some() {
-            return Ok(id);
+            .optional()
+            .map_err(CliError::from)
+        },
+        |id| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM posted_transactions WHERE company_slug = ?1 AND id = ?2)",
+                params![company, id],
+                |row| row.get(0),
+            )
+            .map_err(CliError::from)
+        },
+    )
+}
+
+/// A transaction a link resolved to, as shown to the reader.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkedTransaction {
+    pub transaction_id: TransactionId,
+    pub reference: Option<String>,
+    pub date: NaiveDate,
+    /// The transaction's total: the sum of its debits, in its own currency.
+    pub amount: Money,
+}
+
+impl LinkedTransaction {
+    fn load(
+        conn: ReadConn<'_>,
+        company: &str,
+        id: TransactionId,
+    ) -> Result<Option<Self>, CliError> {
+        conn.query_row(
+            "SELECT t.id, t.reference, t.date, t.currency, \
+                COALESCE(SUM(CASE WHEN e.direction = 'debit' THEN e.amount ELSE 0 END), 0) \
+             FROM posted_transactions t \
+             LEFT JOIN entries e ON e.transaction_id = t.id AND e.company_slug = t.company_slug \
+             WHERE t.company_slug = ?1 AND t.id = ?2 \
+             GROUP BY t.id",
+            params![company, id],
+            |row| {
+                let currency: Currency = row.get(3)?;
+                Ok(Self {
+                    transaction_id: row.get(0)?,
+                    reference: row.get(1)?,
+                    date: db::calendar_date::read(row, 2)?,
+                    amount: Money::from_minor(i128::from(row.get::<_, i64>(4)?), currency),
+                })
+            },
+        )
+        .optional()
+        .map_err(CliError::from)
+    }
+}
+
+/// A link's resolved transaction with how it was resolved; serialized as the
+/// `resolved` object of link reports and write-time notes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedLink {
+    pub resolution: LinkResolution,
+    pub transaction: LinkedTransaction,
+}
+
+impl ResolvedLink {
+    /// One-line description, e.g. `transaction #122 (by integer fallback;
+    /// reference INV-9, 2026-01-03, 300.00 USD)`.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        let t = &self.transaction;
+        let reference = t
+            .reference
+            .as_deref()
+            .map_or_else(|| "no reference".to_string(), |r| format!("reference {r}"));
+        format!(
+            "transaction #{} ({}; {reference}, {}, {} {})",
+            t.transaction_id,
+            self.resolution.describe(),
+            t.date.format("%Y-%m-%d"),
+            crate::output::amounts::format_money(t.amount),
+            t.amount.currency().code(),
+        )
+    }
+}
+
+impl Serialize for ResolvedLink {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap as _;
+        let t = &self.transaction;
+        let mut map = serializer.serialize_map(Some(7))?;
+        map.serialize_entry("transaction_id", &t.transaction_id)?;
+        map.serialize_entry("reference", &t.reference)?;
+        map.serialize_entry("date", &t.date.format("%Y-%m-%d").to_string())?;
+        MoneyField::new("amount", t.amount).write_to(&mut map)?;
+        map.serialize_entry("currency", t.amount.currency().code())?;
+        map.serialize_entry("resolved_by", &self.resolution)?;
+        map.end()
+    }
+}
+
+/// Company-wide resolution of link targets, with the resolved transactions.
+#[derive(Debug, Default)]
+pub struct CompanyLinks {
+    targets: HashMap<LinkTarget, Option<ResolvedTarget>>,
+    transactions: HashMap<TransactionId, LinkedTransaction>,
+}
+
+impl CompanyLinks {
+    /// Resolve every target of `specs` not resolved yet.
+    ///
+    /// # Errors
+    ///
+    /// Returns database errors.
+    pub fn add<'s>(
+        &mut self,
+        conn: ReadConn<'_>,
+        company: &str,
+        specs: impl IntoIterator<Item = &'s LinkSpec>,
+    ) -> Result<(), CliError> {
+        for target in specs.into_iter().flat_map(LinkSpec::targets) {
+            if self.targets.contains_key(target) {
+                continue;
+            }
+            let resolved = find_link_target(conn, company, target)?;
+            if let Some(r) = resolved
+                && !self.transactions.contains_key(&r.transaction_id)
+                && let Some(t) = LinkedTransaction::load(conn, company, r.transaction_id)?
+            {
+                self.transactions.insert(r.transaction_id, t);
+            }
+            self.targets.insert(target.clone(), resolved);
+        }
+        Ok(())
+    }
+
+    /// The resolved transaction with its details.
+    #[must_use]
+    pub fn describe(&self, resolved: ResolvedTarget) -> Option<ResolvedLink> {
+        self.transactions
+            .get(&resolved.transaction_id)
+            .map(|t| ResolvedLink {
+                resolution: resolved.resolution,
+                transaction: t.clone(),
+            })
+    }
+
+    /// The resolved transaction of `target`, if it was added and names one.
+    #[must_use]
+    pub fn describe_target(&self, target: &LinkTarget) -> Option<ResolvedLink> {
+        self.resolve(target).and_then(|r| self.describe(r))
+    }
+}
+
+impl LinkResolver for CompanyLinks {
+    fn resolve(&self, target: &LinkTarget) -> Option<ResolvedTarget> {
+        self.targets.get(target).copied().flatten()
+    }
+}
+
+/// What a written settlement link resolves to at write time.
+#[derive(Debug, Clone, Serialize)]
+pub struct LinkNote {
+    /// The metadata key (always [`DEFAULT_LINK_KEY`]).
+    pub key: &'static str,
+    /// The value as written.
+    pub value: Value,
+    /// Each target in order with the transaction it resolves to now.
+    pub targets: Vec<LinkNoteTarget>,
+    /// Problems a later report would show, in plain words.
+    pub warnings: Vec<String>,
+    /// The caller may not read transactions, so the resolved transactions'
+    /// references, dates and amounts are left out ([`LinkNote::withhold_details`]).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub details_withheld: bool,
+    /// The value is not a valid link specification at all.
+    #[serde(skip)]
+    invalid: bool,
+}
+
+/// One target of a [`LinkNote`].
+#[derive(Debug, Clone, Serialize)]
+pub struct LinkNoteTarget {
+    pub link: Value,
+    pub resolved: Option<NoteResolution>,
+    #[serde(skip)]
+    target: LinkTarget,
+}
+
+/// What a [`LinkNote`] reports about the transaction one target resolves to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoteResolution {
+    /// A posted transaction, with its reference, date and amount.
+    Posted(ResolvedLink),
+    /// A row of the same uncommitted dry-run batch: its 1-based position and
+    /// reference. It has no transaction id, because none is kept.
+    BatchRow {
+        resolution: LinkResolution,
+        row: usize,
+        reference: String,
+    },
+    /// Details withheld from a caller without read access: how the target
+    /// resolved, and the transaction id only when the caller wrote it
+    /// (an explicit id or an integer fallback).
+    Withheld {
+        resolution: LinkResolution,
+        transaction_id: Option<TransactionId>,
+    },
+}
+
+impl NoteResolution {
+    /// How the target resolved.
+    #[must_use]
+    pub const fn resolution(&self) -> LinkResolution {
+        match self {
+            Self::Posted(r) => r.resolution,
+            Self::BatchRow { resolution, .. } | Self::Withheld { resolution, .. } => *resolution,
         }
     }
-    let Some(fallback) = target.fallback_id() else {
-        return Ok(None);
+
+    /// The transaction id this note may show, if any.
+    #[must_use]
+    pub const fn transaction_id(&self) -> Option<TransactionId> {
+        match self {
+            Self::Posted(r) => Some(r.transaction.transaction_id),
+            Self::BatchRow { .. } => None,
+            Self::Withheld { transaction_id, .. } => *transaction_id,
+        }
+    }
+
+    /// One-line description for text output.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Posted(r) => r.describe(),
+            Self::BatchRow {
+                resolution,
+                row,
+                reference,
+            } => format!(
+                "row {row} of this dry-run batch ({}; reference {reference}, not posted)",
+                resolution.describe()
+            ),
+            Self::Withheld {
+                resolution,
+                transaction_id,
+            } => {
+                let subject = transaction_id.map_or_else(
+                    || "a posted transaction".to_string(),
+                    |id| format!("transaction #{id}"),
+                );
+                format!(
+                    "{subject} ({}; details need read access)",
+                    resolution.describe()
+                )
+            }
+        }
+    }
+
+    /// The same resolution without details the caller did not write.
+    fn withheld(self) -> Self {
+        match self {
+            Self::Posted(r) => Self::Withheld {
+                resolution: r.resolution,
+                transaction_id: (r.resolution != LinkResolution::Reference)
+                    .then_some(r.transaction.transaction_id),
+            },
+            other @ (Self::BatchRow { .. } | Self::Withheld { .. }) => other,
+        }
+    }
+}
+
+impl Serialize for NoteResolution {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap as _;
+        match self {
+            Self::Posted(r) => r.serialize(serializer),
+            Self::BatchRow {
+                resolution,
+                row,
+                reference,
+            } => {
+                let mut map = serializer.serialize_map(Some(3))?;
+                map.serialize_entry("batch_row", row)?;
+                map.serialize_entry("reference", reference)?;
+                map.serialize_entry("resolved_by", resolution)?;
+                map.end()
+            }
+            Self::Withheld {
+                resolution,
+                transaction_id,
+            } => {
+                let mut map = serializer.serialize_map(None)?;
+                if let Some(id) = transaction_id {
+                    map.serialize_entry("transaction_id", id)?;
+                }
+                map.serialize_entry("resolved_by", resolution)?;
+                map.end()
+            }
+        }
+    }
+}
+
+/// The plain-words warnings a [`LinkNote`] carries for its targets.
+fn link_warnings(value: &Value, invalid: bool, targets: &[LinkNoteTarget]) -> Vec<String> {
+    let invalid_warning = |shown: &Value| {
+        format!(
+            "{DEFAULT_LINK_KEY} {shown} is invalid: {}; aging and settlement reports ignore it",
+            UnmatchedReason::Invalid.describe()
+        )
     };
-    conn.query_row(
-        "SELECT id FROM posted_transactions WHERE company_slug = ?1 AND id = ?2",
-        params![company, fallback],
-        |row| row.get(0),
-    )
-    .optional()
-    .map_err(CliError::from)
+    let mut warnings = Vec::new();
+    if invalid {
+        warnings.push(invalid_warning(value));
+    }
+    for t in targets {
+        let link = &t.link;
+        let Some(resolved) = &t.resolved else {
+            warnings.push(match &t.target {
+                LinkTarget::Reserved(_) => invalid_warning(link),
+                LinkTarget::Reference(_) => format!(
+                    "{DEFAULT_LINK_KEY} {link} matches no transaction yet; reports show \
+                     not_found until a transaction with that reference is posted"
+                ),
+                LinkTarget::TransactionId(_) | LinkTarget::ExplicitId { .. } => format!(
+                    "{DEFAULT_LINK_KEY} {link} names no transaction; reports show not_found"
+                ),
+            });
+            continue;
+        };
+        match (resolved, resolved.resolution()) {
+            (NoteResolution::BatchRow { row, reference, .. }, LinkResolution::IntegerFallback) => {
+                warnings.push(format!(
+                    "{DEFAULT_LINK_KEY} {link} matches no reference, so it was read as a \
+                     transaction ID (integer fallback) that in this dry run belongs to row \
+                     {row} (reference {reference}); write that row's reference \
+                     \"{reference}\" to link it"
+                ));
+            }
+            (NoteResolution::BatchRow { row, reference, .. }, LinkResolution::ExplicitId) => {
+                warnings.push(format!(
+                    "{DEFAULT_LINK_KEY} {link} names a transaction that exists only in this dry \
+                     run (row {row}, reference {reference}); the imported row may get another \
+                     ID, so write its reference \"{reference}\" to link it"
+                ));
+            }
+            (r, LinkResolution::IntegerFallback) => {
+                if let Some(id) = r.transaction_id() {
+                    warnings.push(format!(
+                        "{DEFAULT_LINK_KEY} {link} matches no reference, so it was read as \
+                         transaction ID {id} (integer fallback); write \
+                         \"{EXPLICIT_ID_PREFIX}{id}\" to link that transaction, or the \
+                         charge's reference to link the charge"
+                    ));
+                }
+            }
+            (_, LinkResolution::Reference | LinkResolution::ExplicitId) => {}
+        }
+    }
+    warnings
+}
+
+impl LinkNote {
+    /// The note for stored metadata, `None` when it carries no
+    /// [`DEFAULT_LINK_KEY`] link. Resolution reflects the ledger now; a link
+    /// may legitimately precede its charge, so nothing here rejects a write.
+    ///
+    /// # Errors
+    ///
+    /// Returns database errors.
+    pub fn for_metadata(
+        conn: ReadConn<'_>,
+        company: &str,
+        metadata: Option<&str>,
+    ) -> Result<Option<Self>, CliError> {
+        let Some(value) = metadata_value(metadata, DEFAULT_LINK_KEY) else {
+            return Ok(None);
+        };
+        let spec = link_spec_from_value(Some(value.clone()));
+        if spec == LinkSpec::None {
+            return Ok(None);
+        }
+        let mut links = CompanyLinks::default();
+        links.add(conn, company, [&spec])?;
+        Ok(Some(Self::new(value, &spec, &links)))
+    }
+
+    fn new(value: Value, spec: &LinkSpec, links: &CompanyLinks) -> Self {
+        let targets = spec
+            .targets()
+            .iter()
+            .map(|target| LinkNoteTarget {
+                link: target.to_json(),
+                resolved: links.describe_target(target).map(NoteResolution::Posted),
+                target: target.clone(),
+            })
+            .collect();
+        Self {
+            key: DEFAULT_LINK_KEY,
+            value,
+            targets,
+            warnings: Vec::new(),
+            details_withheld: false,
+            invalid: matches!(spec, LinkSpec::Invalid(_)),
+        }
+        .with_warnings()
+    }
+
+    fn with_warnings(mut self) -> Self {
+        self.warnings = link_warnings(&self.value, self.invalid, &self.targets);
+        self
+    }
+
+    /// Report targets that resolve to a row of the same uncommitted dry-run
+    /// batch as that row (1-based position and reference), without the
+    /// transaction id the rolled-back row had.
+    #[must_use]
+    pub fn within_batch(mut self, rows: &HashMap<TransactionId, (usize, String)>) -> Self {
+        for t in &mut self.targets {
+            if let Some(NoteResolution::Posted(r)) = &t.resolved
+                && let Some((row, reference)) = rows.get(&r.transaction.transaction_id)
+            {
+                t.resolved = Some(NoteResolution::BatchRow {
+                    resolution: r.resolution,
+                    row: *row,
+                    reference: reference.clone(),
+                });
+            }
+        }
+        self.with_warnings()
+    }
+
+    /// Leave out what the caller did not write and may not read: the
+    /// resolved transactions' references, dates and amounts, and the id of a
+    /// transaction found by reference. Whether and how each target resolved
+    /// stays.
+    #[must_use]
+    pub fn withhold_details(mut self) -> Self {
+        for t in &mut self.targets {
+            t.resolved = t.resolved.take().map(NoteResolution::withheld);
+        }
+        self.details_withheld = true;
+        self.with_warnings()
+    }
+
+    /// The note as `actor` may see it: in full when it may read transactions,
+    /// otherwise with details withheld.
+    ///
+    /// # Errors
+    ///
+    /// Returns database errors from the authorization check.
+    pub fn for_reader(self, conn: ReadConn<'_>, actor: &db::Actor) -> Result<Self, CliError> {
+        Ok(
+            if crate::identity::may_perform(conn, actor, Operation::TxnShow)? {
+                self
+            } else {
+                self.withhold_details()
+            },
+        )
+    }
+
+    /// Text lines for CLI output: one per target, then the warnings.
+    #[must_use]
+    pub fn lines(&self) -> Vec<String> {
+        let mut lines: Vec<String> = self
+            .targets
+            .iter()
+            .filter_map(|t| {
+                t.resolved
+                    .as_ref()
+                    .map(|r| format!("[note] {} {} -> {}", self.key, t.link, r.describe()))
+            })
+            .collect();
+        lines.extend(self.warnings.iter().map(|w| format!("[warn] {w}")));
+        lines
+    }
 }
 
 /// Re-classify links still `NotFound` after matching using the whole
-/// company's transactions: a transaction that exists but is not loaded is on
+/// company's transactions: a resolved transaction that is not loaded is on
 /// this account and currency but dated after `as_of`, on another selected
 /// account, or not on any selected account at all.
 fn classify_with_db(
@@ -1449,8 +2131,7 @@ fn classify_with_db(
         .iter_mut()
         .filter(|u| u.reason == UnmatchedReason::NotFound)
     {
-        let Some(target) = &u.target else { continue };
-        let Some(id) = find_link_target(conn, company, target)? else {
+        let Some(id) = u.resolved.map(|r| r.transaction_id) else {
             continue;
         };
         let mut stmt = conn.prepare_cached(
@@ -1510,6 +2191,7 @@ fn age_account(
     company: &str,
     account: db::AccountRow,
     scope: &AgingScope<'_>,
+    links: &mut CompanyLinks,
 ) -> Result<AccountAging, CliError> {
     let rows = load_account_transactions(conn, company, &account.code, scope)?;
     let mut keep = HashSet::new();
@@ -1548,7 +2230,14 @@ fn age_account(
         ));
     }
 
-    let mut report = build_report(grouped, scope.as_of, scope.buckets.clone(), scope.method)?;
+    links.add(conn, company, grouped.iter().filter_map(|(_, m)| m.links()))?;
+    let mut report = build_report(
+        grouped,
+        scope.as_of,
+        scope.buckets.clone(),
+        scope.method,
+        links,
+    )?;
     if !scope.filters.is_empty() {
         restrict_to_charges(&mut report, |id| keep.contains(&id))?;
     }
@@ -1868,6 +2557,7 @@ pub fn run(
 
 pub(super) struct AgingResponse {
     report: MultiAgingReport,
+    links: CompanyLinks,
     selected: Vec<String>,
     as_of: NaiveDate,
     currency: Currency,
@@ -1907,13 +2597,15 @@ impl AgingRequest {
             filters: &self.projection.filters,
             selected: &selected,
         };
+        let mut links = CompanyLinks::default();
         let per_account = accounts
             .into_iter()
-            .map(|account| age_account(reader, slug, account, &scope))
+            .map(|account| age_account(reader, slug, account, &scope, &mut links))
             .collect::<Result<Vec<_>, _>>()?;
         let report = combine(kind, method, scope.buckets, per_account)?;
         Ok(AgingResponse {
             report,
+            links,
             selected,
             as_of,
             currency,
@@ -1944,6 +2636,7 @@ impl AgingResponse {
             across: self.projection.grouping.across(),
             include_children: self.projection.include_children,
             filters: &self.projection.filters,
+            links: &self.links,
         };
         match output.format {
             OutputFormat::Table => writeln!(
@@ -2109,6 +2802,8 @@ struct RenderContext<'a> {
     across: bool,
     include_children: bool,
     filters: &'a [MetadataFilter],
+    /// Details of the transactions links resolved to.
+    links: &'a CompanyLinks,
 }
 
 /// Note printed with the table explaining the aging basis.
@@ -2138,8 +2833,14 @@ fn describe_unmatched(u: &UnmatchedLink, r: &MultiAgingReport, ctx: &RenderConte
         .counterparty
         .as_deref()
         .map_or_else(String::new, |c| format!(", {c}"));
+    let resolved = u
+        .resolved
+        .and_then(|r| ctx.links.describe(r))
+        .map_or_else(String::new, |r| {
+            format!("resolved to {}, but ", r.describe())
+        });
     format!(
-        "settlement txn {} ({account}{}{who}, {}): link {}={} ignored -- {}; applied FIFO",
+        "settlement txn {} ({account}{}{who}, {}): link {}={} ignored -- {resolved}{}; applied FIFO",
         u.settlement_transaction_id.get(),
         u.settlement_date.format("%Y-%m-%d"),
         format_minor_grouped(u.settlement_amount, ctx.currency),
@@ -2504,6 +3205,8 @@ struct UnmatchedLinkJson<'a> {
     settlement_amount: MoneyField,
     counterparty: Option<&'a str>,
     link: &'a Value,
+    /// The transaction the link resolved to (`null` when it names none).
+    resolved: Option<ResolvedLink>,
     reason: UnmatchedReason,
     fallback: &'static str,
 }
@@ -2595,7 +3298,11 @@ fn totals_json<'a>(
     }
 }
 
-fn unmatched_json(links: &[UnmatchedLink], currency: Currency) -> Vec<UnmatchedLinkJson<'_>> {
+fn unmatched_json<'a>(
+    links: &'a [UnmatchedLink],
+    resolved: &CompanyLinks,
+    currency: Currency,
+) -> Vec<UnmatchedLinkJson<'a>> {
     links
         .iter()
         .map(|u| UnmatchedLinkJson {
@@ -2605,6 +3312,7 @@ fn unmatched_json(links: &[UnmatchedLink], currency: Currency) -> Vec<UnmatchedL
             settlement_amount: money_field("settlement_amount", u.settlement_amount, currency),
             counterparty: u.counterparty.as_deref(),
             link: &u.link,
+            resolved: u.resolved.and_then(|r| resolved.describe(r)),
             reason: u.reason,
             fallback: "fifo",
         })
@@ -2614,6 +3322,7 @@ fn unmatched_json(links: &[UnmatchedLink], currency: Currency) -> Vec<UnmatchedL
 fn account_json<'a>(
     buckets: &'a Buckets,
     a: &'a AccountAging,
+    links: &CompanyLinks,
     currency: Currency,
 ) -> AccountAgingJson<'a> {
     let r = &a.report;
@@ -2649,7 +3358,7 @@ fn account_json<'a>(
             currency,
         ),
         account_balance: money_field("account_balance", r.account_balance, currency),
-        unmatched_links: unmatched_json(&r.unmatched_links, currency),
+        unmatched_links: unmatched_json(&r.unmatched_links, links, currency),
     }
 }
 
@@ -2694,7 +3403,7 @@ fn aging_json<'a>(r: &'a MultiAgingReport, ctx: &'a RenderContext<'_>) -> AgingJ
         accounts: r
             .accounts
             .iter()
-            .map(|a| account_json(b, a, currency))
+            .map(|a| account_json(b, a, ctx.links, currency))
             .collect(),
         groups,
         totals: totals_json(
@@ -2705,7 +3414,7 @@ fn aging_json<'a>(r: &'a MultiAgingReport, ctx: &'a RenderContext<'_>) -> AgingJ
             currency,
         ),
         account_balance: money_field("account_balance", r.account_balance, currency),
-        unmatched_links: unmatched_json(&r.unmatched_links, currency),
+        unmatched_links: unmatched_json(&r.unmatched_links, ctx.links, currency),
     }
 }
 
@@ -2848,6 +3557,13 @@ mod tests {
         movement_with_links(id, date, amount, LinkSpec::Targets(targets))
     }
 
+    fn explicit(raw: &str) -> Result<LinkTarget, CliError> {
+        match LinkTarget::parse_str(raw) {
+            Some(target @ LinkTarget::ExplicitId { .. }) => Ok(target),
+            other => Err(CliError::Validation(format!("{raw:?} parsed as {other:?}"))),
+        }
+    }
+
     fn by_ref(r: &str) -> LinkTarget {
         LinkTarget::Reference(r.to_string())
     }
@@ -2878,7 +3594,10 @@ mod tests {
         buckets: Buckets,
         method: MatchMethod,
     ) -> AgingReport {
-        build_report(grouped, as_of, buckets, method)
+        // Resolve links among every group's movements, as the company would.
+        let movements: Vec<Movement> = grouped.iter().map(|(_, m)| m.clone()).collect();
+        let links = TargetIndex::new(&movements);
+        build_report(grouped, as_of, buckets, method, &links)
             .unwrap_or_else(|error| panic!("test aging report: {error}"))
     }
 
@@ -3026,6 +3745,7 @@ mod tests {
             d("2026-02-01"),
             default_buckets(),
             MatchMethod::Fifo,
+            &TargetIndex::new(&[]),
         );
         assert!(matches!(result, Err(CliError::Validation(_))));
         Ok(())
@@ -3243,7 +3963,7 @@ mod tests {
     }
 
     #[test]
-    fn specific_links_by_id_and_by_numeric_string() -> Result<(), CliError> {
+    fn specific_links_by_id_explicit_id_and_integer_fallback() -> Result<(), CliError> {
         let r = apply_specific(&[
             mv(1, "2026-01-01", 100)?,
             mv(2, "2026-02-01", 100)?,
@@ -3254,11 +3974,383 @@ mod tests {
                 -100,
                 vec![LinkTarget::TransactionId(crate::db::ids::fixture_id(2)?)],
             )?,
-            linked(5, "2026-03-02", -40, vec![by_ref("#3")])?,
+            linked(5, "2026-03-02", -40, vec![explicit("txn:3")?])?,
             linked(6, "2026-03-03", -10, vec![by_ref("3")])?,
         ]);
         assert_eq!(open_of(&r), vec![(1, 100), (3, 50)]);
         assert_eq!(r.unmatched_links, Vec::<UnmatchedLink>::new());
+        Ok(())
+    }
+
+    #[test]
+    fn hash_prefixed_strings_are_references_only() -> Result<(), CliError> {
+        // "#3" names no reference here and is never read as transaction 3.
+        let mut c2 = mv(2, "2026-01-02", 100)?;
+        c2.reference = Some("#122".to_string());
+        let r = apply_specific(&[
+            mv(1, "2026-01-01", 100)?,
+            c2,
+            mv(3, "2026-01-03", 100)?,
+            linked(4, "2026-02-01", -30, vec![by_ref("#3")])?,
+            linked(5, "2026-02-02", -20, vec![by_ref("#122")])?,
+        ]);
+        // 30 FIFO off charge 1; 20 off charge 2 by its "#122" reference.
+        assert_eq!(open_of(&r), vec![(1, 70), (2, 80), (3, 100)]);
+        assert_eq!(r.unmatched_links.len(), 1);
+        let u = &r.unmatched_links[0];
+        assert_eq!(u.link, Value::from("#3"));
+        assert_eq!(u.reason, UnmatchedReason::NotFound);
+        assert_eq!(u.resolved, None);
+        Ok(())
+    }
+
+    #[test]
+    fn link_resolution_rule_is_pure_and_explicit() -> Result<(), CliError> {
+        let id = crate::db::ids::fixture_id;
+        let refs: HashMap<&str, TransactionId> = [("INV-9", id(9)?), ("122", id(5)?)].into();
+        let known = [id(5)?, id(9)?, id(122)?, id(7)?];
+        let resolve = |target: &LinkTarget| -> Option<ResolvedTarget> {
+            let r: Result<_, std::convert::Infallible> = target.resolve_with(
+                |reference| Ok(refs.get(reference).copied()),
+                |tid| Ok(known.contains(&tid)),
+            );
+            r.unwrap_or_else(|never| match never {})
+        };
+        let found = |n, resolution| -> Result<Option<ResolvedTarget>, CliError> {
+            Ok(Some(ResolvedTarget {
+                transaction_id: id(n)?,
+                resolution,
+            }))
+        };
+        // A reference wins, even over a digits-only string that names an id.
+        assert_eq!(
+            resolve(&by_ref("INV-9")),
+            found(9, LinkResolution::Reference)?
+        );
+        assert_eq!(
+            resolve(&by_ref("122")),
+            found(5, LinkResolution::Reference)?
+        );
+        // Digits-only without a matching reference: integer fallback.
+        assert_eq!(
+            resolve(&by_ref("7")),
+            found(7, LinkResolution::IntegerFallback)?
+        );
+        assert_eq!(resolve(&by_ref("8")), None);
+        // `#` never means an id.
+        assert_eq!(resolve(&by_ref("#7")), None);
+        // Explicit ids name a transaction when no reference equals the string.
+        for target in [explicit("txn:122")?, LinkTarget::TransactionId(id(122)?)] {
+            assert_eq!(resolve(&target), found(122, LinkResolution::ExplicitId)?);
+        }
+        assert_eq!(resolve(&explicit("txn:8")?), None);
+        Ok(())
+    }
+
+    #[test]
+    fn integer_fallback_requires_a_canonical_positive_integer() -> Result<(), CliError> {
+        let id = crate::db::ids::fixture_id;
+        let known = [id(7)?, id(122)?];
+        let resolve = |target: &LinkTarget| -> Option<ResolvedTarget> {
+            let r: Result<_, std::convert::Infallible> =
+                target.resolve_with(|_| Ok(None), |tid| Ok(known.contains(&tid)));
+            r.unwrap_or_else(|never| match never {})
+        };
+        assert_eq!(
+            resolve(&by_ref("122")),
+            Some(ResolvedTarget {
+                transaction_id: id(122)?,
+                resolution: LinkResolution::IntegerFallback,
+            })
+        );
+        // A zero-padded or signed number is an invoice number, never an id.
+        for raw in ["0122", "07", "0", "+7", "-7", "00", "99999999999999999999"] {
+            assert_eq!(resolve(&by_ref(raw)), None, "{raw:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_stored_txn_reference_wins_over_the_explicit_id() -> Result<(), CliError> {
+        // References stored before `txn:` was reserved: "txn:122" names
+        // transaction 5 and "TXN:INV-5" names transaction 9.
+        let id = crate::db::ids::fixture_id;
+        let refs: HashMap<&str, TransactionId> =
+            [("txn:122", id(5)?), ("TXN:INV-5", id(9)?)].into();
+        let known = [id(5)?, id(9)?, id(122)?, id(123)?];
+        let resolve = |target: &LinkTarget| -> Option<ResolvedTarget> {
+            let r: Result<_, std::convert::Infallible> = target.resolve_with(
+                |reference| Ok(refs.get(reference).copied()),
+                |tid| Ok(known.contains(&tid)),
+            );
+            r.unwrap_or_else(|never| match never {})
+        };
+        let found = |n, resolution| -> Result<Option<ResolvedTarget>, CliError> {
+            Ok(Some(ResolvedTarget {
+                transaction_id: id(n)?,
+                resolution,
+            }))
+        };
+        assert_eq!(
+            resolve(&explicit("txn:122")?),
+            found(5, LinkResolution::Reference)?
+        );
+        // The reference must equal the link string exactly.
+        assert_eq!(
+            resolve(&explicit("TXN:122")?),
+            found(122, LinkResolution::ExplicitId)?
+        );
+        assert_eq!(
+            resolve(&explicit("txn:123")?),
+            found(123, LinkResolution::ExplicitId)?
+        );
+        // A non-canonical `txn:` string resolves only by reference.
+        let reserved = LinkTarget::parse_str("TXN:INV-5");
+        assert_eq!(reserved, Some(LinkTarget::Reserved("TXN:INV-5".into())));
+        let reserved = reserved.unwrap_or_else(|| by_ref("unreachable"));
+        assert_eq!(resolve(&reserved), found(9, LinkResolution::Reference)?);
+        let unknown = LinkTarget::Reserved("txn:INV-6".into());
+        assert_eq!(resolve(&unknown), None);
+        assert_eq!(unknown.unresolved_reason(), UnmatchedReason::Invalid);
+        assert_eq!(
+            by_ref("INV-6").unresolved_reason(),
+            UnmatchedReason::NotFound
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_reserved_target_does_not_invalidate_its_array() -> Result<(), CliError> {
+        // INV-7 still applies; the unknown `TXN:INV-5` alone is invalid.
+        let mut c1 = mv(1, "2026-01-01", 100)?;
+        c1.reference = Some("INV-7".to_string());
+        let spec = parse_link_spec(
+            Some(r#"{"applies_to":["INV-7","TXN:INV-5"]}"#),
+            "applies_to",
+        );
+        assert_eq!(
+            spec,
+            LinkSpec::Targets(vec![
+                by_ref("INV-7"),
+                LinkTarget::Reserved("TXN:INV-5".into())
+            ])
+        );
+        let r = apply_specific(&[
+            c1,
+            mv(2, "2026-01-02", 100)?,
+            movement_with_links(3, "2026-02-01", -40, spec)?,
+        ]);
+        assert_eq!(open_of(&r), vec![(1, 60), (2, 100)]);
+        assert_eq!(r.unmatched_links.len(), 1);
+        assert_eq!(r.unmatched_links[0].reason, UnmatchedReason::Invalid);
+        assert_eq!(r.unmatched_links[0].link, Value::from("TXN:INV-5"));
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_id_strings_parse_strictly() -> Result<(), CliError> {
+        let id = crate::db::ids::fixture_id;
+        let explicit_id = |raw: &str, n| -> Result<Option<LinkTarget>, CliError> {
+            Ok(Some(LinkTarget::ExplicitId {
+                raw: raw.to_string(),
+                id: id(n)?,
+            }))
+        };
+        let reserved = |raw: &str| Some(LinkTarget::Reserved(raw.to_string()));
+        for (raw, expected) in [
+            ("txn:122", explicit_id("txn:122", 122)?),
+            (" TXN:7 ", explicit_id("TXN:7", 7)?),
+            ("Txn:7", explicit_id("Txn:7", 7)?),
+            ("txn:", reserved("txn:")),
+            ("txn:0", reserved("txn:0")),
+            ("txn:012", reserved("txn:012")),
+            ("txn:+5", reserved("txn:+5")),
+            ("txn:-5", reserved("txn:-5")),
+            ("txn: 5", reserved("txn: 5")),
+            ("txn:5a", reserved("txn:5a")),
+            (
+                "txn:99999999999999999999",
+                reserved("txn:99999999999999999999"),
+            ),
+            ("", None),
+            ("  ", None),
+            ("#122", Some(by_ref("#122"))),
+            ("122", Some(by_ref("122"))),
+            ("txn-122", Some(by_ref("txn-122"))),
+            ("INV:122", Some(by_ref("INV:122"))),
+        ] {
+            assert_eq!(LinkTarget::parse_str(raw), expected, "{raw:?}");
+        }
+        // The link is shown as written (trimmed).
+        assert_eq!(explicit(" TXN:7 ")?.to_json(), Value::from("TXN:7"));
+        Ok(())
+    }
+
+    #[test]
+    fn company_resolution_overrides_local_integer_fallback() -> Result<(), CliError> {
+        // Charge 2 is on this account; elsewhere in the company a transaction
+        // has reference "2". The link "2" means that reference, not charge 2.
+        struct Company(TransactionId);
+        impl LinkResolver for Company {
+            fn resolve(&self, target: &LinkTarget) -> Option<ResolvedTarget> {
+                (target == &by_ref("2")).then_some(ResolvedTarget {
+                    transaction_id: self.0,
+                    resolution: LinkResolution::Reference,
+                })
+            }
+        }
+        let movements = [
+            mv(1, "2026-01-01", 100)?,
+            mv(2, "2026-01-02", 100)?,
+            linked(3, "2026-01-03", -100, vec![by_ref("2")])?,
+        ];
+        let local = apply_specific(&movements);
+        assert_eq!(open_of(&local), vec![(1, 100)]);
+        let company = apply_specific_with(&movements, &Company(crate::db::ids::fixture_id(40)?));
+        assert_eq!(open_of(&company), vec![(2, 100)]);
+        assert_eq!(company.unmatched_links.len(), 1);
+        assert_eq!(
+            company.unmatched_links[0].resolved,
+            Some(ResolvedTarget {
+                transaction_id: crate::db::ids::fixture_id(40)?,
+                resolution: LinkResolution::Reference,
+            })
+        );
+        Ok(())
+    }
+
+    /// Company links where each `(link, id, resolution, reference)` resolves
+    /// to a 2026-01-05 USD 300.00 transaction.
+    fn company_links(
+        resolved: &[(&str, i64, LinkResolution, &str)],
+    ) -> Result<(CompanyLinks, LinkSpec), CliError> {
+        let mut links = CompanyLinks::default();
+        let mut targets = Vec::new();
+        for &(link, n, resolution, reference) in resolved {
+            let target = LinkTarget::parse_str(link)
+                .ok_or_else(|| CliError::Validation(format!("bad link {link:?}")))?;
+            let transaction_id = crate::db::ids::fixture_id(n)?;
+            links.targets.insert(
+                target.clone(),
+                Some(ResolvedTarget {
+                    transaction_id,
+                    resolution,
+                }),
+            );
+            links.transactions.insert(
+                transaction_id,
+                LinkedTransaction {
+                    transaction_id,
+                    reference: Some(reference.to_string()),
+                    date: d("2026-01-05"),
+                    amount: Money::from_minor(30_000, Currency::USD),
+                },
+            );
+            targets.push(target);
+        }
+        Ok((links, LinkSpec::Targets(targets)))
+    }
+
+    fn note_json(note: &LinkNote) -> Result<Value, CliError> {
+        serde_json::to_value(note).map_err(|e| CliError::Validation(e.to_string()))
+    }
+
+    #[test]
+    fn dry_run_notes_name_the_batch_row_and_never_its_rolled_back_id() -> Result<(), CliError> {
+        let (links, spec) = company_links(&[
+            ("INV-9", 12, LinkResolution::Reference, "INV-9"),
+            ("12", 12, LinkResolution::IntegerFallback, "INV-9"),
+            ("txn:12", 12, LinkResolution::ExplicitId, "INV-9"),
+            ("INV-1", 3, LinkResolution::Reference, "INV-1"),
+        ])?;
+        let value = Value::from(vec!["INV-9", "12", "txn:12", "INV-1"]);
+        let full = LinkNote::new(value, &spec, &links);
+        // Before the batch mapping the fallback advises the id it found.
+        assert!(full.warnings.iter().any(|w| w.contains("\"txn:12\"")));
+        let rows = HashMap::from([(crate::db::ids::fixture_id(12)?, (2, "INV-9".to_string()))]);
+        let note = full.within_batch(&rows);
+        let json = note_json(&note)?;
+        for i in 0..3 {
+            let resolved = &json["targets"][i]["resolved"];
+            assert_eq!(resolved["batch_row"], 2, "{resolved}");
+            assert_eq!(resolved["reference"], "INV-9");
+            assert!(resolved.get("transaction_id").is_none(), "{resolved}");
+        }
+        assert_eq!(json["targets"][0]["resolved"]["resolved_by"], "reference");
+        assert_eq!(
+            json["targets"][1]["resolved"]["resolved_by"],
+            "integer_fallback"
+        );
+        // A committed transaction outside the batch keeps its id.
+        assert_eq!(json["targets"][3]["resolved"]["transaction_id"], 3);
+        // No warning tells the caller to write an id that will not exist.
+        assert_eq!(note.warnings.len(), 2, "{:?}", note.warnings);
+        assert!(
+            note.warnings
+                .iter()
+                .all(|w| !w.contains("write \"txn:") && !w.contains("ID 12")),
+            "{:?}",
+            note.warnings
+        );
+        assert!(note.warnings[0].contains("row 2 (reference INV-9)"));
+        assert!(note.lines()[0].contains("row 2 of this dry-run batch"));
+        Ok(())
+    }
+
+    #[test]
+    fn withheld_notes_keep_only_how_a_link_resolved() -> Result<(), CliError> {
+        let (links, spec) = company_links(&[
+            ("txn:57", 57, LinkResolution::ExplicitId, "INV-57"),
+            ("INV-9", 9, LinkResolution::Reference, "INV-9"),
+            ("12", 12, LinkResolution::IntegerFallback, "SECRET"),
+        ])?;
+        let value = Value::from(vec!["txn:57", "INV-9", "12"]);
+        let note = LinkNote::new(value, &spec, &links).withhold_details();
+        let json = note_json(&note)?;
+        assert_eq!(json["details_withheld"], true);
+        assert_eq!(
+            json["targets"][0]["resolved"],
+            serde_json::json!({"transaction_id": 57, "resolved_by": "explicit_id"})
+        );
+        // Found by reference: the caller did not write the id, so it is left out.
+        assert_eq!(
+            json["targets"][1]["resolved"],
+            serde_json::json!({"resolved_by": "reference"})
+        );
+        assert_eq!(
+            json["targets"][2]["resolved"],
+            serde_json::json!({"transaction_id": 12, "resolved_by": "integer_fallback"})
+        );
+        let text = format!("{json} {:?}", note.lines());
+        for secret in ["INV-57", "SECRET", "2026-01-05", "300.00", "30000", "USD"] {
+            assert!(!text.contains(secret), "{secret} leaked: {text}");
+        }
+        assert!(note.warnings[0].contains("\"txn:12\""));
+        // A full note says nothing about withholding.
+        let (links, spec) = company_links(&[("INV-9", 9, LinkResolution::Reference, "INV-9")])?;
+        let full = note_json(&LinkNote::new(Value::from("INV-9"), &spec, &links))?;
+        assert!(full.get("details_withheld").is_none());
+        assert_eq!(full["targets"][0]["resolved"]["reference"], "INV-9");
+        Ok(())
+    }
+
+    #[test]
+    fn unmatched_links_carry_their_resolved_transaction() -> Result<(), CliError> {
+        let r = apply_specific(&[
+            mv(1, "2026-01-01", 100)?,
+            mv(2, "2026-01-02", -50)?,
+            linked(3, "2026-01-03", -10, vec![by_ref("2")])?,
+        ]);
+        assert_eq!(r.unmatched_links.len(), 1);
+        let u = &r.unmatched_links[0];
+        assert_eq!(u.reason, UnmatchedReason::NotACharge);
+        assert_eq!(
+            u.resolved,
+            Some(ResolvedTarget {
+                transaction_id: crate::db::ids::fixture_id(2)?,
+                resolution: LinkResolution::IntegerFallback,
+            })
+        );
         Ok(())
     }
 
@@ -3415,11 +4507,17 @@ mod tests {
             )?)])
         );
         assert_eq!(
-            parse_link_spec(Some(r#"{"applies_to":["A",7]}"#), k),
+            parse_link_spec(Some(r##"{"applies_to":["A",7,"txn:8","#9"]}"##), k),
             LinkSpec::Targets(vec![
                 by_ref("A"),
-                LinkTarget::TransactionId(crate::db::ids::fixture_id(7)?)
+                LinkTarget::TransactionId(crate::db::ids::fixture_id(7)?),
+                explicit("txn:8")?,
+                by_ref("#9"),
             ])
+        );
+        assert_eq!(
+            parse_link_spec(Some(r#"{"applies_to":["A","txn:x"]}"#), k),
+            LinkSpec::Targets(vec![by_ref("A"), LinkTarget::Reserved("txn:x".into())])
         );
         for none in [
             None,

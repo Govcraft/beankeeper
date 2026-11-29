@@ -16,11 +16,16 @@ use beankeeper_cli::{
         companies::Company,
         verification::VerifiedLedger,
     },
-    demo::{CountryCode, DemoProfile},
+    demo::{CountryCode, DemoAnchor, DemoProfile},
 };
 use serde_json::{Value, json};
 
 type TestResult = Result<(), Box<dyn Error>>;
+
+/// A fixed month-end anchor keeps generated dates and amounts reproducible.
+fn anchor() -> DemoAnchor {
+    DemoAnchor::new(chrono::NaiveDate::from_ymd_opt(2026, 3, 31).unwrap_or_default())
+}
 
 const PROFILE: &str = r#"{
     "work_shape": "self_employed",
@@ -104,7 +109,7 @@ fn generated_books_have_synthetic_charts_currencies_and_linked_draws() -> TestRe
     let path = dir.path().join("tailored.db");
     let profile = PROFILE.parse()?;
     let actor = Actor::new("demo-fixture-initializer".parse()?);
-    let result = create_demo_ledger_from_profile(&path, None, &actor, &profile)?;
+    let result = create_demo_ledger_from_profile(&path, None, &actor, &profile, anchor())?;
     assert_eq!(result.path(), path);
     let ledger = Db::open_existing(&path, None)?;
     VerifiedLedger::read(&ledger)?;
@@ -144,7 +149,7 @@ fn generated_books_have_synthetic_charts_currencies_and_linked_draws() -> TestRe
             "{name}"
         );
     }
-    let holdings = db::investments::holdings(&ledger, household.slug(), "2025-03-31".parse()?)?;
+    let holdings = db::investments::holdings(&ledger, household.slug(), anchor().date())?;
     assert_eq!(holdings.len(), 1);
     assert_eq!(holdings[0].currency, Currency::BHD);
     assert_eq!(
@@ -171,7 +176,7 @@ fn generated_books_have_synthetic_charts_currencies_and_linked_draws() -> TestRe
     assert_eq!(seeds[0].actor, "demo-fixture-initializer");
     assert_eq!(seeds[0].entity_id, "demo");
     assert!(seeds[0].company_slug.is_none());
-    assert!(create_demo_ledger_from_profile(&path, None, &actor, &profile).is_err());
+    assert!(create_demo_ledger_from_profile(&path, None, &actor, &profile, anchor()).is_err());
     VerifiedLedger::read(&Db::open_existing(&path, None)?)?;
 
     // Interview fields and values are absent even from the SQLite file bytes.
@@ -229,6 +234,199 @@ fn bk(path: &Path) -> Command {
         command.env_remove(var);
     }
     command
+}
+
+fn data(path: &Path, args: &[&str]) -> Result<Value, Box<dyn Error>> {
+    let output = bk(path).args(args).output()?;
+    assert!(
+        output.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(serde_json::from_slice::<Value>(&output.stdout)?["data"].clone())
+}
+
+fn positive(value: &Value) -> bool {
+    value.as_i64().is_some_and(|amount| amount > 0)
+}
+
+/// This month, last month and the year to date have activity, and nothing is
+/// dated after the anchor.
+fn assert_current_periods(path: &Path, company: &str, anchor: &str) -> TestResult {
+    let summary = data(path, &["--company", company, "summary", "--to", anchor])?;
+    assert_eq!(summary["periods"]["current"]["to"], anchor);
+    for series in summary["comparison"]["series"]
+        .as_array()
+        .ok_or("summary series")?
+        .iter()
+        .filter(|series| series["id"] != "left_over")
+    {
+        assert!(
+            positive(&series["current"]),
+            "{company} this month: {series}"
+        );
+        assert!(positive(&series["prior"]), "{company} last month: {series}");
+    }
+    let statement = data(
+        path,
+        &[
+            "--company",
+            company,
+            "report",
+            "income-statement",
+            "--to",
+            anchor,
+        ],
+    )?;
+    let year = anchor.get(..4).ok_or("anchor year")?;
+    assert_eq!(statement["from"], format!("{year}-01-01"));
+    assert!(
+        positive(&statement["total_revenue"]),
+        "{company} year to date"
+    );
+    assert!(
+        positive(&statement["total_expenses"]),
+        "{company} year to date"
+    );
+    let rows = data(
+        path,
+        &["--company", company, "txn", "list", "--limit", "-1"],
+    )?;
+    for row in rows.as_array().ok_or("transactions")? {
+        assert!(
+            row["date"].as_str().is_some_and(|date| date <= anchor),
+            "{company}: {row}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn cli_profile_books_are_current_with_customers_and_typed_documents() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("current.db");
+    // The first day of a year is the hardest anchor: this month and the year
+    // to date are a single day, and the prior month is in the previous year.
+    // Reports end on the same date that `bk init` anchors the books to, the
+    // date they would default to on that day.
+    let anchor = "2027-01-01";
+    let profile = r#"{"work_shape":"employee","books":[
+        {"kind":"personal"},{"kind":"llc","industry":"trades"}
+    ]}"#;
+    data(
+        &path,
+        &["init", "--demo", "--profile", profile, "--as-of", anchor],
+    )?;
+    for company in ["demo-book-1", "demo-book-2"] {
+        assert_current_periods(&path, company, anchor)?;
+    }
+
+    let aging = data(
+        &path,
+        &[
+            "--company",
+            "demo-book-2",
+            "document",
+            "aging",
+            "--as-of",
+            anchor,
+        ],
+    )?;
+    let items = aging["items"].as_array().ok_or("aging items")?;
+    let invoices: Vec<_> = items
+        .iter()
+        .filter(|item| item["document"]["kind"] == "invoice")
+        .collect();
+    let statuses: Vec<_> = invoices.iter().map(|item| &item["status"]).collect();
+    assert_eq!(statuses, ["paid", "open", "partial", "open"]);
+    assert!(
+        positive(&invoices[1]["days_overdue"]),
+        "one invoice is overdue"
+    );
+    assert_eq!(invoices[3]["days_overdue"], 0, "one invoice is not yet due");
+    assert!(invoices.iter().all(|item| {
+        item["document"]["counterparty"]["name"] == "Fictional Birch Homes"
+            && item["document"]["counterparty"]["payment_terms"] == 30
+    }));
+    assert!(
+        items
+            .iter()
+            .any(|item| item["document"]["kind"] == "bill" && item["status"] == "open")
+    );
+    for (account, party) in [
+        ("1100", "Fictional Birch Homes"),
+        ("2100", "Fictional Pine Supply"),
+    ] {
+        let report = data(
+            &path,
+            &[
+                "--company",
+                "demo-book-2",
+                "report",
+                "aging",
+                "--account",
+                account,
+                "--group-by-counterparty",
+                "--as-of",
+                anchor,
+            ],
+        )?;
+        let groups = report["accounts"][0]["groups"]
+            .as_array()
+            .ok_or("aging groups")?;
+        assert_eq!(groups.len(), 1, "{report}");
+        assert!(
+            groups[0]["counterparty"]
+                .as_str()
+                .is_some_and(|name| name.starts_with(party)),
+            "{report}"
+        );
+    }
+    assert_eq!(data(&path, &["verify"])?["status"], "healthy");
+    Ok(())
+}
+
+#[test]
+fn library_generation_is_fixed_by_the_profile_and_anchor() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let profile: DemoProfile = PROFILE.parse()?;
+    let actor = Actor::new("demo-fixture-initializer".parse()?);
+    // Month end, leap day and the first day of a year.
+    for (index, date) in ["2026-03-31", "2028-02-29", "2027-01-01"]
+        .into_iter()
+        .enumerate()
+    {
+        let anchor = DemoAnchor::new(date.parse()?);
+        let mut generated = Vec::new();
+        for copy in 0..2 {
+            let path = dir.path().join(format!("anchored-{index}-{copy}.db"));
+            create_demo_ledger_from_profile(&path, None, &actor, &profile, anchor)?;
+            let ledger = Db::open_existing(&path, None)?;
+            VerifiedLedger::read(&ledger)?;
+            let mut rows = Vec::new();
+            for company in db::list_companies(ledger.read())? {
+                let book = Company::bind(ledger.read(), company.slug)?;
+                let params = db::ListTransactionParams {
+                    limit: -1,
+                    ..Default::default()
+                };
+                for row in db::list_transactions(&book, &params)? {
+                    assert!(row.date <= anchor.date(), "{date}: {}", row.description);
+                    rows.push((row.date, row.currency.to_string(), row.description));
+                }
+            }
+            rows.sort();
+            generated.push(rows);
+        }
+        assert_eq!(generated[0], generated[1], "{date}");
+        assert!(
+            generated[0]
+                .iter()
+                .any(|(posted, ..)| *posted == anchor.date()),
+            "{date}: something is dated on the anchor"
+        );
+    }
+    Ok(())
 }
 
 #[test]
@@ -289,6 +487,12 @@ fn cli_accepts_inline_file_and_stdin_profiles_at_fresh_paths() -> TestResult {
     let result = serde_json::from_slice::<Value>(&output.stderr)?;
     assert_eq!(result["error"]["code"], "VALIDATION");
     assert!(!invalid.exists());
+    let undated = dir.path().join("undated.db");
+    let output = bk(&undated)
+        .args(["init", "--as-of", "2027-01-01"])
+        .output()?;
+    assert!(!output.status.success(), "--as-of requires --demo");
+    assert!(!undated.exists());
     Ok(())
 }
 
@@ -304,7 +508,7 @@ fn feature_toggles_keep_the_requested_accounts_without_generating_activity() -> 
         "features": {"include_owner_draws":false, "include_investments":false}
     }))?;
     let actor = Actor::new("demo-fixture-initializer".parse()?);
-    create_demo_ledger_from_profile(&path, None, &actor, &profile)?;
+    create_demo_ledger_from_profile(&path, None, &actor, &profile, anchor())?;
     let ledger = Db::open_existing(&path, None)?;
     VerifiedLedger::read(&ledger)?;
     let household = Company::bind(ledger.read(), "demo-book-1".parse()?)?;
@@ -317,10 +521,13 @@ fn feature_toggles_keep_the_requested_accounts_without_generating_activity() -> 
         },
     )?;
     assert_eq!(accounts.len(), 1);
-    for company in db::list_companies(ledger.read())? {
+    // The household posts an opening balance and three months of income and
+    // spending. The corporation issues four invoices and three bills and
+    // records four payments against them.
+    for (company, expected) in db::list_companies(ledger.read())?.into_iter().zip([7, 12]) {
         let book = Company::bind(ledger.read(), company.slug)?;
         let rows = db::list_transactions(&book, &db::ListTransactionParams::default())?;
-        assert_eq!(rows.len(), 7);
+        assert_eq!(rows.len(), expected, "{}", company.name);
     }
     Ok(())
 }
