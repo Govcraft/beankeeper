@@ -4972,4 +4972,335 @@ mod tests {
         assert_eq!(r.groups[1].items[0].0, "1110");
         Ok(())
     }
+
+    // -----------------------------------------------------------------
+    // Issue #386: specific by default, payment links, matching summary.
+    // -----------------------------------------------------------------
+
+    fn id(n: i64) -> TransactionId {
+        crate::db::ids::fixture_id(n).unwrap_or_else(|e| panic!("fixture id {n}: {e}"))
+    }
+
+    /// A settlement with the given typed payment links (and metadata link).
+    fn paid(
+        settlement: i64,
+        date: &str,
+        amount: i128,
+        charges: &[i64],
+        metadata: LinkSpec,
+    ) -> Result<Movement, CliError> {
+        let links: PaymentLinks = charges.iter().map(|&c| (id(settlement), id(c))).collect();
+        Ok(movement_with_links(settlement, date, amount, metadata)?.with_payment_links(&links))
+    }
+
+    fn applied_of(item: &OpenItem) -> Vec<(i64, i64, AppliedBy)> {
+        item.applied
+            .iter()
+            .map(|a| (a.settlement_transaction_id.get(), a.amount, a.by))
+            .collect()
+    }
+
+    fn reasons_of(r: &MatchResult) -> Vec<(i64, UnmatchedReason, LinkSource)> {
+        r.unmatched_links
+            .iter()
+            .map(|u| (u.settlement_transaction_id.get(), u.reason, u.source()))
+            .collect()
+    }
+
+    #[test]
+    fn specific_is_the_default_method() {
+        assert_eq!(MatchMethod::default(), MatchMethod::Specific);
+    }
+
+    #[test]
+    fn unlinked_books_age_identically_under_both_methods() -> Result<(), CliError> {
+        let movements = vec![
+            mv(1, "2026-01-01", 400)?,
+            mv(2, "2026-02-01", -150)?,
+            mv(3, "2026-02-01", 300)?,
+            mv(4, "2026-03-01", -900)?,
+            mv(5, "2026-03-05", 200)?,
+            mv(6, "2026-03-06", 0)?,
+            mv(7, "2026-04-01", 500)?,
+            mv(8, "2026-04-02", -100)?,
+        ];
+        assert_eq!(apply_specific(&movements), apply_fifo(&movements));
+        Ok(())
+    }
+
+    #[test]
+    fn applications_record_link_and_fifo_including_consumed_credit() -> Result<(), CliError> {
+        let r = apply_specific(&[
+            mv(1, "2026-01-01", 400)?,
+            mv(2, "2026-02-01", 300)?,
+            // All 150 by link to R2.
+            linked(3, "2026-02-10", -150, vec![by_ref("R2")])?,
+            // Unlinked: 400 to R1, 150 to R2, 50 left as credit.
+            mv(4, "2026-02-20", -600)?,
+            // A later charge consumes the credit oldest first.
+            mv(5, "2026-03-01", 80)?,
+        ]);
+        assert_eq!(open_of(&r), vec![(5, 30)]);
+        assert_eq!(applied_of(&r.open_items[0]), vec![(4, 50, AppliedBy::Fifo)]);
+        assert_eq!(r.unapplied_credit, 0);
+        assert_eq!(
+            r.matching,
+            MatchingSummary {
+                linked: MatchTally {
+                    settlements: 1,
+                    amount: 150,
+                },
+                fifo: MatchTally {
+                    settlements: 1,
+                    amount: 600,
+                },
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_split_settlement_counts_in_both_tallies() -> Result<(), CliError> {
+        let r = apply_specific(&[
+            mv(1, "2026-01-01", 400)?,
+            mv(2, "2026-02-01", 100)?,
+            // 100 by link to R2, the 50 excess oldest-first to R1.
+            linked(3, "2026-02-10", -150, vec![by_ref("R2")])?,
+        ]);
+        assert_eq!(open_of(&r), vec![(1, 350)]);
+        assert_eq!(applied_of(&r.open_items[0]), vec![(3, 50, AppliedBy::Fifo)]);
+        assert_eq!(r.matching.linked.settlements, 1);
+        assert_eq!(r.matching.linked.amount, 100);
+        assert_eq!(r.matching.fifo.settlements, 1);
+        assert_eq!(r.matching.fifo.amount, 50);
+        Ok(())
+    }
+
+    #[test]
+    fn fifo_method_applies_everything_by_fifo() -> Result<(), CliError> {
+        let r = apply_fifo(&[
+            mv(1, "2026-01-01", 400)?,
+            linked(2, "2026-02-10", -150, vec![by_ref("R1")])?,
+        ]);
+        assert_eq!(
+            applied_of(&r.open_items[0]),
+            vec![(2, 150, AppliedBy::Fifo)]
+        );
+        assert_eq!(r.matching.linked, MatchTally::default());
+        assert_eq!(r.matching.fifo.amount, 150);
+        Ok(())
+    }
+
+    #[test]
+    fn payment_links_are_specific_links() -> Result<(), CliError> {
+        let r = apply_specific(&[
+            mv(1, "2026-01-01", 400)?,
+            mv(2, "2026-02-01", 300)?,
+            paid(3, "2026-02-10", -100, &[2], LinkSpec::None)?,
+        ]);
+        assert_eq!(open_of(&r), vec![(1, 400), (2, 200)]);
+        assert_eq!(
+            applied_of(&r.open_items[1]),
+            vec![(3, 100, AppliedBy::Link)]
+        );
+        assert!(r.unmatched_links.is_empty());
+        assert_eq!(r.matching.linked.amount, 100);
+        Ok(())
+    }
+
+    #[test]
+    fn agreeing_metadata_and_payment_links_report_nothing() -> Result<(), CliError> {
+        let r = apply_specific(&[
+            mv(1, "2026-01-01", 400)?,
+            mv(2, "2026-02-01", 300)?,
+            paid(
+                3,
+                "2026-02-10",
+                -100,
+                &[2],
+                LinkSpec::Targets(vec![by_ref("R2")]),
+            )?,
+        ]);
+        assert_eq!(open_of(&r), vec![(1, 400), (2, 200)]);
+        assert!(r.unmatched_links.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn disagreeing_metadata_link_is_reported_and_payment_link_wins() -> Result<(), CliError> {
+        let r = apply_specific(&[
+            mv(1, "2026-01-01", 400)?,
+            mv(2, "2026-02-01", 300)?,
+            paid(
+                3,
+                "2026-02-10",
+                -100,
+                &[2],
+                LinkSpec::Targets(vec![by_ref("R1")]),
+            )?,
+            // An invalid metadata link alongside a payment link disagrees too.
+            paid(
+                4,
+                "2026-02-11",
+                -50,
+                &[2],
+                LinkSpec::Invalid(Value::Bool(true)),
+            )?,
+        ]);
+        assert_eq!(open_of(&r), vec![(1, 400), (2, 150)]);
+        assert_eq!(
+            reasons_of(&r),
+            vec![
+                (
+                    3,
+                    UnmatchedReason::DisagreesWithPaymentLink,
+                    LinkSource::Metadata
+                ),
+                (
+                    4,
+                    UnmatchedReason::DisagreesWithPaymentLink,
+                    LinkSource::Metadata
+                ),
+            ]
+        );
+        assert_eq!(r.unmatched_links[0].link, Value::String("R1".into()));
+        assert_eq!(
+            UnmatchedReason::DisagreesWithPaymentLink.fallback(),
+            "payment_link"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn broken_payment_links_get_the_metadata_reasons() -> Result<(), CliError> {
+        let r = apply_specific(&[
+            mv(1, "2026-01-01", 400)?,
+            mv(2, "2026-03-01", 300)?,
+            mv(3, "2026-01-15", -10)?,
+            // To a later charge, to a settlement, and to nothing.
+            paid(4, "2026-02-10", -100, &[2, 3, 99], LinkSpec::None)?,
+        ]);
+        assert_eq!(
+            reasons_of(&r),
+            vec![
+                (
+                    4,
+                    UnmatchedReason::ChargeAfterSettlement,
+                    LinkSource::PaymentLink
+                ),
+                (4, UnmatchedReason::NotACharge, LinkSource::PaymentLink),
+                (4, UnmatchedReason::NotFound, LinkSource::PaymentLink),
+            ]
+        );
+        let resolved = r.unmatched_links[0].resolved.map(|t| t.resolution);
+        assert_eq!(resolved, Some(LinkResolution::PaymentLink));
+        assert_eq!(r.unmatched_links[0].link, Value::String("txn:2".into()));
+        // The payment fell back to FIFO.
+        assert_eq!(open_of(&r), vec![(1, 290), (2, 300)]);
+        Ok(())
+    }
+
+    #[test]
+    fn invariant_holds_with_mixed_link_sources() -> Result<(), CliError> {
+        let movements = vec![
+            mv(1, "2026-01-01", 100)?,
+            mv(2, "2026-01-02", 250)?,
+            paid(3, "2026-01-03", -120, &[2], LinkSpec::None)?,
+            linked(4, "2026-01-04", -500, vec![by_ref("R1"), by_ref("R2")])?,
+            mv(5, "2026-01-05", 90)?,
+            paid(
+                6,
+                "2026-01-06",
+                -40,
+                &[5],
+                LinkSpec::Targets(vec![by_ref("R1")]),
+            )?,
+            mv(7, "2026-01-07", -15)?,
+        ];
+        let balance: i128 = movements
+            .iter()
+            .map(|m| i128::from(m.signed_amount()))
+            .sum();
+        let r = apply_specific(&movements);
+        assert_eq!(r.total_open() - r.unapplied_credit, balance);
+        assert!(r.total_open() == 0 || r.unapplied_credit == 0);
+        let applied = r.matching.linked.amount + r.matching.fifo.amount;
+        let settled: i128 = movements
+            .iter()
+            .filter_map(Movement::settlement)
+            .map(|(amount, _)| i128::from(amount))
+            .sum();
+        // Everything settled was applied to a charge, or is still credit.
+        assert_eq!(applied + r.unapplied_credit, settled);
+        Ok(())
+    }
+
+    #[test]
+    fn report_and_combined_matching_summaries_sum_their_groups()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let as_of = d("2026-06-30");
+        let r = report_for(
+            vec![
+                (Some("A".into()), mv(1, "2026-01-01", 100)?),
+                (Some("A".into()), mv(2, "2026-02-01", -60)?),
+                (Some("B".into()), mv(3, "2026-01-01", 200)?),
+                (
+                    Some("B".into()),
+                    linked(4, "2026-02-01", -50, vec![by_ref("R3")])?,
+                ),
+            ],
+            as_of,
+            default_buckets(),
+            MatchMethod::Specific,
+        );
+        assert_eq!(r.groups[0].matching.fifo.amount, 60);
+        assert_eq!(r.groups[1].matching.linked.amount, 50);
+        assert_eq!(r.matching.fifo.settlements, 1);
+        assert_eq!(r.matching.linked.settlements, 1);
+        let combined = combine(
+            AgingKind::Receivable,
+            MatchMethod::Specific,
+            default_buckets(),
+            vec![AccountAging {
+                account: account("1110", "asset")?,
+                report: r.clone(),
+            }],
+        )?;
+        assert_eq!(combined.matching, r.matching);
+        assert_eq!(combined.groups[1].matching, r.groups[1].matching);
+        Ok(())
+    }
+
+    #[test]
+    fn matching_lines_add_a_note_only_for_fifo_amounts() {
+        let linked_only = MatchingSummary {
+            linked: MatchTally {
+                settlements: 2,
+                amount: 50_000,
+            },
+            fifo: MatchTally::default(),
+        };
+        let lines = matching_lines(linked_only, MatchMethod::Specific, Currency::USD);
+        assert_eq!(
+            lines,
+            vec![
+                "Matching: 2 settlements (500.00) applied by link; 0 settlements (0.00) applied \
+                 oldest-first (FIFO)."
+                    .to_string()
+            ]
+        );
+        let mut guessed = linked_only;
+        guessed.fifo = MatchTally {
+            settlements: 1,
+            amount: 1_000,
+        };
+        let lines = matching_lines(guessed, MatchMethod::Specific, Currency::USD);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[1].starts_with("Note: 10.00 was applied"), "{lines:?}");
+        let lines = matching_lines(guessed, MatchMethod::Fifo, Currency::USD);
+        assert!(
+            lines[1].contains("--method fifo ignores links"),
+            "{lines:?}"
+        );
+    }
 }

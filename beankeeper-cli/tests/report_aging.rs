@@ -1758,3 +1758,465 @@ fn posting_a_link_reports_what_it_resolves_to() {
     assert_eq!(skipped["data"]["skipped"], true);
     assert!(skipped["data"].get("settlement_link").is_none());
 }
+
+// ---------------------------------------------------------------------------
+// Issue #386: links are honoured by default, typed payment links count as
+// links, and the report says how much was matched oldest-first.
+// ---------------------------------------------------------------------------
+
+impl Ledger {
+    /// Post with a reference (also the description); returns the id.
+    fn post_id(&self, date: &str, debit: &str, credit: &str, amount: &str, tag: Ref<'_>) -> i64 {
+        let Ref(reference, meta) = tag;
+        let d = format!("{debit}:{amount}");
+        let c = format!("{credit}:{amount}");
+        let mut args = vec![
+            "txn", "post", "-d", reference, "-r", reference, "--date", date, "--debit", &d,
+            "--credit", &c,
+        ];
+        if let Some(m) = meta {
+            args.extend(["-m", m]);
+        }
+        int(&self.json(&args)["data"]["id"])
+    }
+
+    /// Record `txn link PAYMENT CHARGE --kind payment`.
+    fn link_payment(&self, payment: i64, charge: i64) {
+        self.ok(&[
+            "--company",
+            CO,
+            "txn",
+            "link",
+            &payment.to_string(),
+            &charge.to_string(),
+            "--kind",
+            "payment",
+        ]);
+    }
+}
+
+/// `(settlements, amount)` of `matching.linked` and `matching.fifo`.
+fn matching(data: &Value) -> ((i64, i64), (i64, i64)) {
+    let tally = |t: &Value| (int(&t["settlements"]), int(&t["amount"]));
+    (
+        tally(&data["matching"]["linked"]),
+        tally(&data["matching"]["fifo"]),
+    )
+}
+
+/// `(settlement id, amount, by)` of each settlement applied to an open item.
+fn applied(item: &Value) -> Vec<(i64, i64, String)> {
+    item["applied"]
+        .as_array()
+        .unwrap_or_else(|| panic!("applied array: {item}"))
+        .iter()
+        .map(|a| {
+            (
+                int(&a["settlement_transaction_id"]),
+                int(&a["amount"]),
+                a["by"].as_str().unwrap_or_default().to_string(),
+            )
+        })
+        .collect()
+}
+
+/// The report without the fields that name the method.
+fn without_method(mut report: Value) -> Value {
+    for key in ["method", "basis", "link_key"] {
+        report["data"][key] = Value::Null;
+    }
+    report["meta"] = Value::Null;
+    report
+}
+
+#[test]
+fn unlinked_books_age_identically_under_the_new_default() {
+    let l = Ledger::new();
+    l.post_ref(
+        "2026-01-01",
+        "1100",
+        "4000",
+        "400",
+        Ref("INV-1", Some(GLOBEX)),
+    );
+    l.post_ref(
+        "2026-02-01",
+        "1100",
+        "4000",
+        "300",
+        Ref("INV-2", Some(INITECH)),
+    );
+    l.post("2026-02-15", "1000", "1100", "450", Some(GLOBEX));
+    l.post_ref(
+        "2026-03-01",
+        "1100",
+        "4000",
+        "80",
+        Ref("INV-3", Some(GLOBEX)),
+    );
+    l.post("2026-06-01", "1000", "1100", "900", Some(INITECH));
+    for extra in [
+        &["--account", "1100"][..],
+        &["--account", "1100", "--group-by", "customer", "--detail"],
+    ] {
+        let mut fifo_args = extra.to_vec();
+        fifo_args.extend(["--method", "fifo"]);
+        let default = l.aging(extra);
+        assert_eq!(default["data"]["method"], "specific");
+        assert_eq!(
+            without_method(default.clone()),
+            without_method(l.aging(&fifo_args))
+        );
+        assert_eq!(matching(&default["data"]).0, (0, 0));
+        assert_ties_to_balance(&l, &default, "1100", true);
+        assert_eq!(l.aging_text("csv", extra), l.aging_text("csv", &fifo_args));
+    }
+}
+
+#[test]
+fn default_honours_links_and_reports_what_was_matched_oldest_first() {
+    let l = Ledger::new();
+    // A five-month-old unpaid Globex invoice and a recent Initech invoice
+    // that Initech paid.
+    l.post_ref(
+        "2026-01-20",
+        "1100",
+        "4000",
+        "500",
+        Ref("INV-G", Some(GLOBEX)),
+    );
+    l.post_ref(
+        "2026-05-27",
+        "1100",
+        "4000",
+        "500",
+        Ref("INV-I", Some(INITECH)),
+    );
+    l.post_ref(
+        "2026-06-10",
+        "1000",
+        "1100",
+        "500",
+        Ref(
+            "PAY-I",
+            Some(r#"{"customer":"Initech","applies_to":"INV-I"}"#),
+        ),
+    );
+
+    let r = l.aging(&["--account", "1100"]);
+    assert_eq!(
+        open_items(&r["data"]["groups"][0]),
+        items(&[("INV-G", 50_000)])
+    );
+    assert_eq!(
+        int(&r["data"]["groups"][0]["open_items"][0]["age_days"]),
+        161
+    );
+    assert_eq!(matching(&r["data"]), ((1, 50_000), (0, 0)));
+    assert_eq!(r["data"]["matching"]["linked"]["amount_display"], "500.00");
+    assert_eq!(r["data"]["accounts"][0]["matching"], r["data"]["matching"]);
+    let table = l.aging_text("table", &["--account", "1100"]);
+    assert!(
+        table.contains(
+            "Matching: 1 settlement (500.00) applied by link; 0 settlements (0.00) applied \
+             oldest-first (FIFO)."
+        ),
+        "{table}"
+    );
+    assert!(!table.contains("Note:"), "{table}");
+    // FIFO still tells the old, wrong story when asked for.
+    let fifo = l.aging(&["--account", "1100", "--method", "fifo"]);
+    assert_eq!(
+        open_items(&fifo["data"]["groups"][0]),
+        items(&[("INV-I", 50_000)])
+    );
+    assert_eq!(matching(&fifo["data"]), ((0, 0), (1, 50_000)));
+
+    // An unlinked payment is applied oldest-first, and every format says so.
+    l.post_ref(
+        "2026-06-20",
+        "1000",
+        "1100",
+        "120",
+        Ref("PAY-G", Some(GLOBEX)),
+    );
+    let args = ["--account", "1100", "--group-by", "customer"];
+    let r = l.aging(&args);
+    assert_eq!(matching(&r["data"]), ((1, 50_000), (1, 12_000)));
+    let globex = &r["data"]["groups"][0];
+    assert_eq!(globex["counterparty"], "Globex");
+    assert_eq!(matching(globex), ((0, 0), (1, 12_000)));
+    assert_eq!(matching(&r["data"]["groups"][1]), ((1, 50_000), (0, 0)));
+    let table = l.aging_text("table", &args);
+    assert!(
+        table.contains("1 settlement (120.00) applied oldest-first (FIFO)."),
+        "{table}"
+    );
+    assert!(
+        table.contains("Note: 120.00 was applied to the oldest open charges"),
+        "{table}"
+    );
+    let csv = l.aging_text("csv", &args);
+    assert!(
+        csv.lines()
+            .any(|line| line == "counterparty,1100,Globex,0,0,0,0,38000,38000,0,38000,0,0,1,12000"),
+        "{csv}"
+    );
+    assert_eq!(
+        csv.lines().last(),
+        Some("total,,,0,0,0,0,38000,38000,0,38000,1,50000,1,12000")
+    );
+    assert_ties_to_balance(&l, &r, "1100", true);
+}
+
+#[test]
+fn detail_lists_each_settlement_applied_to_an_open_charge() {
+    let l = Ledger::new();
+    l.post_ref("2026-01-01", "1100", "4000", "400", Ref("INV-1", None));
+    let inv_2 = l.post_id("2026-05-01", "1100", "4000", "300", Ref("INV-2", None));
+    let pay_1 = l.post_id(
+        "2026-06-01",
+        "1000",
+        "1100",
+        "100",
+        Ref("PAY-1", Some(r#"{"applies_to":"INV-2"}"#)),
+    );
+    let pay_2 = l.post_id("2026-06-05", "1000", "1100", "50", Ref("PAY-2", None));
+    let r = l.aging(&["--account", "1100"]);
+    let open = &r["data"]["groups"][0]["open_items"];
+    assert_eq!(applied(&open[0]), vec![(pay_2, 5_000, "fifo".to_string())]);
+    assert_eq!(int(&open[1]["transaction_id"]), inv_2);
+    assert_eq!(applied(&open[1]), vec![(pay_1, 10_000, "link".to_string())]);
+    assert_eq!(open[1]["applied"][0]["settlement_date"], "2026-06-01");
+    assert_eq!(open[1]["applied"][0]["amount_display"], "100.00");
+
+    let table = l.aging_text("table", &["--account", "1100", "--detail"]);
+    for needle in [
+        "Settlements applied".to_string(),
+        format!("txn {pay_1} 2026-06-01 100.00 by link"),
+        format!("txn {pay_2} 2026-06-05 50.00 FIFO"),
+    ] {
+        assert!(table.contains(&needle), "missing {needle}: {table}");
+    }
+    let csv = l.aging_text("csv", &["--account", "1100", "--detail"]);
+    let link_row = format!(",1,10000,0,0,{pay_1}:10000:link");
+    let fifo_row = format!(",0,0,1,5000,{pay_2}:5000:fifo");
+    assert!(csv.lines().any(|line| line.ends_with(&link_row)), "{csv}");
+    assert!(csv.lines().any(|line| line.ends_with(&fifo_row)), "{csv}");
+}
+
+#[test]
+fn typed_payment_links_are_links_and_win_over_disagreeing_metadata() {
+    let l = Ledger::new();
+    l.post_ref("2026-01-01", "1100", "4000", "400", Ref("INV-1", None));
+    let inv_2 = l.post_id("2026-05-01", "1100", "4000", "300", Ref("INV-2", None));
+    // A typed link only.
+    let pay_1 = l.post_id("2026-06-01", "1000", "1100", "100", Ref("PAY-1", None));
+    l.link_payment(pay_1, inv_2);
+    let r = l.aging(&["--account", "1100"]);
+    assert_eq!(
+        open_items(&r["data"]["groups"][0]),
+        items(&[("INV-1", 40_000), ("INV-2", 20_000)])
+    );
+    assert_eq!(
+        applied(&r["data"]["groups"][0]["open_items"][1]),
+        vec![(pay_1, 10_000, "link".to_string())]
+    );
+    assert_eq!(unmatched_reasons(&r), Vec::<(String, String)>::new());
+
+    // Typed and metadata links that agree: no report.
+    let pay_2 = l.post_id(
+        "2026-06-02",
+        "1000",
+        "1100",
+        "50",
+        Ref("PAY-2", Some(r#"{"applies_to":"INV-2"}"#)),
+    );
+    l.link_payment(pay_2, inv_2);
+    let r = l.aging(&["--account", "1100"]);
+    assert_eq!(unmatched_reasons(&r), Vec::<(String, String)>::new());
+
+    // They disagree: the typed link wins, and the metadata link is reported.
+    let pay_3 = l.post_id(
+        "2026-06-03",
+        "1000",
+        "1100",
+        "30",
+        Ref("PAY-3", Some(r#"{"applies_to":"INV-1"}"#)),
+    );
+    l.link_payment(pay_3, inv_2);
+    let r = l.aging(&["--account", "1100"]);
+    assert_eq!(
+        open_items(&r["data"]["groups"][0]),
+        items(&[("INV-1", 40_000), ("INV-2", 12_000)])
+    );
+    let u = &r["data"]["unmatched_links"][0];
+    assert_eq!(int(&u["settlement_transaction_id"]), pay_3);
+    assert_eq!(u["source"], "metadata");
+    assert_eq!(u["link"], "INV-1");
+    assert_eq!(u["reason"], "disagrees_with_payment_link");
+    assert_eq!(u["fallback"], "payment_link");
+    assert_eq!(matching(&r["data"]), ((3, 18_000), (0, 0)));
+    let out = l.run_loud(&[
+        "--company",
+        CO,
+        "report",
+        "aging",
+        "--as-of",
+        AS_OF,
+        "--account",
+        "1100",
+    ]);
+    let warning = format!(
+        "settlement txn {pay_3} (2026-06-03, 30.00): link applies_to=\"INV-1\" ignored -- the \
+         settlement's payment links (txn link --kind payment) name other transactions; the \
+         payment links are applied instead"
+    );
+    assert!(out.stderr.contains(&warning), "{}", out.stderr);
+
+    // FIFO ignores both kinds of link.
+    let fifo = l.aging(&["--account", "1100", "--method", "fifo"]);
+    assert_eq!(matching(&fifo["data"]), ((0, 0), (3, 18_000)));
+    assert_eq!(
+        open_items(&fifo["data"]["groups"][0]),
+        items(&[("INV-1", 22_000), ("INV-2", 30_000)])
+    );
+    assert_ties_to_balance(&l, &r, "1100", true);
+}
+
+#[test]
+fn broken_payment_links_are_unmatched_with_the_metadata_reasons() {
+    let l = Ledger::new();
+    l.post_ref("2026-01-01", "1100", "4000", "400", Ref("INV-1", None));
+    let other = l.post_id("2026-01-02", "1000", "4000", "10", Ref("CASH-SALE", None));
+    let earlier = l.post_id("2026-01-15", "1000", "1100", "20", Ref("PAY-0", None));
+    let pay = l.post_id("2026-06-01", "1000", "1100", "100", Ref("PAY-1", None));
+    l.link_payment(pay, earlier);
+    l.link_payment(pay, other);
+    let r = l.aging(&["--account", "1100"]);
+    let reasons: Vec<(Value, String, String, Value)> = r["data"]["unmatched_links"]
+        .as_array()
+        .unwrap_or_else(|| panic!("unmatched"))
+        .iter()
+        .map(|u| {
+            (
+                u["link"].clone(),
+                u["source"].as_str().unwrap_or_default().to_string(),
+                u["reason"].as_str().unwrap_or_default().to_string(),
+                u["resolved"]["resolved_by"].clone(),
+            )
+        })
+        .collect();
+    let link = |id: i64| Value::String(format!("txn:{id}"));
+    let by = Value::String("payment_link".into());
+    assert_eq!(
+        reasons,
+        vec![
+            (
+                link(earlier),
+                "payment_link".into(),
+                "not_a_charge".into(),
+                by.clone()
+            ),
+            (
+                link(other),
+                "payment_link".into(),
+                "not_on_account".into(),
+                by
+            ),
+        ]
+    );
+    // The payment was applied oldest-first instead.
+    assert_eq!(
+        open_items(&r["data"]["groups"][0]),
+        items(&[("INV-1", 28_000)])
+    );
+    assert_eq!(matching(&r["data"]), ((0, 0), (2, 12_000)));
+    let table = l.aging_text("table", &["--account", "1100"]);
+    let needle = format!("payment link to txn:{earlier} ignored");
+    assert!(table.contains(&needle), "{table}");
+}
+
+#[test]
+fn payment_links_in_grouped_and_multi_account_runs_tie_out() {
+    let l = sub_ledgers();
+    let ids = l.aging(&["--account", "1110", "--account", "1120"]);
+    let id_of = |reference: &str| {
+        ids["data"]["accounts"]
+            .as_array()
+            .unwrap_or_else(|| panic!("accounts"))
+            .iter()
+            .flat_map(|a| {
+                a["groups"][0]["open_items"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .find(|i| i["reference"] == reference)
+            .map(|i| int(&i["transaction_id"]))
+            .unwrap_or_else(|| panic!("no {reference}"))
+    };
+    let (inv_w2, inv_e1) = (id_of("INV-W2"), id_of("INV-E1"));
+    let west_pay = l.post_id(
+        "2026-06-26",
+        "1000",
+        "1120",
+        "20",
+        Ref("PAY-W2", Some(GLOBEX)),
+    );
+    l.link_payment(west_pay, inv_w2);
+    // A typed link to a charge on another selected account is not honoured.
+    let stray = l.post_id(
+        "2026-06-27",
+        "1000",
+        "1120",
+        "5",
+        Ref("PAY-STRAY", Some(GLOBEX)),
+    );
+    l.link_payment(stray, inv_e1);
+
+    let mut args = account_args(&SUB_LEDGERS);
+    args.extend(["--group-by", "customer"]);
+    let combined = l.aging(&args);
+    let data = &combined["data"];
+    let balance: i64 = SUB_LEDGERS.iter().map(|c| l.normal_balance(c, true)).sum();
+    assert_eq!(
+        int(&data["totals"]["total_open"]) - int(&data["totals"]["unapplied_credit"]),
+        balance
+    );
+    let reasons: Vec<(String, String)> = data["unmatched_links"]
+        .as_array()
+        .unwrap_or_else(|| panic!("unmatched"))
+        .iter()
+        .map(|u| {
+            (
+                u["source"].as_str().unwrap_or_default().to_string(),
+                u["reason"].as_str().unwrap_or_default().to_string(),
+            )
+        })
+        .collect();
+    assert!(
+        reasons.contains(&("payment_link".into(), "other_account".into())),
+        "{reasons:?}"
+    );
+    // Each account's matching equals its single-account run, and the
+    // combined summary is their sum.
+    let (mut linked, mut fifo) = ((0, 0), (0, 0));
+    for (i, code) in SUB_LEDGERS.iter().enumerate() {
+        let single = l.aging(&["--account", code, "--group-by", "customer"]);
+        assert_eq!(
+            data["accounts"][i]["matching"], single["data"]["matching"],
+            "{code}"
+        );
+        let (l1, f1) = matching(&single["data"]);
+        linked = (linked.0 + l1.0, linked.1 + l1.1);
+        fifo = (fifo.0 + f1.0, fifo.1 + f1.1);
+    }
+    assert_eq!(matching(data), (linked, fifo));
+    let west_globex = &data["accounts"][2]["groups"][0]["open_items"][0];
+    assert_eq!(west_globex["reference"], "INV-W2");
+    assert!(
+        applied(west_globex).contains(&(west_pay, 2_000, "link".to_string())),
+        "{west_globex}"
+    );
+}

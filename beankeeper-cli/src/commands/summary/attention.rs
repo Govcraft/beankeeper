@@ -615,6 +615,44 @@ mod tests {
     }
 
     #[test]
+    fn attention_honours_typed_payment_links_like_aging() -> TestResult {
+        let db = setup()?;
+        post(
+            &db,
+            "2024-01-01",
+            ("1100", "4000"),
+            10000,
+            Some("old"),
+            None,
+        )?;
+        let recent = post(
+            &db,
+            "2024-01-25",
+            ("1100", "4000"),
+            8000,
+            Some("recent"),
+            None,
+        )?;
+        let payment = post(&db, "2024-02-01", ("1000", "1100"), 6000, None, None)?;
+        // Without a link the payment goes to the old charge.
+        assert_eq!(
+            attention(&db, "2024-02-01")?["aged_receivables"]["total"],
+            4000
+        );
+        Granted::<Post>::with_db(&db, &Actor::new("test".parse()?), |grant| {
+            db::audit::txn_links::create(
+                grant,
+                "co".parse()?,
+                (payment, recent, db::audit::txn_links::TxnLinkKind::Payment).try_into()?,
+            )
+        })?;
+        let facts = attention(&db, "2024-02-01")?;
+        assert_eq!(facts["aged_receivables"]["count"], 1);
+        assert_eq!(facts["aged_receivables"]["total"], 10000);
+        Ok(())
+    }
+
+    #[test]
     fn unreconciled_includes_cleared_items_until_reconciliation_date() -> TestResult {
         let db = setup()?;
         let id = post(&db, "2024-01-01", ("1000", "4000"), 10000, None, None)?;
