@@ -17,6 +17,8 @@ mod targets;
 mod union_tags;
 
 #[cfg(test)]
+mod input_description_tests;
+#[cfg(test)]
 mod payment_guidance_tests;
 
 pub use catalog::LedgerTool;
