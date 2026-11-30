@@ -6,6 +6,11 @@ releases use `beankeeper-cli-vX.Y.Z`; library releases have independent versions
 
 ## [Unreleased]
 
+## [0.45.1] - 2026-11-30
+
+This patch changes only what the MCP server publishes about its tools. The
+ledger schema stays at v58 and no tool, input or ledger behavior changed.
+
 ### Added
 
 - `beankeeper_cli::mcp::drop_uncallable_mentions` lets a host that lists fewer ledger tools than it received drop the description sentences that name the tools it left out, as the CLI already does for its own lists.
