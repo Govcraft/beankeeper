@@ -10,12 +10,15 @@ mod host;
 mod http;
 pub(crate) mod input_values;
 pub(crate) mod inputs;
+mod neighbors;
 mod report_input;
 mod setup_investment_input;
 mod statement_file;
 mod targets;
 mod union_tags;
 
+#[cfg(test)]
+mod input_description_tests;
 #[cfg(test)]
 mod payment_guidance_tests;
 
@@ -128,6 +131,7 @@ impl LedgerAccess {
         let mut tools = catalog::router(self).list_all();
         // A host that lists tools without a ledger never reads named files.
         StatementFiles::InlineOnly.publish(&mut tools);
+        neighbors::publish(&mut tools);
         tools
     }
 }
@@ -438,6 +442,7 @@ impl ServerHandler for LedgerServer {
             .map_err(|error| http::protocol_error(&error))?;
         }
         self.statement_files.publish(&mut tools);
+        neighbors::publish(&mut tools);
         let mut result = rmcp::model::ListToolsResult {
             tools,
             ..Default::default()

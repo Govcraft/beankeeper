@@ -127,7 +127,8 @@ macro_rules! document_text {
 }
 
 document_text!(
-    /// A stable, user-supplied invoice or bill number.
+    /// Invoice, bill or credit note number chosen by the user, such as INV-1001:
+    /// 1 to 64 ASCII letters, digits, periods, underscores, slashes or hyphens.
     DocumentNumber,
     InvalidNumber,
     |value: &str| !value.is_empty()
@@ -138,13 +139,15 @@ document_text!(
 );
 
 document_text!(
-    /// A nonempty description recorded on a document line.
+    /// Text of a document line as printed on the invoice or bill: 1 to 500
+    /// characters without control characters.
     LineDescription,
     InvalidDescription,
     |value: &str| !value.is_empty() && value.len() <= 500 && !value.chars().any(char::is_control)
 );
 
-/// Exact positive line quantity with six or fewer fractional places.
+/// Positive quantity as a decimal string with at most six decimal places,
+/// such as "2" or "1.5".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(try_from = "String", into = "String")]
 #[schemars(with = "String")]
@@ -208,7 +211,8 @@ impl LineQuantity {
     }
 }
 
-/// Positive per-unit price in the document currency's minor units.
+/// Positive price per unit as an integer in minor units of the company's base
+/// currency, such as 12550 for 125.50 USD.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(transparent)]
 pub struct UnitPrice(#[schemars(with = "u64")] PositiveMinorUnits);
@@ -233,7 +237,8 @@ impl UnitPrice {
     }
 }
 
-/// Last day before a document becomes overdue.
+/// Due date as YYYY-MM-DD: the last day before the document becomes overdue.
+/// It cannot precede the issue date.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
 )]
@@ -282,7 +287,9 @@ impl DueDate {
     }
 }
 
-/// Monotonic revision of an editable draft.
+/// Current revision number of the draft, starting at 1, as returned by
+/// `document_draft`, `document_amend` and `document_show`. The call fails if the
+/// draft has changed since.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(try_from = "u32", into = "u32")]
 pub struct DocumentRevision(u32);
@@ -325,6 +332,9 @@ impl DocumentRevision {
     Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, clap::ValueEnum,
 )]
 #[serde(rename_all = "snake_case")]
+#[schemars(
+    description = "Document kind: `invoice` (a sales invoice to a customer, which increases receivables) or `bill` (a vendor's bill, which increases payables)."
+)]
 pub enum DocumentKind {
     /// A customer's sales invoice increases receivables.
     Invoice,
@@ -380,36 +390,49 @@ impl fmt::Display for DocumentKind {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DocumentLine {
-    /// Memo to display on the printable invoice or bill.
+    /// Line text printed on the invoice or bill: 1 to 500 characters without
+    /// control characters.
     pub description: LineDescription,
-    /// Positive decimal quantity supplied as a string.
+    /// Positive quantity as a decimal string with at most six decimal places,
+    /// such as "2" or "1.5".
     pub quantity: LineQuantity,
-    /// Price per unit in integer minor units.
+    /// Positive price per unit as an integer in minor units of the company's
+    /// base currency, such as 12550 for 125.50 USD. The line amount is quantity
+    /// times this price, rounded half up.
     pub unit_price_minor: UnitPrice,
-    /// Account on the other side of AR or AP.
+    /// Account code, from `account_list`, that the line posts to: a revenue
+    /// account on an invoice; an expense or asset account on a bill. It must
+    /// differ from `control_account`.
     #[schemars(with = "String")]
     pub account: AccountCode,
-    /// Owner-selected VAT code and price mode for this line.
+    /// VAT code and price mode for this line. Omit for a line without VAT.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tax: Option<crate::db::tax_codes::LineTax>,
 }
 
-/// Complete draft revision eligible for approval.
+/// Complete terms of an invoice or bill draft. Every call replaces the whole
+/// draft, so send all fields and all lines.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DocumentDraft {
-    /// Which direction the document moves.
+    /// Document kind: `invoice` for a sale to a customer or `bill` for a
+    /// purchase from a vendor.
     pub kind: DocumentKind,
-    /// Number unique within the company.
+    /// Invoice or bill number, unique within the company, such as INV-1001:
+    /// 1 to 64 ASCII letters, digits, periods, underscores, slashes or hyphens.
     pub number: DocumentNumber,
-    /// The customer or vendor.
+    /// Counterparty ID (party_...) from `counterparty_create` or
+    /// `counterparty_list`: a customer for an invoice, a vendor for a bill.
     pub counterparty_id: CounterpartyId,
-    /// AR asset or AP liability account.
+    /// Control account code from `account_list`: the accounts receivable asset
+    /// account for an invoice, or the accounts payable liability account for a bill.
     #[schemars(with = "String")]
     pub control_account: AccountCode,
-    /// Explicit due date, if it differs from the issue-date terms.
+    /// Due date as YYYY-MM-DD, on or after the issue date. When omitted, it is
+    /// the issue date plus the counterparty's payment terms, or the issue date
+    /// when the counterparty has none.
     pub due_date: Option<DueDate>,
-    /// Bounded nonempty set of priced document lines.
+    /// Priced lines of the document: 1 to 1000.
     pub lines: Vec<DocumentLine>,
 }
 

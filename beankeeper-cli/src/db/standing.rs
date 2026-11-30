@@ -68,7 +68,10 @@ macro_rules! setting_values {
 }
 
 setting_values! {
-    /// How the agent should treat sales tax when it keeps these books.
+    /// Standing sales-tax instruction for the agent: `track-liability` (record
+    /// sales tax collected as a liability), `marketplace-remitted` (a
+    /// marketplace collects and remits it), `not-applicable`, or `unset` to
+    /// clear the instruction.
     SalesTaxTreatment, "sales-tax treatment" {
         Unset => "unset",
         TrackLiability => "track-liability",
@@ -78,7 +81,10 @@ setting_values! {
 }
 
 setting_values! {
-    /// How the agent should record payment processor fees.
+    /// Standing processor-fee instruction for the agent: `separate-expense`
+    /// (record gross revenue and the fee as its own expense),
+    /// `net-from-revenue` (record revenue net of the fee), or `unset` to clear
+    /// the instruction.
     ProcessorFeeHandling, "processor-fee handling" {
         Unset => "unset",
         SeparateExpense => "separate-expense",
@@ -87,7 +93,9 @@ setting_values! {
 }
 
 setting_values! {
-    /// How often the owner wants to hear about changes already made.
+    /// How often the owner wants to hear about changes already made:
+    /// `per-change` (after each change, the default), `daily-digest` or
+    /// `weekly-digest`.
     InformPreference, "inform preference" {
         PerChange => "per-change",
         DailyDigest => "daily-digest",
@@ -95,7 +103,9 @@ setting_values! {
     }
 }
 
-/// One standing bookkeeping instruction to change.
+/// One standing bookkeeping instruction to change, as {"kind": "sales-tax",
+/// "value": ...} or {"kind": "processor-fees", "value": ...}. The other
+/// instruction is left as it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(
     tag = "kind",

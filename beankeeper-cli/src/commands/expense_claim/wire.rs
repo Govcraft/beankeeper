@@ -23,12 +23,19 @@ use crate::{
 #[serde(deny_unknown_fields)]
 pub(crate) struct ExpenseIntakeInput {
     company: Text<CompanySlug>,
+    /// Original file name of the receipt, such as receipt-1001.pdf: a leaf name of at most 255
+    /// bytes with no path separators. Optional; omit to store the receipt unnamed.
     filename: Option<String>,
-    /// Standard Base64 of one receipt, bounded to 5 MiB after decoding.
+    /// Standard Base64 of one PNG, JPEG or PDF receipt, at most 5 MiB after decoding. Uploading
+    /// the same bytes again returns the existing receipt intake.
     #[schemars(length(min = 1, max = 6_990_508))]
     content_base64: String,
+    /// SHA-256 of the decoded receipt bytes the findings were read from, as 64 lowercase
+    /// hexadecimal characters. Optional; when given, intake fails unless it matches the upload.
     #[schemars(with = "Option<Text<Sha256Hex>>")]
     findings_hash: Option<Sha256Hex>,
+    /// Unconfirmed OCR suggestions read from the receipt: merchant, date, currency and total.
+    /// Optional; omit when nothing was extracted. They never become claim terms on their own.
     findings: Option<Findings>,
 }
 
@@ -63,6 +70,8 @@ impl TryFrom<ExpenseIntakeInput> for ExpenseRequest {
 #[serde(deny_unknown_fields)]
 pub(crate) struct ExpenseReceiptInput {
     company: Text<CompanySlug>,
+    /// Receipt intake ID (`receiptin_...`) returned by `expense_claim_receipt_intake`. A claim
+    /// shows the same ID as `terms.receipt`.
     id: ReceiptIntakeId,
 }
 
@@ -79,6 +88,8 @@ impl From<ExpenseReceiptInput> for ExpenseRequest {
 #[serde(deny_unknown_fields)]
 pub(crate) struct ExpenseShowInput {
     company: Text<CompanySlug>,
+    /// Expense claim ID (`claim_...`) returned by `expense_claim_create` and listed by
+    /// `expense_claim_list`.
     id: ExpenseClaimId,
 }
 
@@ -95,8 +106,15 @@ impl From<ExpenseShowInput> for ExpenseRequest {
 #[serde(deny_unknown_fields)]
 pub(crate) struct ExpenseCreateInput {
     company: Text<CompanySlug>,
+    /// Idempotency key you choose for this create request, such as claim-1001; it is not the
+    /// claim ID. Repeating it with identical terms returns the existing claim; with different
+    /// terms the call fails.
     reference: Text<TransactionReference>,
+    /// Confirmed facts of the expense: claimant, receipt, merchant, date, currency, total,
+    /// account splits and how it was paid.
     terms: ClaimTerms,
+    /// Why another claim for the same receipt is legitimate, in 1 to 512 bytes. Required only
+    /// when the receipt is already attached to another claim; otherwise omit.
     duplicate_reason: Option<String>,
 }
 
@@ -116,9 +134,17 @@ impl From<ExpenseCreateInput> for ExpenseRequest {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub(crate) struct ExpenseRevisionInput {
     company: Text<CompanySlug>,
+    /// Expense claim ID (`claim_...`) to change, returned by `expense_claim_create` and listed by
+    /// `expense_claim_list`. This identifies the claim; `reference` does not.
     id: ExpenseClaimId,
+    /// Revision of the claim you last read, checked for optimistic concurrency. Returned by
+    /// `expense_claim_show` and by every claim change; starts at 1 and rises by 1 per change.
+    /// A stale value fails, names the current revision and changes nothing.
     #[schemars(range(min = 1))]
     revision: u16,
+    /// Idempotency key you choose for this one change, such as claim-1001-submit: nonblank and
+    /// new for this claim. Repeating the identical call returns the recorded result; reusing it
+    /// for a different change fails.
     reference: Text<TransactionReference>,
 }
 
@@ -152,6 +178,8 @@ impl ExpenseRevisionInput {
 pub(crate) struct ExpenseAmendInput {
     #[serde(flatten)]
     change: ExpenseRevisionInput,
+    /// Complete replacement terms; fields are replaced, not merged. The receipt and claimant
+    /// must match the current claim, as shown by `expense_claim_show`.
     terms: ClaimTerms,
 }
 
@@ -169,6 +197,8 @@ impl From<ExpenseAmendInput> for ExpenseRequest {
 pub(crate) struct ExpenseRejectInput {
     #[serde(flatten)]
     change: ExpenseRevisionInput,
+    /// Explanation of the rejection for the claimant, in 1 to 512 bytes. It is stored on the
+    /// claim and cleared when the claim is amended.
     reason: String,
 }
 
@@ -185,6 +215,9 @@ impl From<ExpenseRejectInput> for ExpenseRequest {
 pub(crate) struct ExpensePaymentInput {
     #[serde(flatten)]
     change: ExpenseRevisionInput,
+    /// Transaction ID of the posted reimbursement, as returned by `txn_post` and listed by
+    /// `txn_list`. It must have exactly two lines: a debit to the claim's payable account, of at
+    /// most the unpaid balance, and a credit to an asset account.
     transaction: TransactionId,
 }
 
@@ -202,7 +235,10 @@ impl From<ExpensePaymentInput> for ExpenseRequest {
 pub(crate) struct ExpenseVoidInput {
     #[serde(flatten)]
     change: ExpenseRevisionInput,
+    /// Posting date of the cancelling journal as YYYY-MM-DD. Required; it cannot be earlier
+    /// than the claim's `incurred_on` date.
     date: CalendarDateArg,
+    /// Why the approved claim is being cancelled, in 1 to 512 bytes.
     reason: String,
 }
 

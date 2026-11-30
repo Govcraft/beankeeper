@@ -14,7 +14,8 @@ use crate::error::CliError;
 
 use super::{companies::Company, ids::TransactionId};
 
-/// A company-scoped customer or vendor identifier.
+/// Counterparty ID (party_...) of a customer or vendor, returned by
+/// `counterparty_create` and listed by `counterparty_list`.
 #[derive(
     Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
 )]
@@ -179,14 +180,15 @@ macro_rules! contact_text {
 }
 
 contact_text!(
-    /// A display label whose spelling is independent of party identity.
+    /// Display name of the customer or vendor: 1 to 200 characters without
+    /// control characters.
     CounterpartyName,
     InvalidName,
     |value: &str| !value.is_empty() && value.len() <= 200 && !value.chars().any(char::is_control)
 );
 
 contact_text!(
-    /// A single contact mailbox with basic syntax validation.
+    /// One contact email address, such as billing@example.com.
     ContactEmail,
     InvalidEmail,
     valid_mailbox
@@ -222,7 +224,8 @@ fn valid_mailbox(value: &str) -> bool {
 }
 
 contact_text!(
-    /// A free-form mailing address with bounded text and optional line breaks.
+    /// Mailing address as free text of 1 to 1000 characters. Line breaks are
+    /// allowed.
     PostalAddress,
     InvalidAddress,
     |value: &str| !value.is_empty()
@@ -230,7 +233,8 @@ contact_text!(
         && value.chars().all(|ch| !ch.is_control() || ch == '\n')
 );
 
-/// Default calendar days from issue date to due date. Zero is due on receipt.
+/// Default number of calendar days from a document's issue date to its due
+/// date, from 0 through 365. 0 means due on receipt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(try_from = "u16", into = "u16")]
 pub struct PaymentTerms(#[schemars(range(min = 0, max = 365))] u16);
@@ -289,6 +293,9 @@ impl FromSql for PaymentTerms {
     Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, clap::ValueEnum,
 )]
 #[serde(rename_all = "snake_case")]
+#[schemars(
+    description = "How the company trades with this party: `customer` (the company sells to it), `vendor` (the company buys from it) or `both`."
+)]
 pub enum CounterpartyRole {
     /// The company sells to this party.
     Customer,
@@ -465,11 +472,14 @@ pub(super) fn read_counterparty(row: &rusqlite::Row<'_>) -> rusqlite::Result<Cou
     })
 }
 
+/// Change to one optional contact field: the string "keep" leaves it unchanged
+/// (the default), the string "clear" removes it, and {"set": value} replaces it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ContactField<T> {
     #[default]
     Keep,
+    /// Replace the field with the value under `set`.
     Set(T),
     Clear,
 }
@@ -487,12 +497,22 @@ impl<T> ContactField<T> {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ContactPatch {
+    /// New display name of 1 to 200 characters. Omit or send null to keep the
+    /// current name.
     pub name: Option<CounterpartyName>,
+    /// New role: `customer`, `vendor` or `both`. Omit or send null to keep the
+    /// current role.
     pub role: Option<CounterpartyRole>,
+    /// Contact email change: "keep" (the default when omitted), "clear" to
+    /// remove it, or {"set": "billing@example.com"} to replace it.
     #[serde(default)]
     pub email: ContactField<ContactEmail>,
+    /// Mailing address change: "keep" (the default when omitted), "clear" to
+    /// remove it, or {"set": "1 Example Street\nSpringfield"} to replace it.
     #[serde(default)]
     pub address: ContactField<PostalAddress>,
+    /// Payment terms change: "keep" (the default when omitted), "clear" to
+    /// remove them, or {"set": 30} for a number of days from 0 through 365.
     #[serde(default)]
     pub payment_terms: ContactField<PaymentTerms>,
 }
@@ -521,7 +541,7 @@ pub(crate) struct PartyPage<T> {
     pub next_offset: Option<u32>,
 }
 
-/// The bounded maximum number of counterparty rows in a page.
+/// Maximum rows returned per page, from 1 through 100. Defaults to 50.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
 #[serde(try_from = "u16", into = "u16")]
 pub struct PartyPageLimit(#[schemars(range(min = 1, max = 100))] u16);
@@ -619,6 +639,9 @@ pub(crate) fn list_counterparties(
 /// The legacy annotation from which to suggest transaction associations.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
+#[schemars(
+    description = "Which legacy transaction annotation to read names from: `customer` (the `customer` metadata key, matched to customers) or `vendor` (the `vendor` metadata key, matched to vendors)."
+)]
 pub enum LegacyPartyLabel {
     /// The transaction's customer annotation.
     Customer,
@@ -693,6 +716,8 @@ pub(crate) fn suggest_counterparties(
     page.finish(suggestions)
 }
 
+/// When true, groups by the counterparty record linked to each transaction and
+/// falls back to the legacy metadata label for unlinked ones. Defaults to false.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(from = "bool", into = "bool")]
 #[schemars(with = "bool")]

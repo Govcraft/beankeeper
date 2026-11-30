@@ -50,21 +50,39 @@ pub struct ImportOptions {
 pub(crate) struct CsvMapping {
     /// CSV header containing the transaction date.
     #[arg(long, default_value = "date")]
+    #[schemars(
+        description = "Header of the CSV column that holds the transaction date. Defaults to `date`."
+    )]
     date_col: String,
     /// CSV header containing the description.
     #[arg(long, default_value = "description")]
+    #[schemars(
+        description = "Header of the CSV column that holds the transaction description. Defaults to `description`."
+    )]
     description_col: String,
     /// CSV header containing the signed amount in major currency units.
     #[arg(long, default_value = "amount")]
+    #[schemars(
+        description = "Header of the CSV column that holds the signed amount in major units, such as -125.50. Defaults to `amount`."
+    )]
     amount_col: String,
     /// CSV header containing a reference (optional unless explicitly selected).
     #[arg(long)]
+    #[schemars(
+        description = "Header of the CSV column that holds each row's stable reference. When omitted, a column named `reference` is used if present; rows without one get a reference derived from their content."
+    )]
     reference_col: Option<String>,
     /// CSV date format using strftime syntax.
     #[arg(long, default_value = "%Y-%m-%d")]
+    #[schemars(
+        description = "Format of the CSV dates in strftime syntax, such as %m/%d/%Y. Defaults to %Y-%m-%d."
+    )]
     date_format: String,
     /// Meaning of positive CSV amounts. Negative amounts mean the opposite.
     #[arg(long, value_enum, default_value = "inflow")]
+    #[schemars(
+        description = "What a positive CSV amount means for the statement account: `inflow` (money in, negative amounts are money out) or `outflow` (money out, negative amounts are money in). Defaults to `inflow`."
+    )]
     positive_amount: PositiveAmount,
 }
 
@@ -84,13 +102,16 @@ impl Default for CsvMapping {
 /// The direction of positive bank statement amounts.
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
+#[schemars(
+    description = "What a positive statement amount means for the statement account: `inflow` (money in) or `outflow` (money out). Negative amounts mean the opposite."
+)]
 enum PositiveAmount {
     Inflow,
     Outflow,
 }
 
-/// Exact major-unit input. JSON fractions must be strings to avoid floating
-/// point rounding. Integer JSON numbers, like `txn post` integers, are major units.
+/// Amount in major units of the journal currency. Send fractions as a decimal
+/// string such as "125.50"; a JSON integer such as 125 means whole major units.
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(untagged)]
 enum InputAmount {
@@ -110,21 +131,30 @@ impl InputAmount {
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct InputEntry {
-    /// Account code in the destination company.
+    /// Account code this line posts to, from the company's chart of accounts as
+    /// listed by `account_list`.
     account_code: String,
+    /// Side of the account this line posts on: `debit` or `credit`. Each
+    /// journal's debits must equal its credits.
     #[schemars(with = "Text<DebitOrCredit>")]
     direction: DebitOrCredit,
-    /// Positive amount in major units. Use a string for fractional values.
+    /// Positive amount in major units of the journal currency. Send fractions
+    /// as a decimal string such as "125.50"; a JSON integer means whole units.
     amount: InputAmount,
+    /// Optional note stored on this line, such as "March hosting". Omit for no memo.
     #[serde(skip_serializing_if = "Option::is_none")]
     memo: Option<String>,
+    /// Optional tax category label for this line, such as sched-c:1, used by the
+    /// tax reports. When omitted, the line takes the account's default tax category.
     #[serde(skip_serializing_if = "Option::is_none")]
     tax_category: Option<String>,
-    /// Project receiving the full amount of this revenue or expense line,
-    /// recorded in the same atomic import.
+    /// Project ID (project_...) from `project_create` or `project_list` that
+    /// receives the full amount of this revenue or expense line, recorded in the
+    /// same atomic import. Omit to leave the line unattributed.
     #[serde(skip_serializing_if = "Option::is_none")]
     project: Option<ProjectId>,
-    /// Billable state of the project split. Defaults to internal.
+    /// Whether the project line is `billable` to the project customer or
+    /// `internal`. Requires `project` on the same entry. Defaults to internal.
     #[serde(skip_serializing_if = "Option::is_none")]
     billable: Option<BillableState>,
 }
@@ -132,18 +162,28 @@ struct InputEntry {
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct InputTransaction {
-    /// Journal date in YYYY-MM-DD format.
+    /// Posting date of the journal as YYYY-MM-DD.
     date: String,
+    /// What the journal records, shown in listings and reports, such as
+    /// "Invoice INV-1001 payment".
     description: String,
-    /// Balanced lines of the journal.
+    /// Lines of the journal. Total debits must equal total credits; a batch
+    /// holds at most 5000 lines across all journals.
     entries: Vec<InputEntry>,
-    /// Overrides the batch's default currency for this journal.
+    /// Three-letter ISO 4217 currency of this journal's amounts, such as USD.
+    /// Defaults to the batch's `currency`.
     #[schemars(with = "Option<Text<Currency>>")]
     #[serde(skip_serializing_if = "Option::is_none")]
     currency: Option<Currency>,
-    /// Stable source reference used to detect repeat imports.
+    /// Stable identifier from the source system, such as INV-1001, unique within
+    /// the company and used to detect repeat imports. Must not start with `txn:`.
+    /// When omitted, a reference is derived from the journal's content.
     #[serde(skip_serializing_if = "Option::is_none")]
     reference: Option<String>,
+    /// Optional JSON object of annotations stored with the journal, such as
+    /// {"invoice": "INV-1001"}. For a payment, set `applies_to` to the charge's
+    /// reference or txn:<id>. The keys correlate, reverses, `reversed_by`,
+    /// `proposal_id` and `beankeeper_source` are reserved.
     #[serde(skip_serializing_if = "Option::is_none")]
     metadata: Option<serde_json::Map<String, serde_json::Value>>,
 }

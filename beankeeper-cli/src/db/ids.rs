@@ -9,7 +9,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use crate::error::CliError;
 
 macro_rules! row_ids {
-    ($($(#[$doc:meta])* $name:ident => $label:literal),+ $(,)?) => {$(
+    ($($(#[$doc:meta])* $name:ident => $label:literal, $description:literal),+ $(,)?) => {$(
         $(#[$doc])*
         #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub struct $name(NonZeroI64);
@@ -67,7 +67,7 @@ macro_rules! row_ids {
             }
 
             fn json_schema(_: &mut SchemaGenerator) -> Schema {
-                json_schema!({"type": "integer", "format": "int64", "minimum": 1})
+                json_schema!({"type": "integer", "format": "int64", "minimum": 1, "description": $description})
             }
         }
 
@@ -89,8 +89,10 @@ macro_rules! row_ids {
 row_ids! {
     /// An immutable posted transaction identifier.
     TransactionId => "transaction ID",
+        "Transaction ID: the positive integer returned when the transaction was posted and listed by txn_list and txn_show.",
     /// A transaction identifier used as the other side of a correlation.
     PartnerTransactionId => "partner transaction ID",
+        "Transaction ID of the matching entry this transaction mirrors, as returned by txn_post or txn_list for that entry.",
     /// An entry identifier within a posted transaction.
     ///
     /// ```compile_fail
@@ -98,18 +100,25 @@ row_ids! {
     /// fn wrong_id(entry: EntryId) -> TransactionId { entry }
     /// ```
     EntryId => "entry ID",
+        "Entry ID: one debit or credit line of a posted transaction, as shown by txn_show and txn_list.",
     /// An identifier for a clearing applied to a posted entry.
     ClearingId => "clearing ID",
+        "Clearing ID returned by txn_clear.",
     /// A monthly budget row identifier.
     BudgetId => "budget ID",
+        "Budget row ID listed by budget_list.",
     /// An attachment record identifier.
     AttachmentId => "attachment ID",
+        "Attachment record ID shown by txn_show.",
     /// An audit log row identifier.
     AuditRowId => "audit row ID",
+        "Audit log row ID listed by audit_log.",
     /// The audit row that anchors a company receipt.
     ReceiptId => "receipt ID",
+        "Receipt ID: the positive integer returned by an audited change and listed by audit_receipts and changes_since.",
     /// A frozen statement batch awaiting or bearing owner approval.
     StatementBatchId => "statement batch ID",
+        "Statement batch ID returned by ledger_setup_statement_preview.",
 }
 
 impl From<ReceiptId> for AuditRowId {

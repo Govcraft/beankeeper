@@ -89,7 +89,7 @@ impl JsonSchema for StatementContent {
             "type": "string",
             "minLength": 1,
             "maxLength": MAX_CONTENT_BYTES,
-            "description": "UTF-8 statement contents, at most 1048576 bytes."
+            "description": "Full text of the CSV or OFX statement file as a UTF-8 string, at most 1048576 bytes."
         })
     }
 }
@@ -107,6 +107,7 @@ fn require_bounded_content(len: usize) -> Result<(), CliError> {
     Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, clap::ValueEnum,
 )]
 #[serde(rename_all = "lowercase")]
+#[schemars(description = "Format of the statement: `csv` or `ofx`. Send `ofx` for a QFX file.")]
 /// Format of the bank statement approved for import.
 pub enum StatementFormat {
     Csv,

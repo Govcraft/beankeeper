@@ -27,23 +27,54 @@ impl TextValue for FixedAssetId {
 #[serde(deny_unknown_fields)]
 pub(crate) struct FixedAssetRegister {
     company: Text<CompanySlug>,
+    /// Display name of the asset, such as Delivery van. Nonblank.
     name: Text<AccountName>,
+    /// Three-letter ISO 4217 currency code of the asset's cost, such as USD. It must be the
+    /// company's functional currency.
     currency: Text<Currency>,
+    /// Purchase date as YYYY-MM-DD: the date of the acquisition transaction, existing or newly
+    /// posted. It cannot be later than `in_service`.
     acquired_on: CalendarDateArg,
+    /// Date the asset was placed in service, as YYYY-MM-DD. Depreciation is charged at each
+    /// month end for every complete calendar month after this date.
     in_service: CalendarDateArg,
+    /// Acquisition cost as a positive integer in the currency's minor units, such as 2400000
+    /// for 24,000.00 USD.
     #[schemars(with = "i64", range(min = 1))]
     cost_minor: PositiveMinorUnits,
+    /// Residual value that is never depreciated, as a nonnegative integer in minor units, such
+    /// as 200000 for 2,000.00 USD. Defaults to 0. Salvage plus opening depreciation cannot
+    /// exceed cost.
     #[serde(default)]
     salvage_minor: i64,
+    /// Depreciation already taken before the asset was registered here, as a nonnegative
+    /// integer in minor units. Defaults to 0, and must be 0 when `offset_account` is used.
     #[serde(default)]
     opening_depreciation_minor: i64,
+    /// Useful life in whole months, from 1 to 1200, such as 60 for five years. Depreciation is
+    /// straight-line over this life.
     #[schemars(range(min = 1, max = 1200))]
     life_months: u16,
+    /// Asset account code that carries the asset's cost, as listed by `account_list`. It must be
+    /// an active asset account in the functional currency.
     cost_account: Text<AccountCode>,
+    /// Accumulated depreciation account code, credited by each charge, as listed by
+    /// `account_list`. It must be an active asset-type (contra) account other than
+    /// `cost_account`.
     accumulated_account: Text<AccountCode>,
+    /// Expense account code debited by each depreciation charge, as listed by `account_list`.
     expense_account: Text<AccountCode>,
+    /// Transaction ID of an already posted purchase, as listed by `txn_list`: dated
+    /// `acquired_on`, with one debit of `cost_minor` to `cost_account`. Supply this alone, or
+    /// omit it and give `offset_account` with `reference`.
     acquisition_transaction: Option<TransactionId>,
+    /// Account code credited when Beankeeper posts the purchase itself, such as the bank or
+    /// loan account: an asset, liability or equity account. Give it with `reference`; omit both
+    /// when `acquisition_transaction` is supplied.
     offset_account: Option<Text<AccountCode>>,
+    /// Unique reference for the purchase transaction Beankeeper posts, such as ASSET-1001. It
+    /// makes a retry safe. Required with `offset_account`; omit it with
+    /// `acquisition_transaction`.
     reference: Option<Text<TransactionReference>>,
 }
 
@@ -77,7 +108,12 @@ impl TryFrom<FixedAssetRegister> for FixedAssetRequest {
 #[serde(deny_unknown_fields)]
 pub(crate) struct FixedAssetAt {
     company: Text<CompanySlug>,
+    /// Fixed asset ID (`asset_...`) returned by `fixed_asset_register` and listed by
+    /// `fixed_asset_list`.
     id: Text<FixedAssetId>,
+    /// Cutoff date as YYYY-MM-DD. `fixed_asset_show` values the asset as of this date;
+    /// `fixed_asset_preview` and `fixed_asset_depreciate` cover every month-end charge dated on
+    /// or before it. Required.
     date: CalendarDateArg,
 }
 
@@ -108,6 +144,8 @@ impl FixedAssetAt {
 #[serde(deny_unknown_fields)]
 pub(crate) struct FixedAssetList {
     company: Text<CompanySlug>,
+    /// Valuation date as YYYY-MM-DD. Each asset's accumulated depreciation and book value are
+    /// reported as of this date. Required.
     as_of: CalendarDateArg,
 }
 
@@ -124,12 +162,24 @@ impl From<FixedAssetList> for FixedAssetRequest {
 #[serde(deny_unknown_fields)]
 pub(crate) struct FixedAssetDispose {
     company: Text<CompanySlug>,
+    /// Fixed asset ID (`asset_...`) to dispose of, returned by `fixed_asset_register` and listed
+    /// by `fixed_asset_list`.
     id: Text<FixedAssetId>,
+    /// Disposal date as YYYY-MM-DD, on or after the in-service date. Depreciation through the
+    /// preceding month end must already be posted with `fixed_asset_depreciate`.
     date: CalendarDateArg,
+    /// Sale proceeds as a nonnegative integer in the asset currency's minor units, such as
+    /// 500000 for 5,000.00 USD. Defaults to 0, meaning the asset was scrapped for nothing.
     #[serde(default)]
     proceeds_minor: i64,
+    /// Asset account code debited with the proceeds, such as the bank or a receivable account.
+    /// Required when `proceeds_minor` is above 0; omit it when there are no proceeds.
     proceeds_account: Option<Text<AccountCode>>,
+    /// Revenue account code credited when proceeds exceed book value (cost less accumulated
+    /// depreciation). Always required, because the gain or loss is computed by the tool.
     gain_account: Text<AccountCode>,
+    /// Expense account code debited when proceeds fall short of book value. Always required;
+    /// only the gain or the loss account that applies is posted.
     loss_account: Text<AccountCode>,
 }
 

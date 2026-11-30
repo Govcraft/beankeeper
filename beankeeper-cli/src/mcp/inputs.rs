@@ -157,6 +157,7 @@ pub(crate) enum PeriodArg {
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CompanyShow {
+    /// Slug of the company to show or delete, as listed by `company_list`.
     pub slug: Company,
 }
 
@@ -181,8 +182,11 @@ impl JsonSchema for CompanyName {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CompanyCreate {
+    /// Slug for the new company: 1 to 64 lowercase letters, digits or hyphens, starting with a letter or digit, such as acme-llc. Other tools take it as `company`.
     pub slug: Company,
+    /// Display name of the new company, such as Acme LLC. Surrounding whitespace is removed and it must not be blank.
     pub name: CompanyName,
+    /// Free-text note about the company. Omit for none.
     pub description: Option<String>,
 }
 
@@ -190,11 +194,16 @@ pub(crate) struct CompanyCreate {
 #[serde(deny_unknown_fields)]
 pub(crate) struct AccountCreate {
     pub company: Company,
+    /// Code for the new account: digits, dots and hyphens only, such as 1000 or 6100.10. It must be new to the company.
     pub code: Account,
+    /// Display name of the new account, such as Operating Cash. It must not be blank.
     pub name: Text<AccountName>,
+    /// Type of the new account: asset, liability, equity, revenue or expense.
     #[schemars(with = "Text<AccountType>")]
     pub account_type: AccountType,
+    /// Tax category given to entries posted to this account when the posting names none. Omit for no default.
     pub default_tax_category: Option<String>,
+    /// ISO 4217 code of the currency the account is held in, for a foreign-currency asset or liability. Defaults to the book's functional currency.
     #[schemars(with = "Option<Text<Currency>>")]
     #[serde(default, deserialize_with = "deserialize_optional_currency")]
     pub native_currency: Option<Currency>,
@@ -204,15 +213,23 @@ pub(crate) struct AccountCreate {
 #[serde(deny_unknown_fields)]
 pub(crate) struct FxPostInput {
     pub company: Company,
+    /// Code of the foreign-currency account that receives the movement: one whose native currency differs from the book's functional currency.
     pub account: Account,
+    /// Code of the active account for the balancing line, which is posted in the book's functional currency.
     pub offset_account: Account,
+    /// Side of the line posted to `account`: debit or credit.
     pub direction: Text<DebitOrCredit>,
+    /// Positive amount of the movement as an integer in minor units of the account's native currency, such as 12550 for 125.50 EUR.
     #[schemars(with = "i64", range(min = 1))]
     pub native_minor: crate::db::amounts::PositiveMinorUnits,
+    /// Exchange rate as a positive decimal: functional-currency major units per one native major unit, such as 1.0850.
     #[schemars(with = "Text<ExchangeRate>")]
     pub rate: ExchangeRate,
+    /// Posting date as YYYY-MM-DD.
     pub date: crate::request::CalendarDateArg,
+    /// Description of the posting, shown in transaction lists.
     pub description: String,
+    /// Unique reference for this posting within the company, such as FX-1001.
     pub reference: Reference,
 }
 
@@ -220,9 +237,13 @@ pub(crate) struct FxPostInput {
 #[serde(deny_unknown_fields)]
 pub(crate) struct FxRevalueInput {
     pub company: Company,
+    /// Code of the foreign-currency account to revalue. Omit to revalue every active foreign-currency monetary account.
     pub account: Option<Account>,
+    /// Code of the account that receives the unrealized exchange gain or loss.
     pub fx_gain_loss_account: Account,
+    /// Revaluation date as YYYY-MM-DD.
     pub as_of: crate::request::CalendarDateArg,
+    /// Rate to revalue at, as a positive decimal of functional major units per one native major unit. Omit to use the last recorded rate for each currency pair.
     #[schemars(with = "Option<Text<ExchangeRate>>")]
     pub rate: Option<ExchangeRate>,
 }
@@ -231,7 +252,9 @@ pub(crate) struct FxRevalueInput {
 #[serde(deny_unknown_fields)]
 pub(crate) struct AccountClassify {
     pub company: Company,
+    /// Code of the existing account to classify, as listed by `account_list`.
     pub code: Account,
+    /// How cash-flow reports treat the account: `non_cash`, cash or `cash_equivalent`.
     pub cash_class: Text<beankeeper::types::CashClass>,
 }
 
@@ -239,8 +262,9 @@ pub(crate) struct AccountClassify {
 #[serde(deny_unknown_fields)]
 pub(crate) struct AccountRename {
     pub company: Company,
-    /// Existing account code, for example 1000.
+    /// Code of the existing account to rename, as listed by `account_list`, such as 1000.
     pub code: Account,
+    /// New display name for the account. It must not be blank.
     pub name: Text<AccountName>,
 }
 
@@ -248,15 +272,19 @@ pub(crate) struct AccountRename {
 #[serde(deny_unknown_fields)]
 pub(crate) struct AccountList {
     pub company: Company,
+    /// Only list accounts of this type: asset, liability, equity, revenue or expense. Omit for all types.
     #[schemars(with = "Option<Text<AccountType>>")]
     pub account_type: Option<AccountType>,
+    /// Only list accounts whose name contains this text, ignoring case. Omit for all names.
     pub name: Option<String>,
     /// Set true to include debit, credit, and balance totals. Defaults to false.
     #[serde(default)]
     pub with_balances: bool,
+    /// First date of activity counted in balance totals, inclusive, as YYYY-MM-DD, on or before `to`. Ignored unless `with_balances` is true; omit for no start date.
     pub from: Option<Date>,
+    /// Last date of activity counted in balance totals, inclusive, as YYYY-MM-DD. Ignored unless `with_balances` is true; omit for no end date.
     pub to: Option<Date>,
-    /// Currency of balance totals. Required when the company uses multiple currencies.
+    /// ISO 4217 currency of the balance totals. Required when the company uses several currencies.
     #[serde(default, deserialize_with = "deserialize_optional_currency")]
     #[schemars(with = "Option<Text<Currency>>")]
     pub currency: Option<Currency>,
@@ -266,6 +294,7 @@ pub(crate) struct AccountList {
 #[serde(deny_unknown_fields)]
 pub(crate) struct AccountShow {
     pub company: Company,
+    /// Code of the account to show, as listed by `account_list`.
     pub code: Account,
 }
 
@@ -273,36 +302,47 @@ pub(crate) struct AccountShow {
 #[serde(deny_unknown_fields)]
 pub(crate) struct TxnList {
     pub company: Company,
+    /// Only list transactions with an entry on this account code. Omit for all accounts.
     pub account: Option<Account>,
+    /// First transaction date to list, inclusive, as YYYY-MM-DD. Omit for no start date.
     pub from: Option<Date>,
+    /// Last transaction date to list, inclusive, as YYYY-MM-DD. Omit for no end date.
     pub to: Option<Date>,
     pub limit: Option<PageLimit>,
+    /// Transactions to skip before the page starts, for paging with `limit`. Defaults to 0.
     pub offset: Option<PageOffset>,
+    /// Only list transactions whose description contains this text, ignoring case. Omit for no description filter.
     pub description: Option<String>,
-    /// Exclusive minimum entry amount in major units.
+    /// Only match entries with an amount greater than this decimal in major units, such as 100.00. Omit for no lower bound.
     pub amount_gt: Option<Amount>,
-    /// Exclusive maximum entry amount in major units.
+    /// Only match entries with an amount less than this decimal in major units, such as 500.00. Omit for no upper bound.
     pub amount_lt: Option<Amount>,
-    /// Exact entry amount in major units.
+    /// Only match entries with exactly this amount, as a decimal in major units, such as 125.50. Omit for no exact-amount filter.
     pub amount_eq: Option<Amount>,
-    /// Currency code. Required with an amount filter if the company uses multiple currencies.
+    /// ISO 4217 currency of the amount filters. Required with an amount filter when the company uses several currencies.
     #[serde(default, deserialize_with = "deserialize_optional_currency")]
     #[schemars(with = "Option<Text<Currency>>")]
     pub currency: Option<Currency>,
+    /// Only list the transaction posted with exactly this reference, its idempotency key. Omit for no reference filter.
     pub reference: Option<Reference>,
+    /// Only list transactions whose stored metadata contains this text, ignoring case. For an exact key match use `meta`.
     pub metadata: Option<String>,
+    /// Exact metadata filters as an array of `KEY=VALUE` strings on top-level keys, combined with AND, such as `["invoice=INV-1001"]`. Numbers and booleans match by their JSON text. Defaults to none.
     #[serde(default, deserialize_with = "deserialize_structured")]
     pub meta: Vec<String>,
+    /// Only list transactions with an entry carrying exactly this tax category. Omit for no tax filter.
     pub tax_category: Option<String>,
+    /// Only match entries on this side: debit or credit. Omit to match either side.
     #[serde(default)]
     #[schemars(schema_with = "optional_direction_schema")]
     pub direction: Option<DebitOrCredit>,
-    /// Include both the original and reversal in results and counts.
+    /// Set true to include reversed transactions and their reversals in results and counts. Defaults to false.
     #[serde(default)]
     pub include_reversed: bool,
-    /// Match entry filters against lines a recategorization moved away and their offsets.
+    /// Set true to also match entry filters against lines a recategorization moved away and its offsetting lines. Defaults to false.
     #[serde(default)]
     pub include_recategorized: bool,
+    /// Set true to return only the number of matching transactions, not the rows. Defaults to false.
     #[serde(default)]
     pub count: bool,
 }
@@ -311,11 +351,13 @@ pub(crate) struct TxnList {
 #[serde(deny_unknown_fields)]
 pub(crate) struct TxnReverse {
     pub company: Company,
+    /// ID of the posted transaction to reverse, as returned by `txn_post` or listed by `txn_list`.
     pub id: TransactionId,
-    /// YYYY-MM-DD, on or after the original transaction date; defaults to today.
+    /// Date of the reversing transaction as YYYY-MM-DD, on or after the original transaction date. Defaults to today.
     pub date: Option<Date>,
+    /// Description of the reversing transaction. Defaults to "Reversal of #ID: ORIGINAL DESCRIPTION".
     pub description: Option<String>,
-    /// Pass the same explicit reference for safe retries.
+    /// Unique reference for the reversing transaction. Defaults to reversal-of-ID; pass the same explicit value again for a safe retry.
     pub reference: Option<Reference>,
 }
 
@@ -323,10 +365,11 @@ pub(crate) struct TxnReverse {
 #[serde(deny_unknown_fields)]
 pub(crate) struct TxnLink {
     pub company: Company,
-    /// ID of the source transaction, such as a refund or payment.
+    /// ID of the source transaction, such as the refund or payment, as listed by `txn_list`.
     pub source_id: TransactionId,
-    /// ID of the related transaction, such as the charge or invoice.
+    /// ID of the related transaction, such as the original charge or invoice, as listed by `txn_list`.
     pub target_id: TransactionId,
+    /// Purpose of the link: transfer, refund, payment, adjustment, recategorization or related. For payment, `source_id` is the payment and `target_id` the charge it paid.
     pub kind: TxnLinkKind,
 }
 
@@ -334,29 +377,29 @@ pub(crate) struct TxnLink {
 #[serde(deny_unknown_fields)]
 pub(crate) struct TxnRecategorize {
     pub company: Company,
-    /// Source transaction ID. Supply exactly one of id or reference.
+    /// ID of the transaction to correct, as listed by `txn_list`. Supply exactly one of `id` or `reference`.
     pub id: Option<TransactionId>,
-    /// Reference of the original transaction.
+    /// Reference the transaction to correct was posted with. Supply exactly one of `id` or `reference`.
     pub reference: Option<Reference>,
-    /// Active account to receive the selected line. Supply exactly one of `to_account` or `split`.
+    /// Code of the active account that receives the selected line. Supply exactly one of `to_account` or `split`.
     pub to_account: Option<Account>,
-    /// Destination lines that replace the selected line, as an alternative to `to_account`.
-    /// Amounts are on the source line's side; a negative amount posts on the opposite side.
-    /// The amounts must total the source line.
+    /// Destination lines that replace the selected line, as an alternative to `to_account`. Amounts are on the source line's side; a negative amount posts on the opposite side. The amounts must total the source line.
     #[serde(default, deserialize_with = "deserialize_structured")]
     #[schemars(length(min = 2, max = MAX_SPLIT_LINES))]
     pub split: Vec<RecategorizeSplitLine>,
-    /// Source account. If it occurs more than once, provide `entry_id` as well.
+    /// Code of the account the selected line is on now. If the transaction has more than one line on it, also give `entry_id`.
     pub from_account: Option<Account>,
-    /// ID of the original entry to move.
+    /// ID of the original entry to move, as shown by `txn_show`. Needed when `from_account` alone does not pick one line.
     pub entry_id: Option<EntryId>,
-    /// YYYY-MM-DD, on or after the original date, which is the default.
+    /// Posting date of the correction as YYYY-MM-DD, on or after the original transaction date. Defaults to the original date.
     pub date: Option<Date>,
     /// Tax category for the `to_account` line. Defaults to the source line's category.
     pub tax_category: Option<String>,
+    /// Description for the recategorization posting. Omit to let the ledger write one.
     pub description: Option<String>,
-    /// Idempotency reference for the new posting. Use `on_conflict` "skip" for an exact retry.
+    /// Idempotency reference for the new posting, unique within the company. Send it with `on_conflict` skip to retry the same request safely. Omit for none.
     pub posting_reference: Option<Reference>,
+    /// What to do when `posting_reference` is already in use: error (default) refuses the call; skip returns the earlier result if it was this same request.
     pub on_conflict: Option<OnConflictArg>,
 }
 
@@ -364,9 +407,9 @@ pub(crate) struct TxnRecategorize {
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RecategorizeSplitLine {
+    /// Code of the active account that receives this part of the source line.
     pub account: Account,
-    /// Nonzero decimal in major units on the source line's side, for example "100.00".
-    /// A negative amount such as "-2.90" posts on the opposite side.
+    /// Nonzero decimal in major units on the source line's side, for example "100.00". A negative amount such as "-2.90" posts on the opposite side.
     pub amount: Text<SplitAmount>,
     /// Tax category for this line. Defaults to the account's default category.
     pub tax_category: Option<String>,
@@ -378,51 +421,53 @@ pub(crate) struct RecategorizeSplitLine {
 #[serde(deny_unknown_fields)]
 pub(crate) struct TxnBulkRecategorize {
     pub company: Company,
-    /// Source account. Selects the line to move in each matched transaction.
+    /// Code of the source account. It selects the line to move in each matched transaction.
     pub account: Account,
-    /// Active account to receive each matched line.
+    /// Code of the active account that receives each matched line.
     pub to_account: Account,
-    /// First transaction date to match (inclusive).
+    /// First transaction date to match, inclusive, as YYYY-MM-DD. Omit for no start date.
     pub from: Option<Date>,
-    /// Last transaction date to match (inclusive).
+    /// Last transaction date to match, inclusive, as YYYY-MM-DD. Omit for no end date.
     pub to: Option<Date>,
-    /// Case-insensitive substring of the transaction description.
+    /// Only match transactions whose description contains this text, ignoring case. Omit for no description filter.
     pub description: Option<String>,
-    /// Exclusive minimum entry amount in major units.
+    /// Only match entries with an amount greater than this decimal in major units, such as 100.00. Omit for no lower bound.
     pub amount_gt: Option<Amount>,
-    /// Exclusive maximum entry amount in major units.
+    /// Only match entries with an amount less than this decimal in major units, such as 500.00. Omit for no upper bound.
     pub amount_lt: Option<Amount>,
-    /// Exact entry amount in major units.
+    /// Only match entries with exactly this amount, as a decimal in major units, such as 125.50. Omit for no exact-amount filter.
     pub amount_eq: Option<Amount>,
-    /// Currency code. Required with an amount filter if the company uses multiple currencies.
+    /// ISO 4217 currency of the amount filters. Required with an amount filter when the company uses several currencies.
     #[serde(default, deserialize_with = "deserialize_optional_currency")]
     #[schemars(with = "Option<Text<Currency>>")]
     pub currency: Option<Currency>,
-    /// Exact reference of the original transactions to match.
+    /// Only match the transaction posted with exactly this reference. Omit for no reference filter.
     pub reference: Option<Reference>,
-    /// Case-insensitive substring of the transaction metadata.
+    /// Only match transactions whose stored metadata contains this text, ignoring case. For an exact key match use `meta`.
     pub metadata: Option<String>,
-    /// Exact `KEY=VALUE` matches on top-level metadata keys, combined with AND.
+    /// Exact metadata filters as an array of `KEY=VALUE` strings on top-level keys, combined with AND, such as `["invoice=INV-1001"]`. Defaults to none.
     #[serde(default, deserialize_with = "deserialize_structured")]
     pub meta: Vec<String>,
-    /// Exact entry tax category to match.
+    /// Only match entries carrying exactly this tax category. Omit for no tax filter.
     pub tax_category: Option<String>,
+    /// Only match entries on this side: debit or credit. Omit to match either side.
     #[serde(default)]
     #[schemars(schema_with = "optional_direction_schema")]
     pub direction: Option<DebitOrCredit>,
-    /// Validate the batch and return the matched count, totals, a sample and a `selection_token` without writing.
+    /// Set true to validate the batch and return the matched count, totals, a sample and a `selection_token` without writing. Defaults to false.
     #[serde(default)]
     pub dry_run: bool,
-    /// The `selection_token` from a dry run. If the filters now match other lines, nothing is written and `SELECTION_CHANGED` is returned.
+    /// The `selection_token` returned by a dry run of this tool with the same filters. If the filters now match other lines, nothing is written and `SELECTION_CHANGED` is returned.
     pub selection_token: Option<Text<crate::db::audit::bulk::SelectionToken>>,
-    /// YYYY-MM-DD posting date. Defaults to each source transaction's date.
+    /// Posting date of the corrections as YYYY-MM-DD. Defaults to each source transaction's date.
     pub date: Option<Date>,
     /// Tax category for each destination line. Defaults to each source line's category.
     pub to_tax_category: Option<String>,
-    /// Description for each correcting posting.
+    /// Description for each correcting posting. Omit to let the ledger write one.
     pub posting_description: Option<String>,
-    /// Idempotency reference for the batch. Use `on_conflict` "skip" for an exact retry.
+    /// Idempotency reference for the batch, unique within the company. Send it with `on_conflict` skip to retry the same batch safely. Omit for none.
     pub posting_reference: Option<Reference>,
+    /// What to do when `posting_reference` is already in use: error (default) refuses the call; skip returns the recorded result if it was this same batch.
     pub on_conflict: Option<OnConflictArg>,
 }
 
@@ -430,45 +475,46 @@ pub(crate) struct TxnBulkRecategorize {
 #[serde(deny_unknown_fields)]
 pub(crate) struct TxnBulkAssociate {
     pub company: Company,
-    /// Active customer or vendor to link to each matched transaction.
+    /// ID of the active customer or vendor to link to each matched transaction, as returned by `counterparty_create` or listed by `counterparty_list`.
     pub counterparty: crate::db::counterparties::CounterpartyId,
-    /// Replace links to other customers or vendors. By default those transactions are skipped and counted.
+    /// Set true to replace links to other customers or vendors. Defaults to false, which skips and counts those transactions.
     #[serde(default)]
     pub replace_existing: bool,
-    /// Optional entry account that matched transactions must use.
+    /// Only match transactions with an entry on this account code. Omit for all accounts.
     pub account: Option<Account>,
-    /// First transaction date to match (inclusive).
+    /// First transaction date to match, inclusive, as YYYY-MM-DD. Omit for no start date.
     pub from: Option<Date>,
-    /// Last transaction date to match (inclusive).
+    /// Last transaction date to match, inclusive, as YYYY-MM-DD. Omit for no end date.
     pub to: Option<Date>,
-    /// Case-insensitive substring of the transaction description.
+    /// Only match transactions whose description contains this text, ignoring case. Omit for no description filter.
     pub description: Option<String>,
-    /// Exclusive minimum entry amount in major units.
+    /// Only match entries with an amount greater than this decimal in major units, such as 100.00. Omit for no lower bound.
     pub amount_gt: Option<Amount>,
-    /// Exclusive maximum entry amount in major units.
+    /// Only match entries with an amount less than this decimal in major units, such as 500.00. Omit for no upper bound.
     pub amount_lt: Option<Amount>,
-    /// Exact entry amount in major units.
+    /// Only match entries with exactly this amount, as a decimal in major units, such as 125.50. Omit for no exact-amount filter.
     pub amount_eq: Option<Amount>,
-    /// Currency code. Required with an amount filter if the company uses multiple currencies.
+    /// ISO 4217 currency of the amount filters. Required with an amount filter when the company uses several currencies.
     #[serde(default, deserialize_with = "deserialize_optional_currency")]
     #[schemars(with = "Option<Text<Currency>>")]
     pub currency: Option<Currency>,
-    /// Exact reference of the original transactions to match.
+    /// Only match the transaction posted with exactly this reference. Omit for no reference filter.
     pub reference: Option<Reference>,
-    /// Case-insensitive substring of the transaction metadata.
+    /// Only match transactions whose stored metadata contains this text, ignoring case. For an exact key match use `meta`.
     pub metadata: Option<String>,
-    /// Exact `KEY=VALUE` matches on top-level metadata keys, combined with AND.
+    /// Exact metadata filters as an array of `KEY=VALUE` strings on top-level keys, combined with AND, such as `["invoice=INV-1001"]`. Defaults to none.
     #[serde(default, deserialize_with = "deserialize_structured")]
     pub meta: Vec<String>,
-    /// Exact entry tax category to match.
+    /// Only match entries carrying exactly this tax category. Omit for no tax filter.
     pub tax_category: Option<String>,
+    /// Only match entries on this side: debit or credit. Omit to match either side.
     #[serde(default)]
     #[schemars(schema_with = "optional_direction_schema")]
     pub direction: Option<DebitOrCredit>,
-    /// Validate the batch and return the matched count, totals, a sample and a `selection_token` without writing.
+    /// Set true to validate the batch and return the matched count, totals, a sample and a `selection_token` without writing. Defaults to false.
     #[serde(default)]
     pub dry_run: bool,
-    /// The `selection_token` from a dry run. If the filters now match other lines, nothing is written and `SELECTION_CHANGED` is returned.
+    /// The `selection_token` returned by a dry run of this tool with the same filters. If the filters now match other lines, nothing is written and `SELECTION_CHANGED` is returned.
     pub selection_token: Option<Text<crate::db::audit::bulk::SelectionToken>>,
 }
 
@@ -476,49 +522,50 @@ pub(crate) struct TxnBulkAssociate {
 #[serde(deny_unknown_fields)]
 pub(crate) struct TxnBulkAttribute {
     pub company: Company,
-    /// Revenue or expense account. Selects the entry to attribute in each matched transaction.
+    /// Code of the revenue or expense account. It selects the entry to attribute in each matched transaction.
     pub account: Account,
-    /// Project to receive the full amount of each matched entry.
+    /// ID of the project that receives the full amount of each matched entry, as returned by `project_create` or listed by `project_list`.
     pub project: crate::db::projects::ProjectId,
-    /// Replace attributions to other projects. By default those entries are skipped and counted.
+    /// Set true to replace attributions to other projects. Defaults to false, which skips and counts those entries.
     #[serde(default)]
     pub replace_existing: bool,
-    /// First transaction date to match (inclusive).
+    /// First transaction date to match, inclusive, as YYYY-MM-DD. Omit for no start date.
     pub from: Option<Date>,
-    /// Last transaction date to match (inclusive).
+    /// Last transaction date to match, inclusive, as YYYY-MM-DD. Omit for no end date.
     pub to: Option<Date>,
-    /// Case-insensitive substring of the transaction description.
+    /// Only match transactions whose description contains this text, ignoring case. Omit for no description filter.
     pub description: Option<String>,
-    /// Exclusive minimum entry amount in major units.
+    /// Only match entries with an amount greater than this decimal in major units, such as 100.00. Omit for no lower bound.
     pub amount_gt: Option<Amount>,
-    /// Exclusive maximum entry amount in major units.
+    /// Only match entries with an amount less than this decimal in major units, such as 500.00. Omit for no upper bound.
     pub amount_lt: Option<Amount>,
-    /// Exact entry amount in major units.
+    /// Only match entries with exactly this amount, as a decimal in major units, such as 125.50. Omit for no exact-amount filter.
     pub amount_eq: Option<Amount>,
-    /// Currency code. Required with an amount filter if the company uses multiple currencies.
+    /// ISO 4217 currency of the amount filters. Required with an amount filter when the company uses several currencies.
     #[serde(default, deserialize_with = "deserialize_optional_currency")]
     #[schemars(with = "Option<Text<Currency>>")]
     pub currency: Option<Currency>,
-    /// Exact reference of the original transactions to match.
+    /// Only match the transaction posted with exactly this reference. Omit for no reference filter.
     pub reference: Option<Reference>,
-    /// Case-insensitive substring of the transaction metadata.
+    /// Only match transactions whose stored metadata contains this text, ignoring case. For an exact key match use `meta`.
     pub metadata: Option<String>,
-    /// Exact `KEY=VALUE` matches on top-level metadata keys, combined with AND.
+    /// Exact metadata filters as an array of `KEY=VALUE` strings on top-level keys, combined with AND, such as `["invoice=INV-1001"]`. Defaults to none.
     #[serde(default, deserialize_with = "deserialize_structured")]
     pub meta: Vec<String>,
-    /// Exact entry tax category to match.
+    /// Only match entries carrying exactly this tax category. Omit for no tax filter.
     pub tax_category: Option<String>,
+    /// Only match entries on this side: debit or credit. Omit to match either side.
     #[serde(default)]
     #[schemars(schema_with = "optional_direction_schema")]
     pub direction: Option<DebitOrCredit>,
-    /// Validate the batch and return the matched count, totals, a sample and a `selection_token` without writing.
+    /// Set true to validate the batch and return the matched count, totals, a sample and a `selection_token` without writing. Defaults to false.
     #[serde(default)]
     pub dry_run: bool,
-    /// The `selection_token` from a dry run. If the filters now match other lines, nothing is written and `SELECTION_CHANGED` is returned.
+    /// The `selection_token` returned by a dry run of this tool with the same filters. If the filters now match other lines, nothing is written and `SELECTION_CHANGED` is returned.
     pub selection_token: Option<Text<crate::db::audit::bulk::SelectionToken>>,
-    /// YYYY-MM-DD effective date. Defaults to each entry's transaction date.
+    /// Effective date of the attributions as YYYY-MM-DD. Defaults to each entry's transaction date.
     pub date: Option<Date>,
-    /// Whether each split may be billed to the project's customer. Defaults to internal.
+    /// Whether each attributed amount may be invoiced to the project's customer: internal (default) or billable.
     #[serde(default)]
     pub billable: crate::db::projects::BillableState,
 }
@@ -527,21 +574,30 @@ pub(crate) struct TxnBulkAttribute {
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(untagged, deny_unknown_fields)]
 pub(crate) enum HoldTarget {
-    Id { id: TransactionId },
-    Reference { reference: Reference },
+    /// Identify the hold by its transaction ID.
+    Id {
+        /// ID of the pending hold transaction, as returned by `txn_post` when it was posted with status pending or listed by `txn_list`.
+        id: TransactionId,
+    },
+    /// Identify the hold by the reference it was posted with.
+    Reference {
+        /// Reference the pending hold was posted with.
+        reference: Reference,
+    },
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct TxnSettleHold {
     pub company: Company,
+    /// The pending card hold to settle: an object with exactly one of `id` or `reference`.
     #[serde(deserialize_with = "deserialize_structured")]
     pub hold: HoldTarget,
-    /// Actual positive amount in the hold's currency, in decimal major units.
+    /// Actual amount charged, as a positive decimal in major units of the hold's currency, such as 42.17.
     pub amount: Text<SettlementAmount>,
-    /// Date the charge posted (YYYY-MM-DD).
+    /// Date the charge posted, as YYYY-MM-DD.
     pub date: Date,
-    /// Stable reference for the posted charge. Reuse it for an exact retry.
+    /// Stable reference for the posted charge, unique within the company. Reuse it to retry the same settlement exactly.
     pub reference: Reference,
 }
 
@@ -607,12 +663,14 @@ fn deserialize_annotation_keys<'de, D: Deserializer<'de>>(
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(extend("oneOf" = [
-    {"type": "object", "required": ["id"], "properties": {"id": {"type": "integer"}}},
-    {"type": "object", "required": ["reference"], "properties": {"reference": {"type": "string"}}}
+    {"type": "object", "required": ["id"], "properties": {"id": {"type": "integer", "description": "ID of the transaction, as returned by txn_post or listed by txn_list."}}},
+    {"type": "object", "required": ["reference"], "properties": {"reference": {"type": "string", "description": "Reference the transaction was posted with."}}}
 ]))]
 pub(crate) struct TxnMetaSet {
     pub company: Company,
+    /// ID of the transaction to annotate, as returned by `txn_post` or listed by `txn_list`. Supply exactly one of `id` or `reference`.
     pub id: Option<TransactionId>,
+    /// Reference the transaction to annotate was posted with. Supply exactly one of `id` or `reference`.
     pub reference: Option<Reference>,
     #[serde(deserialize_with = "deserialize_annotation_values")]
     #[schemars(schema_with = "annotation_values_schema")]
@@ -622,12 +680,14 @@ pub(crate) struct TxnMetaSet {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(extend("oneOf" = [
-    {"type": "object", "required": ["id"], "properties": {"id": {"type": "integer"}}},
-    {"type": "object", "required": ["reference"], "properties": {"reference": {"type": "string"}}}
+    {"type": "object", "required": ["id"], "properties": {"id": {"type": "integer", "description": "ID of the transaction, as returned by txn_post or listed by txn_list."}}},
+    {"type": "object", "required": ["reference"], "properties": {"reference": {"type": "string", "description": "Reference the transaction was posted with."}}}
 ]))]
 pub(crate) struct TxnMetaUnset {
     pub company: Company,
+    /// ID of the transaction whose annotations are removed, as returned by `txn_post` or listed by `txn_list`. Supply exactly one of `id` or `reference`.
     pub id: Option<TransactionId>,
+    /// Reference the transaction was posted with. Supply exactly one of `id` or `reference`.
     pub reference: Option<Reference>,
     #[serde(deserialize_with = "deserialize_annotation_keys")]
     #[schemars(schema_with = "annotation_keys_schema")]
@@ -638,6 +698,7 @@ pub(crate) struct TxnMetaUnset {
 #[serde(deny_unknown_fields)]
 pub(crate) struct TxnShow {
     pub company: Company,
+    /// ID of the transaction to show, as returned by `txn_post` or listed by `txn_list`.
     pub id: TransactionId,
 }
 
@@ -645,8 +706,11 @@ pub(crate) struct TxnShow {
 #[serde(deny_unknown_fields)]
 pub(crate) struct BudgetList {
     pub company: Company,
+    /// Budget year as a four-digit number, such as 2026.
     pub year: i32,
+    /// Only list budgets for this account code. Omit for every budgeted account.
     pub account: Option<Account>,
+    /// Only list this month, 1 (January) to 12 (December). Omit for every month of the year.
     pub month: Option<Month>,
 }
 
@@ -654,14 +718,21 @@ pub(crate) struct BudgetList {
 #[serde(deny_unknown_fields)]
 pub(crate) struct BudgetSet {
     pub company: Company,
+    /// Code of the account the budget applies to, as listed by `account_list`.
     pub account: Account,
+    /// Budget year as a four-digit number, such as 2026.
     pub year: i32,
+    /// Month to budget, 1 (January) to 12 (December). Required with `amount`; leave it out with `annual`.
     pub month: Option<Month>,
+    /// Budget for the one month as a decimal in major units, such as 1250.50. Requires `month`; supply either this or `annual`.
     pub amount: Option<Amount>,
+    /// Budget for the whole year as a decimal in major units, spread evenly over the twelve months. Supply either this or `month` with `amount`.
     pub annual: Option<Amount>,
+    /// ISO 4217 currency of the budget. Defaults to `BEANKEEPER_CURRENCY` or USD.
     #[serde(default, deserialize_with = "deserialize_optional_currency")]
     #[schemars(with = "Option<Text<Currency>>")]
     pub currency: Option<Currency>,
+    /// Note stored with the budget line. Omit for none.
     pub notes: Option<String>,
 }
 
@@ -669,9 +740,13 @@ pub(crate) struct BudgetSet {
 #[serde(deny_unknown_fields)]
 pub(crate) struct BudgetDelete {
     pub company: Company,
+    /// Code of the account whose budget is deleted.
     pub account: Account,
+    /// Budget year as a four-digit number, such as 2026.
     pub year: i32,
+    /// Month to delete, 1 (January) to 12 (December). Omit to delete every month of the year for the account.
     pub month: Option<Month>,
+    /// ISO 4217 currency of the budget to delete. Defaults to `BEANKEEPER_CURRENCY` or USD.
     #[serde(default, deserialize_with = "deserialize_optional_currency")]
     #[schemars(with = "Option<Text<Currency>>")]
     pub currency: Option<Currency>,
@@ -680,17 +755,20 @@ pub(crate) struct BudgetDelete {
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AuditLog {
-    /// Exact recorded actor label.
+    /// Only list changes recorded under exactly this actor label. Omit for every actor.
     #[schemars(with = "Option<Text<ActorLabel>>")]
     pub actor: Option<ActorFilterArg>,
-    /// Verified agent URI.
+    /// Only list changes made by this verified agent URI, which starts with `agent://`. Omit for every agent.
     pub agent: Option<Text<AgentUri>>,
+    /// Only list changes made in this company. Omit for every company in the ledger.
     pub company: Option<Company>,
+    /// Only list changes to this kind of record. Omit for every kind.
     pub entity: Option<AuditEntityArg>,
+    /// Only list changes with this action. Omit for every action.
     pub action: Option<AuditActionArg>,
-    /// Maximum rows. Pass zero to get only the matching count.
+    /// Maximum rows per page, 0 to 100. Defaults to 50; zero returns only the matching count.
     pub limit: Option<AuditPageLimit>,
-    /// Rows to skip. Use the previous page’s `next_offset` with the same filters.
+    /// Rows to skip: the `next_offset` of the previous page, sent with the same filters. Defaults to 0.
     pub offset: Option<AuditPageOffset>,
 }
 
@@ -698,10 +776,11 @@ pub(crate) struct AuditLog {
 #[serde(deny_unknown_fields)]
 pub(crate) struct AuditReceipts {
     pub company: Company,
-    /// Exclusive cursor saved after consuming an entire range.
+    /// Exclusive cursor: the `through` value saved when the previous read reached a null continuation. Defaults to 0, the beginning.
     pub cursor: Option<AuditCursor>,
-    /// Use instead of cursor when continuing an open range.
+    /// Continuation token returned by the previous page. Send it instead of `cursor` until the response returns a null continuation.
     pub continuation: Option<ReceiptContinuation>,
+    /// Maximum changes per page, 1 to 100. Defaults to 50.
     pub limit: Option<ReceiptPageLimit>,
 }
 
@@ -709,7 +788,7 @@ pub(crate) struct AuditReceipts {
 #[serde(deny_unknown_fields)]
 pub(crate) struct AuditUndo {
     pub company: Company,
-    /// Receipt ID returned by `audit_receipts`.
+    /// Receipt ID of the change to undo, as returned by the tool that made the change or listed by `audit_receipts`.
     pub receipt: ReceiptId,
 }
 
@@ -720,7 +799,7 @@ pub(crate) struct Empty {}
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct LedgerSetupStatementPreview {
-    /// Active setup generation.
+    /// Active setup generation: the positive number returned by `ledger_setup_begin`.
     generation: Generation,
     #[serde(flatten)]
     statement: LedgerStatementSource,
@@ -737,26 +816,25 @@ pub(crate) struct LedgerSetupStatementImport {
 
 #[derive(Deserialize, JsonSchema)]
 struct LedgerStatementSource {
-    /// Stable reference for exact retries.
+    /// Caller-chosen stable reference for this statement request. Reuse it to retry the same request exactly.
     reference: Text<SetupReference>,
-    /// Company slug of the book.
+    /// Slug of the book that receives the statement, as listed by `company_list`.
     company: Company,
-    /// The account represented by this statement.
+    /// Code of the ledger account this statement belongs to, such as the bank or card account.
     bank: Account,
-    /// Contra account used when no categorization rule matches.
+    /// Code of the contra account used for rows that no categorization rule matches.
     suspense: Account,
-    /// Currency of the statement. For OFX it must match the embedded currency.
+    /// ISO 4217 currency of the statement. For OFX it must match the currency embedded in the file.
     #[serde(deserialize_with = "deserialize_currency")]
     #[schemars(with = "Text<Currency>")]
     currency: Currency,
-    /// CSV or OFX. QFX is accepted as OFX.
+    /// Format of the statement: csv or ofx. Send QFX files as ofx.
     format: StatementFormat,
     /// The statement contents. Supply this or `file`, not both.
     content: Option<StatementContent>,
-    /// Instead of `content`, the name of a statement file the owner saved in the
-    /// `imports` folder beside a local ledger. Remote connections accept only `content`.
+    /// Name of a statement file the owner saved in the `imports` folder beside a local ledger, used instead of `content`. Remote connections accept only `content`.
     file: Option<StatementFileName>,
-    /// Optional CSV headers, date format, and amount direction.
+    /// CSV column headers, date format and amount direction: an object. Omit for the defaults (`date`, `description` and `amount` columns, dates as YYYY-MM-DD, positive amounts are inflows).
     #[serde(default, deserialize_with = "deserialize_structured")]
     csv: Option<CsvMapping>,
 }
@@ -874,7 +952,9 @@ impl TryFrom<LedgerSetupStatementImport> for crate::commands::setup::SetupReques
 #[serde(deny_unknown_fields)]
 pub(crate) struct LedgerSetupStatementCommit {
     pub company: Company,
+    /// ID of the previewed statement batch to commit, returned by `ledger_setup_statement_preview`.
     pub batch_id: StatementBatchId,
+    /// SHA-256 digest of the reviewed preview, as 64 lowercase hex characters, returned by `ledger_setup_statement_preview`. It must match the batch being committed.
     pub preview_sha256: Text<Sha256Hex>,
 }
 
@@ -882,41 +962,50 @@ pub(crate) struct LedgerSetupStatementCommit {
 #[serde(deny_unknown_fields)]
 pub(crate) struct LedgerSetupStatementReceipt {
     pub company: Company,
+    /// ID of a committed statement batch, returned by `ledger_setup_statement_preview`.
     pub batch_id: StatementBatchId,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct LedgerSetupBegin {
+    /// Name of the setup agent that will use the credential: 1 to 63 lowercase letters and underscores,
+    /// starting and ending with a letter, such as `llm_setup`. A new agent identity is created under it.
     pub name: String,
+    /// Base64-encoded Ed25519 public key of the setup agent. The credential is issued for this key.
     pub public_key: String,
+    /// Credential lifetime as a number with unit s, m, h or d, such as 15m. At most one hour; defaults to 15m.
     pub ttl: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct LedgerSetupEnd {
+    /// Setup generation to finish or revoke: the positive number returned by `ledger_setup_begin`.
     pub generation: crate::db::audit::setup::Generation,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SetupTarget<G = Option<Generation>> {
-    /// Company slug of the book being set up.
+    /// Slug of the book being set up. For `ledger_setup_book_create` it is the new slug: lowercase letters, digits and hyphens, such as acme-llc.
     pub company: Company,
-    /// Active setup generation when using a setup-session credential. Omit for direct onboarding.
+    /// Active setup generation returned by `ledger_setup_begin`, for a setup-session credential. Where it is optional, omit it for direct onboarding.
     pub generation: G,
-    /// Stable reference to reuse when retrying this request.
+    /// Caller-chosen stable reference for this request. Reuse it to retry the same request exactly.
     pub reference: Text<SetupReference>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SetupSettings {
+    /// What the book is for: personal (the owner's own finances) or business (a separate business entity).
     pub purpose: BookPurpose,
+    /// Base currency of the book as an ISO 4217 code, such as USD.
     #[serde(deserialize_with = "deserialize_currency")]
     #[schemars(with = "Text<Currency>")]
     pub base_currency: Currency,
+    /// First day of the fiscal year as MM-DD, such as 01-01 for a calendar year.
     pub fiscal_year_start: Text<FiscalYearStart>,
 }
 
@@ -933,9 +1022,12 @@ impl From<SetupSettings> for BookSettings {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct LedgerSetupBookCreate {
+    /// The book and request this call applies to: an object with `company`, an optional `generation` and a retry `reference`.
     #[serde(deserialize_with = "deserialize_structured")]
     pub target: SetupTarget,
+    /// Display name of the new book, such as Acme LLC. It must not be blank.
     pub name: CompanyName,
+    /// Profile of the new book: an object with `purpose`, `base_currency` and `fiscal_year_start`.
     #[serde(deserialize_with = "deserialize_structured")]
     pub settings: SetupSettings,
 }
@@ -943,8 +1035,10 @@ pub(crate) struct LedgerSetupBookCreate {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct LedgerSetupBookInitialize {
+    /// The book and request this call applies to: an object with `company`, an optional `generation` and a retry `reference`.
     #[serde(deserialize_with = "deserialize_structured")]
     pub target: SetupTarget,
+    /// First profile of the existing book: an object with `purpose`, `base_currency` and `fiscal_year_start`.
     #[serde(deserialize_with = "deserialize_structured")]
     pub settings: SetupSettings,
 }
@@ -952,10 +1046,12 @@ pub(crate) struct LedgerSetupBookInitialize {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct LedgerSetupBookUpdate {
+    /// The book and request this call applies to: an object with `company`, the active `generation` and a retry `reference`.
     #[serde(deserialize_with = "deserialize_structured")]
     pub target: SetupTarget<Generation>,
-    /// Current profile revision being superseded.
+    /// Positive `revision` number of the book's current profile, as returned in `profile.revision` by `ledger_setup_book_show`. This update replaces that revision.
     pub supersedes: ProfileRevision,
+    /// Replacement profile: an object with `purpose`, `base_currency` and `fiscal_year_start`.
     #[serde(deserialize_with = "deserialize_structured")]
     pub settings: SetupSettings,
 }
@@ -963,33 +1059,42 @@ pub(crate) struct LedgerSetupBookUpdate {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct LedgerSetupChartApply {
+    /// The book and request this call applies to: an object with `company`, an optional `generation` and a retry `reference`.
     #[serde(deserialize_with = "deserialize_structured")]
     pub target: SetupTarget,
+    /// Chart of accounts template to apply: personal-v1 or business-v1.
     pub template: ChartTemplate,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct LedgerSetupAccountAdd {
+    /// The book and request this call applies to: an object with `company`, an optional `generation` and a retry `reference`.
     #[serde(deserialize_with = "deserialize_structured")]
     pub target: SetupTarget,
+    /// Code for the new account: digits, dots and hyphens only, such as 1000. It must be new to the book.
     pub code: Account,
+    /// Display name of the new account, as the owner calls it. It must not be blank.
     pub name: Text<AccountName>,
+    /// Type of the new account: asset, liability, equity, revenue or expense.
     pub account_type: Text<AccountType>,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Line {
+    /// Code of the account this line posts to, as listed by `account_list`.
     pub account: Account,
-    /// Decimal amount in major units, for example "12.34".
+    /// Amount of the line as a decimal in major units of the transaction currency, such as "12.34".
     pub amount: Amount,
+    /// Memo stored on this line. Omit for none.
     pub memo: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct LedgerSetupOpeningPreview {
+    /// Active setup generation: the positive number returned by `ledger_setup_begin`.
     pub generation: Generation,
     #[serde(flatten)]
     pub opening: OpeningInput,
@@ -998,6 +1103,7 @@ pub(crate) struct LedgerSetupOpeningPreview {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct LedgerSetupOpeningPost {
+    /// Caller-chosen stable reference for this opening journal. Reuse it to retry the same request exactly.
     pub reference: Text<SetupReference>,
     #[serde(flatten)]
     pub opening: OpeningInput,
@@ -1006,14 +1112,20 @@ pub(crate) struct LedgerSetupOpeningPost {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct OpeningInput {
+    /// Slug of the book that receives the opening journal, as listed by `company_list`.
     pub company: Company,
+    /// Date of the opening journal as YYYY-MM-DD.
     pub date: Date,
+    /// ISO 4217 currency of every amount in the opening journal.
     #[serde(deserialize_with = "deserialize_currency")]
     #[schemars(with = "Text<Currency>")]
     pub currency: Currency,
+    /// Description of the opening journal. Defaults to "Opening balances".
     pub description: Option<Text<OpeningDescription>>,
+    /// Debit lines of the opening journal, at least one, each with `account`, `amount` and optional `memo`. Debits and credits must total the same.
     #[serde(deserialize_with = "deserialize_structured")]
     pub debits: NonEmpty<Line>,
+    /// Credit lines of the opening journal, at least one, each with `account`, `amount` and optional `memo`. Debits and credits must total the same.
     #[serde(deserialize_with = "deserialize_structured")]
     pub credits: NonEmpty<Line>,
 }
@@ -1021,11 +1133,12 @@ pub(crate) struct OpeningInput {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct LedgerSetupOpeningReserve {
+    /// The opening journal exactly as sent to `ledger_setup_opening_preview`, including its `generation`.
     #[serde(deserialize_with = "deserialize_structured")]
     pub opening: LedgerSetupOpeningPreview,
-    /// Stable reference to reuse for an exact retry.
+    /// Caller-chosen stable reference for the reservation. Reuse it to retry the same request exactly.
     pub reference: Text<SetupReference>,
-    /// Fingerprint returned by the preview.
+    /// SHA-256 fingerprint of the previewed journal, as 64 lowercase hex characters, returned by `ledger_setup_opening_preview`.
     pub fingerprint: Text<Sha256Hex>,
 }
 
@@ -1033,24 +1146,35 @@ pub(crate) struct LedgerSetupOpeningReserve {
 #[serde(deny_unknown_fields)]
 pub(crate) struct TxnPost {
     pub company: Company,
+    /// Description of the transaction, shown in lists and reports.
     pub description: String,
-    /// Use pending for a card authorization. Defaults to posted.
+    /// Entry status: posted (default) for an actual movement, or pending for a card authorization hold to settle later with `txn_settle_hold`.
     #[serde(default)]
     pub status: EntryStatus,
+    /// Free-text memo, or a JSON object written as a string. Text is stored as `{"memo": ...}`; a JSON object is stored unchanged. Omit for none.
     pub metadata: Option<String>,
+    /// ISO 4217 currency of every amount in the transaction. Defaults to `BEANKEEPER_CURRENCY` or USD.
     #[serde(default, deserialize_with = "deserialize_optional_currency")]
     #[schemars(with = "Option<Text<Currency>>")]
     pub currency: Option<Currency>,
+    /// Transaction date as YYYY-MM-DD. Defaults to today.
     pub date: Option<Date>,
+    /// ID of the matching transaction in another company, for intercompany linking, as returned by `txn_post` or `txn_list` there. Omit for an ordinary posting.
     pub correlate: Option<PartnerTransactionId>,
+    /// Idempotency key, unique within the company, such as INV-1001. A repeat is refused or skipped according to `on_conflict`. It must not start with `txn:` in any letter case.
     pub reference: Option<Reference>,
+    /// What to do when `reference` already exists: error (default) refuses the call; skip posts nothing and returns the existing transaction ID.
     pub on_conflict: Option<OnConflictArg>,
+    /// Tax categories for specific lines, as an array of `account_code=category` strings. Lines not named take the account's default tax category. Defaults to none.
     #[serde(default, deserialize_with = "deserialize_structured")]
     pub tax: Vec<String>,
+    /// Debit lines, at least one, each with `account`, `amount` in major units and optional `memo`. Total debits must equal total credits.
     #[serde(deserialize_with = "deserialize_structured")]
     pub debits: NonEmpty<Line>,
+    /// Credit lines, at least one, each with `account`, `amount` in major units and optional `memo`. Total credits must equal total debits.
     #[serde(deserialize_with = "deserialize_structured")]
     pub credits: NonEmpty<Line>,
+    /// Top-level metadata keys as an object of string values, such as `{"invoice": "INV-1001"}`, merged with `metadata`. Set `applies_to` to a charge's reference or `txn:<id>` to link a payment; `correlate` is reserved.
     #[serde(default, deserialize_with = "deserialize_structured")]
     pub meta: BTreeMap<String, String>,
 }
@@ -1059,17 +1183,17 @@ pub(crate) struct TxnPost {
 #[serde(deny_unknown_fields)]
 pub(crate) struct TxnImport {
     pub company: Company,
-    /// Balanced journals in the same format as the CLI JSON import.
+    /// Balanced journals to post, 1 to 500, each an object with `date`, `description`, `entries` and optional `reference`, `currency` and `metadata`.
     #[serde(deserialize_with = "deserialize_structured")]
     #[schemars(length(min = 1, max = MAX_JOURNAL_BATCH))]
     pub transactions: Vec<InputTransaction>,
-    /// Default currency for journals without a currency. Defaults to `BEANKEEPER_CURRENCY` or USD.
+    /// ISO 4217 currency for journals that name none. Defaults to `BEANKEEPER_CURRENCY` or USD.
     #[serde(default, deserialize_with = "deserialize_optional_currency")]
     #[schemars(with = "Option<Text<Currency>>")]
     pub currency: Option<Currency>,
-    /// Skip duplicate references (default) or reject the whole batch.
+    /// What to do with a journal whose reference already exists: skip (default) leaves it out; error rejects the whole batch.
     pub on_conflict: Option<OnConflictArg>,
-    /// Run the posting checks and roll back all mutations.
+    /// Set true to run the posting checks and then roll back every change. Defaults to false.
     #[serde(default)]
     pub dry_run: bool,
 }
@@ -1078,6 +1202,7 @@ pub(crate) struct TxnImport {
 #[serde(deny_unknown_fields)]
 pub(crate) struct TxnProposals {
     pub company: Company,
+    /// Set true to also list approved, rejected and withdrawn proposals. Defaults to false, which lists pending proposals only.
     #[serde(default)]
     pub include_rejected: bool,
 }
@@ -1086,6 +1211,7 @@ pub(crate) struct TxnProposals {
 #[serde(deny_unknown_fields)]
 pub(crate) struct TxnApprove {
     pub company: Company,
+    /// ID of the pending proposal to approve, as returned when it was proposed or listed by `txn_proposals`.
     pub id: Text<ProposalId>,
 }
 
@@ -1093,7 +1219,9 @@ pub(crate) struct TxnApprove {
 #[serde(deny_unknown_fields)]
 pub(crate) struct TxnReject {
     pub company: Company,
+    /// ID of the pending proposal to reject or withdraw, as returned when it was proposed or listed by `txn_proposals`.
     pub id: Text<ProposalId>,
+    /// Explanation recorded with the rejection. Omit for none.
     pub reason: Option<String>,
 }
 
@@ -1105,31 +1233,48 @@ pub(crate) enum TxnClear {
     /// Select a single entry by transaction and entry IDs.
     Entry {
         company: Company,
+        /// ID of the transaction that contains the entry, as listed by `txn_list`.
         transaction_id: TransactionId,
+        /// ID of the entry (one debit or credit line) to clear, as shown by `txn_show`.
         entry: EntryId,
+        /// Amount to clear as a decimal in major units: a minus sign for a withdrawal (credit), a plus sign for a deposit (debit). Omit to clear the remaining amount.
         amount: Option<Text<StatementAmount>>,
+        /// Cleared date, or reconciled date with status reconciled, as YYYY-MM-DD. Defaults to today; it cannot be before the transaction date.
         date: Option<Date>,
+        /// Statement identifier stored on the clearing, such as 2026-01. With the entry it forms the idempotency key for retries. Omit for none.
         statement: Option<String>,
+        /// Clearing state to set: cleared (default), reconciled or uncleared. An amount cannot be sent with uncleared. `uncleared` deletes the entry's clearings, or only those carrying `statement` when it is given; clearings of a completed statement are refused until `audit_undo` reverses its receipt.
         status: Option<ClearanceArg>,
     },
     /// Select the entry on an account by transaction reference.
     Reference {
         company: Company,
+        /// Reference of the transaction that contains the entry.
         reference: Reference,
+        /// Account code that picks the entry within the referenced transaction.
         account: Account,
+        /// Amount to clear as a decimal in major units: a minus sign for a withdrawal (credit), a plus sign for a deposit (debit). Omit to clear the remaining amount.
         amount: Option<Text<StatementAmount>>,
+        /// Cleared date, or reconciled date with status reconciled, as YYYY-MM-DD. Defaults to today; it cannot be before the transaction date.
         date: Option<Date>,
+        /// Statement identifier stored on the clearing, such as 2026-01. With the entry it forms the idempotency key for retries. Omit for none.
         statement: Option<String>,
+        /// Clearing state to set: cleared (default), reconciled or uncleared. `uncleared` deletes the entry's clearings, or only those carrying `statement` when it is given; clearings of a completed statement are refused until `audit_undo` reverses its receipt.
         status: Option<ClearanceArg>,
     },
     /// Apply in-memory statement lines to the selected account.
     Batch {
         company: Company,
+        /// Account code whose entries the batch lines clear.
         account: Account,
+        /// Statement lines to apply atomically, at least one, each with a transaction `reference` and an optional `amount`.
         #[serde(deserialize_with = "deserialize_structured")]
         batch: NonEmpty<BatchLine>,
+        /// Cleared date, or reconciled date with status reconciled, as YYYY-MM-DD. Defaults to today; it cannot be before any transaction date.
         date: Option<Date>,
+        /// Statement identifier stored on each clearing, such as 2026-01. With the entry it forms the idempotency key for retries. Omit for none.
         statement: Option<String>,
+        /// Clearing state to set: cleared (default), reconciled or uncleared. Line amounts cannot be sent with uncleared. `uncleared` deletes the entry's clearings, or only those carrying `statement` when it is given; clearings of a completed statement are refused until `audit_undo` reverses its receipt.
         status: Option<ClearanceArg>,
     },
 }
@@ -1180,7 +1325,9 @@ impl<'de> Deserialize<'de> for ClearInput {
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct BatchLine {
+    /// Reference of the transaction whose entry on the account is cleared.
     pub reference: Reference,
+    /// Amount to clear as a decimal in major units: a minus sign for a withdrawal (credit), a plus sign for a deposit (debit). Omit to clear the remaining amount.
     pub amount: Option<Text<StatementAmount>>,
 }
 
@@ -1188,10 +1335,10 @@ pub(crate) struct BatchLine {
 #[schemars(extend("unevaluatedProperties" = false))]
 pub(crate) struct Report {
     pub company: Company,
-    /// Request versioned chart data with exact major-unit decimal strings.
+    /// Set true to also return versioned chart data with exact decimal strings in major units. Defaults to false.
     #[serde(default)]
     pub chart: bool,
-    /// Return every chart category/series; requires chart.
+    /// Set true to return every chart category and series. Requires `chart`. Defaults to false.
     #[serde(default)]
     pub chart_all: bool,
     #[serde(flatten)]
@@ -1201,37 +1348,57 @@ pub(crate) struct Report {
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub(crate) enum ReportOptions {
+    /// Track spending by category or cumulative net worth across months, quarters or years.
     Trend(TrendInput),
+    /// List the debit and credit totals of every account.
     TrialBalance(TrialBalanceInput),
+    /// Show the balance of a single account.
     Balance(BalanceInput),
+    /// Report revenue, expenses and net income on an accrual or cash basis.
     IncomeStatement(IncomeStatementInput),
+    /// Report assets, liabilities and equity as of a date.
     BalanceSheet(BalanceSheetInput),
+    /// Summarise Schedule C tags, including unmapped and untagged activity.
     ScheduleC(TaxPeriodInput),
+    /// Summarise vendor payments from payee metadata against a threshold; it is not a filed form.
     #[serde(rename = "1099", alias = "1099-nec")]
     Vendor1099(Vendor1099Input),
+    /// Summarise entries grouped by tax category.
     TaxSummary(TaxPeriodInput),
+    /// List account entries with running balances, as a general ledger or account statement.
     Ledger(LedgerInput),
+    /// Compare budgeted amounts with actual spending and revenue.
     BudgetVariance(BudgetVarianceInput),
+    /// Age open receivables or payables on asset or liability accounts into day buckets.
     Aging(AgingInput),
+    /// Reconcile an account's bank balance or its receivable and payable statement settlements.
     Reconciliation(ReconciliationInput),
+    /// Generate a cash flow statement by the direct method.
     CashFlow(CashFlowInput),
+    /// Forecast cash from posted activity and dated obligations.
     CashForecast(CashForecastInput),
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CashForecastInput {
+    /// Date of the opening cash balance, as YYYY-MM-DD.
     pub as_of: Date,
+    /// Last date included in the forecast, as YYYY-MM-DD.
     pub through: Date,
+    /// Width of each forecast period: weekly (default) or monthly.
     pub cadence: Option<crate::commands::report_forecast::ForecastCadenceArg>,
+    /// ISO 4217 currency of the report. Inferred when the company uses one currency; required when it uses several.
     #[serde(default, deserialize_with = "deserialize_optional_currency")]
     #[schemars(with = "Option<Text<Currency>>")]
     pub currency: Option<Currency>,
+    /// Cash account codes to forecast. Defaults to the accounts classified as cash or cash equivalent.
     #[serde(default)]
     pub cash_account: Vec<Account>,
+    /// Scenario adjustments as strings such as `posted:123=move:2026-12-15`. Defaults to none.
     #[serde(default)]
     pub adjust: Vec<String>,
-    /// Confirmed scheduled:TEMPLATE:DATE=open-item:DOCUMENT source links.
+    /// Confirmed source links as strings of the form `scheduled:TEMPLATE:DATE=open-item:DOCUMENT`: the `scheduled_source_id` and `document_source_id` of a `possible_overlaps` row from an earlier cash forecast, joined by `=`. Each linked occurrence is counted once. Defaults to none.
     #[serde(default)]
     pub link_sources: Vec<crate::commands::report_forecast::ForecastLink>,
 }
@@ -1239,14 +1406,21 @@ pub(crate) struct CashForecastInput {
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct TrendInput {
+    /// Quantity to track: spending or net-worth.
     pub metric: TrendMetricArg,
+    /// First date included, as YYYY-MM-DD. Omit for no start date.
     pub from: Option<Date>,
+    /// Last date included, as YYYY-MM-DD. Defaults to today.
     pub to: Option<Date>,
+    /// Width of each trend column: month (default), quarter or year.
     pub period: Option<PeriodArg>,
+    /// ISO 4217 currency of the report. Inferred when the company uses one currency; required when it uses several.
     #[serde(default, deserialize_with = "deserialize_optional_currency")]
     #[schemars(with = "Option<Text<Currency>>")]
     pub currency: Option<Currency>,
+    /// Comparison period: previous, year-ago, or an inclusive range written YYYY-MM-DD..YYYY-MM-DD. Omit for no comparison.
     pub compare: Option<Comparison>,
+    /// Code of one account whose change against the comparison is explained with its transactions and payees. Requires `compare`.
     pub explain_change: Option<Account>,
 }
 
@@ -1267,17 +1441,23 @@ fn report_end_date_alias(schema: &mut Schema) {
 #[serde(deny_unknown_fields)]
 #[schemars(transform = report_end_date_alias)]
 pub(crate) struct TrialBalanceInput {
+    /// First date included, as YYYY-MM-DD. Omit for no start date.
     pub from: Option<Date>,
-    /// Inclusive end date. Supply either `to` or `as_of`.
+    /// Inclusive end date as YYYY-MM-DD. Supply either `to` or `as_of`; defaults to today.
     #[serde(alias = "as_of")]
     pub to: Option<Date>,
+    /// Only include accounts of this type: asset, liability, equity, revenue or expense. Omit for all types.
     #[schemars(with = "Option<Text<AccountType>>")]
     pub account_type: Option<AccountType>,
+    /// ISO 4217 currency of the report. Inferred when the company uses one currency; required when it uses several.
     #[serde(default, deserialize_with = "deserialize_optional_currency")]
     #[schemars(with = "Option<Text<Currency>>")]
     pub currency: Option<Currency>,
+    /// Show one column per month, quarter or year, plus a Total column. Cannot be combined with `compare`. Omit for a single column.
     pub period: Option<PeriodArg>,
+    /// Comparison period: previous, year-ago, or an inclusive range written YYYY-MM-DD..YYYY-MM-DD. Cannot be combined with `period`. Omit for no comparison.
     pub compare: Option<Comparison>,
+    /// Code of one account whose change against the comparison is explained with its transactions and payees. Requires `compare`.
     pub explain_change: Option<Account>,
 }
 
@@ -1285,32 +1465,46 @@ pub(crate) struct TrialBalanceInput {
 #[serde(deny_unknown_fields)]
 #[schemars(transform = report_end_date_alias)]
 pub(crate) struct BalanceInput {
+    /// Code of the account whose balance is reported, as listed by `account_list`.
     pub account: Account,
+    /// First date included, as YYYY-MM-DD. Omit for no start date.
     pub from: Option<Date>,
-    /// Inclusive end date. Supply either `to` or `as_of`.
+    /// Inclusive end date as YYYY-MM-DD. Supply either `to` or `as_of`; defaults to today.
     #[serde(alias = "as_of")]
     pub to: Option<Date>,
+    /// ISO 4217 currency of the report. Inferred when the company uses one currency; required when it uses several.
     #[serde(default, deserialize_with = "deserialize_optional_currency")]
     #[schemars(with = "Option<Text<Currency>>")]
     pub currency: Option<Currency>,
+    /// Comparison period: previous, year-ago, or an inclusive range written YYYY-MM-DD..YYYY-MM-DD. Omit for no comparison.
     pub compare: Option<Comparison>,
+    /// Code of one account whose change against the comparison is explained with its transactions and payees. Requires `compare`.
     pub explain_change: Option<Account>,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct IncomeStatementInput {
+    /// First date included, as YYYY-MM-DD. Omit for no start date.
     pub from: Option<Date>,
+    /// Last date included, as YYYY-MM-DD. Defaults to today.
     pub to: Option<Date>,
+    /// ISO 4217 currency of the report. Inferred when the company uses one currency; required when it uses several.
     #[serde(default, deserialize_with = "deserialize_optional_currency")]
     #[schemars(with = "Option<Text<Currency>>")]
     pub currency: Option<Currency>,
+    /// Show one column per month, quarter or year, plus a Total column. Cannot be combined with `compare`. Omit for a single column.
     pub period: Option<PeriodArg>,
+    /// Comparison period: previous, year-ago, or an inclusive range written YYYY-MM-DD..YYYY-MM-DD. Cannot be combined with `period`. Omit for no comparison.
     pub compare: Option<Comparison>,
+    /// Code of one account whose change against the comparison is explained with its transactions and payees. Requires `compare`.
     pub explain_change: Option<Account>,
+    /// Recognition basis: accrual (default) uses each journal's posting date; cash recognizes supported receipts and disbursements.
     pub basis: Option<crate::commands::report_cash_basis::AccountingBasis>,
+    /// Cash basis only: set true to show coverage gaps instead of failing. Defaults to false.
     #[serde(default)]
     pub allow_incomplete: bool,
+    /// Cash basis only: codes of credit-card liability accounts whose charges are recognized when charged. Defaults to none.
     #[serde(default)]
     pub card_accounts: Vec<Account>,
 }
@@ -1319,21 +1513,27 @@ pub(crate) struct IncomeStatementInput {
 #[serde(deny_unknown_fields)]
 #[schemars(transform = report_end_date_alias)]
 pub(crate) struct BalanceSheetInput {
-    /// Inclusive end date. Supply either `to` or `as_of`.
+    /// Inclusive end date as YYYY-MM-DD. Supply either `to` or `as_of`; defaults to today.
     #[serde(alias = "as_of")]
     pub to: Option<Date>,
+    /// ISO 4217 currency of the report. Inferred when the company uses one currency; required when it uses several.
     #[serde(default, deserialize_with = "deserialize_optional_currency")]
     #[schemars(with = "Option<Text<Currency>>")]
     pub currency: Option<Currency>,
+    /// Comparison period: previous, year-ago, or an inclusive range written YYYY-MM-DD..YYYY-MM-DD. Omit for no comparison.
     pub compare: Option<Comparison>,
+    /// Code of one account whose change against the comparison is explained with its transactions and payees. Requires `compare`.
     pub explain_change: Option<Account>,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct TaxPeriodInput {
+    /// First date included, as YYYY-MM-DD. Omit for no start date.
     pub from: Option<Date>,
+    /// Last date included, as YYYY-MM-DD. Defaults to today.
     pub to: Option<Date>,
+    /// ISO 4217 currency of the report. Inferred when the company uses one currency; required when it uses several.
     #[serde(default, deserialize_with = "deserialize_optional_currency")]
     #[schemars(with = "Option<Text<Currency>>")]
     pub currency: Option<Currency>,
@@ -1342,25 +1542,33 @@ pub(crate) struct TaxPeriodInput {
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Vendor1099Input {
+    /// First payment date included, as YYYY-MM-DD. Omit for no start date.
     pub from: Option<Date>,
+    /// Last payment date included, as YYYY-MM-DD. Defaults to today.
     pub to: Option<Date>,
+    /// ISO 4217 currency of the report. Inferred when the company uses one currency; required when it uses several.
     #[serde(default, deserialize_with = "deserialize_optional_currency")]
     #[schemars(with = "Option<Text<Currency>>")]
     pub currency: Option<Currency>,
-    /// Nonnegative decimal in major currency units; defaults to "600".
+    /// Reporting threshold as a nonnegative decimal in major units. Defaults to 600.
     pub threshold: Option<Amount>,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct LedgerInput {
+    /// Codes of the accounts to include. Defaults to every account with activity.
     #[serde(default, deserialize_with = "deserialize_structured")]
     pub account: Vec<Account>,
+    /// First date included, as YYYY-MM-DD; the opening balance is as of the day before. Omit for no start date.
     pub from: Option<Date>,
+    /// Last date included, as YYYY-MM-DD. Defaults to today.
     pub to: Option<Date>,
+    /// ISO 4217 currency of the report. Defaults to the company's only transaction currency; required when it uses several.
     #[serde(default, deserialize_with = "deserialize_optional_currency")]
     #[schemars(with = "Option<Text<Currency>>")]
     pub currency: Option<Currency>,
+    /// Only include transactions that match every `KEY=VALUE` metadata filter in this array. Defaults to none.
     #[serde(default, deserialize_with = "deserialize_structured")]
     pub filter_metadata: Vec<String>,
 }
@@ -1368,15 +1576,22 @@ pub(crate) struct LedgerInput {
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct BudgetVarianceInput {
+    /// Budget year as a four-digit number, such as 2026.
     pub year: i32,
+    /// Single month to report, 1 (January) to 12 (December). Cannot be combined with `from` or `to`. Omit to use the `from` and `to` range.
     pub month: Option<Month>,
+    /// First month of the range, 1 to 12, inclusive. Defaults to 1.
     pub from: Option<Month>,
+    /// Last month of the range, 1 to 12, inclusive. Defaults to 12.
     pub to: Option<Month>,
+    /// Only include accounts of this type: asset, liability, equity, revenue or expense. Omit for all types.
     #[schemars(with = "Option<Text<AccountType>>")]
     pub account_type: Option<AccountType>,
+    /// ISO 4217 currency of the budgets and actuals. Defaults to `BEANKEEPER_CURRENCY` or USD.
     #[serde(default, deserialize_with = "deserialize_optional_currency")]
     #[schemars(with = "Option<Text<Currency>>")]
     pub currency: Option<Currency>,
+    /// Set true to also list accounts with actuals but no budget. Defaults to false.
     #[serde(default)]
     pub include_unbudgeted: bool,
 }
@@ -1384,32 +1599,36 @@ pub(crate) struct BudgetVarianceInput {
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AgingInput {
+    /// Codes of the accounts to age, at least one: asset accounts for receivables or liability accounts for payables.
     #[serde(deserialize_with = "deserialize_structured")]
     pub account: NonEmpty<Account>,
+    /// Set true to also age sub-accounts, whose codes start with the account's code minus its trailing zeros. Defaults to false.
     #[serde(default)]
     pub include_children: bool,
+    /// Date the aging is measured at, inclusive, as YYYY-MM-DD. Defaults to today.
     pub as_of: Option<Date>,
+    /// Ascending, comma-separated upper bounds of the aging buckets in days, such as 30,60,90. Omit for the default buckets.
     pub buckets: Option<String>,
+    /// Metadata key to group open items by. Items without the key are grouped as (unassigned). Omit for no metadata grouping.
     pub group_by_metadata: Option<String>,
+    /// Set true to group by linked counterparty records, falling back to the legacy metadata key. Defaults to false.
     #[serde(default)]
     pub group_by_counterparty: crate::db::counterparties::CounterpartyGrouping,
+    /// ISO 4217 currency of the report. Defaults to the company's single transaction currency; required when it uses several.
     #[serde(default, deserialize_with = "deserialize_optional_currency")]
     #[schemars(with = "Option<Text<Currency>>")]
     pub currency: Option<Currency>,
-    /// How payments meet charges. `specific` (default) applies document
-    /// allocations exactly, then a linked payment (a `payment` transaction
-    /// link, else `link_key` metadata) to its charge, and the rest
-    /// oldest-first; `fifo` ignores allocations and links.
+    /// How payments meet charges. `specific` (default) applies document allocations exactly, then a linked payment (a `payment` transaction link, else `link_key` metadata) to its charge, and the rest oldest-first; `fifo` ignores allocations and links.
     pub method: Option<AgingMethodArg>,
-    /// Payment metadata key pointing at the charge it paid; defaults to
-    /// `applies_to`. Values: the charge's reference (`"#122"` is a reference),
-    /// `"txn:<id>"` or a JSON integer for a transaction ID, or an array of
-    /// these. A digits-only string is an ID only if no reference matches.
+    /// Payment metadata key pointing at the charge it paid; defaults to `applies_to`. Values: the charge's reference (`"#122"` is a reference), `"txn:<id>"` or a JSON integer for a transaction ID, or an array of these. A digits-only string is an ID only if no reference matches.
     pub link_key: Option<String>,
+    /// Set true to include item-level detail in the result. Defaults to false.
     #[serde(default)]
     pub detail: bool,
+    /// Set true to form groups across all the listed accounts instead of within each account. Defaults to false.
     #[serde(default)]
     pub group_across_accounts: bool,
+    /// Only age transactions that match every `KEY=VALUE` metadata filter in this array. Defaults to none.
     #[serde(default, deserialize_with = "deserialize_structured")]
     pub filter_metadata: Vec<String>,
 }
@@ -1418,21 +1637,25 @@ pub(crate) struct AgingInput {
 #[serde(deny_unknown_fields)]
 #[schemars(transform = report_end_date_alias)]
 pub(crate) struct ReconciliationInput {
-    /// Bank balances (default) or statement-scoped AR/AP settlements.
+    /// Reconciliation mode: bank (default) compares balances; settlement checks statement-scoped receivable and payable settlements.
     pub mode: Option<ReconciliationModeArg>,
-    /// Settlement mode: payment metadata key pointing at the charge it paid;
-    /// defaults to `applies_to`. Values: the charge's reference or
-    /// `"txn:<id>"`, or an array of these.
+    /// Settlement mode: payment metadata key pointing at the charge it paid; defaults to `applies_to`. Values: the charge's reference or `"txn:<id>"`, or an array of these.
     pub link_key: Option<String>,
+    /// Code of the account to reconcile, as listed by `account_list`.
     pub account: Account,
-    /// Inclusive end date. Supply either `to` or `as_of`.
+    /// Inclusive end date as YYYY-MM-DD. Supply either `to` or `as_of`; defaults to today.
     #[serde(alias = "as_of")]
     pub to: Option<Date>,
+    /// Balance to reconcile against, as a decimal in major units: the bank's ending balance or, in settlement mode, the net payments against expected charges. Omit to report without one.
     pub statement_balance: Option<Amount>,
+    /// Only count clearings made for this statement identifier, as stored by `txn_clear`. Omit to count every clearing.
     pub statement: Option<String>,
+    /// Only include transactions that match every `KEY=VALUE` metadata filter in this array. Defaults to none.
     #[serde(default, deserialize_with = "deserialize_structured")]
     pub filter_metadata: Vec<String>,
+    /// Metadata key to group results by. Omit for no grouping.
     pub group_by_metadata: Option<String>,
+    /// ISO 4217 currency of the report. Defaults to the company's single transaction currency; required when it uses several.
     #[serde(default, deserialize_with = "deserialize_optional_currency")]
     #[schemars(with = "Option<Text<Currency>>")]
     pub currency: Option<Currency>,
@@ -1441,14 +1664,20 @@ pub(crate) struct ReconciliationInput {
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CashFlowInput {
+    /// First date included, as YYYY-MM-DD. Omit for no start date.
     pub from: Option<Date>,
+    /// Last date included, as YYYY-MM-DD. Defaults to today.
     pub to: Option<Date>,
+    /// Codes of the cash accounts to include. Defaults to the accounts classified as cash or cash equivalent.
     #[serde(default, deserialize_with = "deserialize_structured")]
     pub cash_account: Vec<Account>,
+    /// ISO 4217 currency of the report. Inferred when the company uses one currency; required when it uses several.
     #[serde(default, deserialize_with = "deserialize_optional_currency")]
     #[schemars(with = "Option<Text<Currency>>")]
     pub currency: Option<Currency>,
+    /// Comparison period: previous, year-ago, or an inclusive range written YYYY-MM-DD..YYYY-MM-DD. Omit for no comparison.
     pub compare: Option<Comparison>,
+    /// Code of one account whose change against the comparison is explained with its transactions and payees. Requires `compare`.
     pub explain_change: Option<Account>,
 }
 
@@ -1470,29 +1699,29 @@ pub(crate) struct CompanyScope {
 /// Conditions and actions shared by rule creation and amendment.
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub(crate) struct RuleTermsInput {
-    /// Condition: case-insensitive literal substring of the description.
+    /// Condition: text the description must contain, matched literally and ignoring case. Omit for no description condition.
     pub contains: Option<Text<DescriptionPattern>>,
-    /// Condition: inflow when money arrived in the bank account, outflow when it left.
+    /// Condition: inflow when money arrived in the bank account, outflow when it left. Omit to match both.
     pub direction: Option<crate::db::rules::Flow>,
-    /// Condition: exact line amount in major units.
+    /// Condition: exact line amount as a decimal in major units. Omit for no exact-amount condition.
     pub amount_eq: Option<Amount>,
-    /// Condition: line amount greater than this, in major units.
+    /// Condition: line amount greater than this decimal in major units. Omit for no lower bound.
     pub amount_gt: Option<Amount>,
-    /// Condition: line amount less than this, in major units.
+    /// Condition: line amount less than this decimal in major units. Omit for no upper bound.
     pub amount_lt: Option<Amount>,
-    /// Currency of the amount condition. Defaults to the book's currency.
+    /// ISO 4217 currency of the amount conditions. Defaults to the book's currency.
     #[serde(default, deserialize_with = "deserialize_optional_currency")]
     #[schemars(with = "Option<Text<Currency>>")]
     pub currency: Option<Currency>,
-    /// Condition: the line is from or to this counterparty. A linked counterparty
-    /// decides; otherwise the party's name must appear in the description.
+    /// Condition: ID of the counterparty the line is from or to, as listed by `counterparty_list`. A linked counterparty decides; otherwise the party's name must appear in the description.
     pub counterparty: Option<crate::db::counterparties::CounterpartyId>,
-    /// Account that receives each categorized line.
+    /// Code of the account that receives each categorized line.
     pub account: Account,
-    /// Action: link each categorized transaction to this counterparty.
+    /// Action: ID of the counterparty to link each categorized transaction to, as listed by `counterparty_list`. Omit for no link.
     pub set_counterparty: Option<crate::db::counterparties::CounterpartyId>,
-    /// Action: attribute each categorized line to this project.
+    /// Action: ID of the project to attribute each categorized line to, as listed by `project_list`. Omit for no attribution.
     pub set_project: Option<crate::db::projects::ProjectId>,
+    /// Precedence among matching rules as an integer; the highest value wins. Omit for the default priority.
     pub priority: Option<RulePriority>,
 }
 
@@ -1525,6 +1754,7 @@ pub(crate) struct RuleCreate {
 #[serde(deny_unknown_fields)]
 pub(crate) struct RuleAmend {
     pub company: Company,
+    /// ID of the active rule to supersede, as returned by `rule_create` or listed by `rule_list`.
     pub id: Text<RuleId>,
     #[serde(flatten)]
     pub terms: RuleTermsInput,
@@ -1534,16 +1764,17 @@ pub(crate) struct RuleAmend {
 #[serde(deny_unknown_fields)]
 pub(crate) struct RuleMatch {
     pub company: Company,
+    /// Description text of the candidate bank line to test against the rules.
     pub description: String,
-    /// Inflow when money arrived in the bank account, outflow when it left.
+    /// Direction of the candidate line: inflow when money arrived in the bank account, outflow when it left. Omit if unknown.
     pub direction: Option<crate::db::rules::Flow>,
-    /// Positive line amount in major units.
+    /// Amount of the candidate line as a positive decimal in major units. Omit if unknown.
     pub amount: Option<Amount>,
-    /// Currency of the amount. Defaults to the book's currency.
+    /// ISO 4217 currency of `amount`. Defaults to the book's currency.
     #[serde(default, deserialize_with = "deserialize_optional_currency")]
     #[schemars(with = "Option<Text<Currency>>")]
     pub currency: Option<Currency>,
-    /// Counterparty already linked to the line, if any.
+    /// ID of the counterparty already linked to the candidate line, as listed by `counterparty_list`. Omit when none is linked.
     pub counterparty: Option<crate::db::counterparties::CounterpartyId>,
 }
 
@@ -1566,21 +1797,22 @@ impl From<RuleMatch> for crate::commands::rule::RuleRequest {
 #[serde(deny_unknown_fields)]
 pub(crate) struct RuleApply {
     pub company: Company,
-    /// Account holding the lines to categorize, usually suspense.
+    /// Code of the account holding the lines to categorize, usually the suspense account.
     pub account: Account,
-    /// First transaction date to match (inclusive).
+    /// First transaction date to match, inclusive, as YYYY-MM-DD. Omit for no start date.
     pub from: Option<Date>,
-    /// Last transaction date to match (inclusive).
+    /// Last transaction date to match, inclusive, as YYYY-MM-DD. Omit for no end date.
     pub to: Option<Date>,
-    /// Apply only this rule. Defaults to every active rule in priority order.
+    /// ID of the only rule to apply, as listed by `rule_list`. Defaults to every active rule in priority order.
     pub rule: Option<Text<RuleId>>,
-    /// Validate the batch and return the matched count, totals and a sample without writing.
+    /// Set true to validate the batch and return the matched count, totals, a sample and a `selection_token` without writing. Defaults to false.
     #[serde(default)]
     pub dry_run: bool,
-    /// Idempotency reference for the batch. Use `on_conflict` "skip" for an exact retry.
+    /// Idempotency reference for the batch, unique within the company. Send it with `on_conflict` skip to retry the same batch safely. Omit for none.
     pub posting_reference: Option<Reference>,
+    /// What to do when `posting_reference` is already in use: error (default) refuses the call; skip returns the recorded result if it was this same batch.
     pub on_conflict: Option<OnConflictArg>,
-    /// The `selection_token` from a dry run. If a line, its rule version, destination or actions changed, nothing is written and `SELECTION_CHANGED` is returned.
+    /// The `selection_token` returned by a dry run of this tool. If a line, its rule version, destination or actions changed since, nothing is written and `SELECTION_CHANGED` is returned.
     pub selection_token: Option<Text<crate::db::audit::bulk::SelectionToken>>,
 }
 
@@ -1606,6 +1838,7 @@ impl From<RuleApply> for crate::commands::rule::RuleRequest {
 #[serde(deny_unknown_fields)]
 pub(crate) struct RuleIdInput {
     pub company: Company,
+    /// ID of the rule to undo or delete, as returned by `rule_create` or listed by `rule_list`.
     pub id: Text<RuleId>,
 }
 
@@ -1622,6 +1855,7 @@ pub(crate) struct BookkeepingPolicySet {
 #[serde(deny_unknown_fields)]
 pub(crate) struct InformPreferenceSet {
     pub company: Company,
+    /// How often the owner wants to hear about changes already made: per-change, daily-digest or weekly-digest.
     pub preference: InformPreference,
 }
 
@@ -1629,8 +1863,11 @@ pub(crate) struct InformPreferenceSet {
 #[serde(deny_unknown_fields)]
 pub(crate) struct SecurityCreate {
     pub company: Company,
+    /// Symbol for the new security, unique within the company: 1 to 32 letters, digits, dots, underscores, colons or hyphens, such as ACME.
     pub symbol: Text<SecuritySymbol>,
+    /// Display name of the security, such as Acme Corp Common Stock.
     pub name: String,
+    /// ISO 4217 currency the security is quoted in; it is fixed once created. Defaults to USD.
     #[serde(default, deserialize_with = "deserialize_optional_currency")]
     #[schemars(with = "Option<Text<Currency>>")]
     pub currency: Option<Currency>,
@@ -1640,8 +1877,11 @@ pub(crate) struct SecurityCreate {
 #[serde(deny_unknown_fields)]
 pub(crate) struct SecurityPrice {
     pub company: Company,
+    /// Symbol of the security being priced, as created with `security_create` and listed by `security_list`.
     pub symbol: Text<SecuritySymbol>,
+    /// Date the price applies to, as YYYY-MM-DD.
     pub date: Date,
+    /// Price of one whole share as a decimal in major units of the security's quotation currency.
     pub price: Amount,
 }
 
@@ -1649,12 +1889,19 @@ pub(crate) struct SecurityPrice {
 #[serde(deny_unknown_fields)]
 pub(crate) struct InvestmentBuy {
     pub company: Company,
+    /// Symbol of the security bought, as created with `security_create` and listed by `security_list`.
     pub symbol: Text<SecuritySymbol>,
+    /// Number of shares acquired: positive, with up to eight decimal places.
     pub quantity: Text<PositiveQuantity>,
+    /// Total acquisition cost as a decimal in major units, not the price per share.
     pub cost: Amount,
+    /// Acquisition date as YYYY-MM-DD.
     pub date: Date,
+    /// Code of the asset account that carries the investment at cost.
     pub asset: Account,
+    /// Code of the cash asset account that pays for the purchase.
     pub cash: Account,
+    /// Unique reference for the posting. A reference already in use fails the call without changing any lot. Omit for none.
     pub reference: Option<Reference>,
 }
 
@@ -1670,15 +1917,25 @@ pub(crate) enum LotMethodArg {
 #[serde(deny_unknown_fields)]
 pub(crate) struct InvestmentSell {
     pub company: Company,
+    /// Symbol of the security sold, as created with `security_create` and listed by `security_list`.
     pub symbol: Text<SecuritySymbol>,
+    /// Number of shares sold: positive, with up to eight decimal places.
     pub quantity: Text<PositiveQuantity>,
+    /// Total sale proceeds as a decimal in major units, not the price per share.
     pub proceeds: Amount,
+    /// Disposal date as YYYY-MM-DD.
     pub date: Date,
+    /// Code of the asset account that carries the investment at cost.
     pub asset: Account,
+    /// Code of the cash asset account that receives the proceeds.
     pub cash: Account,
+    /// Code of the revenue account for realized gains; a realized loss is debited to the same account.
     pub gain: Account,
+    /// Which lots are sold: fifo (default, oldest first), lifo (newest first) or specific, which requires `lot`.
     pub method: Option<LotMethodArg>,
+    /// ID of the one lot to sell from, as listed by `investment_lots`. Required with method specific; omit otherwise.
     pub lot: Option<Text<LotId>>,
+    /// Unique reference for the posting. A reference already in use fails the call without changing any lot. Omit for none.
     pub reference: Option<Reference>,
 }
 
@@ -1686,6 +1943,7 @@ pub(crate) struct InvestmentSell {
 #[serde(deny_unknown_fields)]
 pub(crate) struct InvestmentLots {
     pub company: Company,
+    /// Symbol of the security whose lots are listed, as created with `security_create` and listed by `security_list`.
     pub symbol: Text<SecuritySymbol>,
 }
 
@@ -1693,6 +1951,7 @@ pub(crate) struct InvestmentLots {
 #[serde(deny_unknown_fields)]
 pub(crate) struct InvestmentHoldings {
     pub company: Company,
+    /// Valuation date as YYYY-MM-DD; each holding uses the latest price on or before it. Defaults to today.
     pub as_of: Option<Date>,
 }
 
@@ -1701,7 +1960,7 @@ pub(crate) struct InvestmentHoldings {
 #[serde(deny_unknown_fields)]
 pub(crate) struct PeriodClose {
     pub company: Company,
-    /// Inclusive YYYY-MM-DD cutoff.
+    /// Last closed date as YYYY-MM-DD, inclusive. New postings dated on or before it are rejected.
     pub through: Text<crate::db::periods::PeriodDate>,
 }
 
@@ -1719,10 +1978,10 @@ pub(crate) struct PeriodReopen {
 #[serde(deny_unknown_fields)]
 pub(crate) struct FinancialSummary {
     pub company: Company,
-    /// Request versioned chart data with exact major-unit decimal strings.
+    /// Set true to also return versioned chart data with exact decimal strings in major units. Defaults to false.
     #[serde(default)]
     pub chart: bool,
-    /// Return every chart category/series; requires chart.
+    /// Set true to return every chart category and series. Requires `chart`. Defaults to false.
     #[serde(default)]
     pub chart_all: bool,
     #[serde(flatten)]
@@ -1732,31 +1991,31 @@ pub(crate) struct FinancialSummary {
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SummaryOptions {
-    /// First date, inclusive. Defaults to the end date's month start.
+    /// First date included, as YYYY-MM-DD. Defaults to the first day of the end date's month.
     pub from: Option<Date>,
-    /// Last date, inclusive. Defaults to today.
+    /// Last date included, as YYYY-MM-DD. Defaults to today.
     pub to: Option<Date>,
-    /// First date in the comparison period. Requires `compare_to`.
+    /// First date of the comparison period, as YYYY-MM-DD. Requires `compare_to`. Omit both for no comparison.
     pub compare_from: Option<Date>,
-    /// Last date in the comparison period. Requires `compare_from`.
+    /// Last date of the comparison period, as YYYY-MM-DD. Requires `compare_from`. Omit both for no comparison.
     pub compare_to: Option<Date>,
-    /// Required when the company uses multiple currencies.
+    /// ISO 4217 currency of the summary. Required when the company uses several currencies.
     #[serde(default, deserialize_with = "deserialize_optional_currency")]
     #[schemars(with = "Option<Text<Currency>>")]
     pub currency: Option<Currency>,
-    /// Cash asset accounts. Defaults to persisted cash and cash-equivalent classifications.
+    /// Codes of the cash asset accounts. Defaults to the accounts classified as cash or cash equivalent.
     #[serde(default, deserialize_with = "deserialize_structured")]
     pub cash_account: Vec<Account>,
-    /// Receivable asset accounts. Defaults to accounts named receivable.
+    /// Codes of the receivable asset accounts. Defaults to the accounts named receivable.
     #[serde(default, deserialize_with = "deserialize_structured")]
     pub receivable_account: Vec<Account>,
-    /// Show open card holds older than this many days.
+    /// Report an open card hold as stale once it is strictly older than this many days. Defaults to 7.
     #[serde(default)]
     pub stale_hold_age_days: StaleHoldAge,
-    /// Match receivables and payables within counterparties instead of combining all records.
+    /// Set true to match receivables and payables within each counterparty instead of combining all records. Defaults to false.
     #[serde(default)]
     pub group_by_counterparty: bool,
-    /// Payable liability accounts. Defaults to accounts named payable.
+    /// Codes of the payable liability accounts. Defaults to the accounts named payable.
     #[serde(default, deserialize_with = "deserialize_structured")]
     pub payable_account: Vec<Account>,
 }
@@ -1918,21 +2177,24 @@ mod company_scope_tests {
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReconcileStatement {
     company: Company,
+    /// Code of the account the statement belongs to, as listed by `account_list`.
     account: Account,
-    /// Last calendar day of the statement month (YYYY-MM-DD).
+    /// Last calendar day of the statement month, as YYYY-MM-DD, such as 2026-01-31.
     period_end: Text<crate::db::statement::StatementMonth>,
-    /// Ending balance in decimal major units.
+    /// Ending balance printed on the statement, as a decimal in major units.
     statement_ending_balance: Amount,
+    /// ISO 4217 currency of the statement. Defaults to `BEANKEEPER_CURRENCY` or USD.
     #[schemars(with = "Option<Text<Currency>>")]
     currency: Option<Currency>,
+    /// Identifier printed on the bank or card statement. When given, only clearings stored with this statement identifier are matched. Omit for no filter.
     statement_ref: Option<Text<crate::db::statement::StatementRef>>,
-    /// Select clearing entries by ID. Mutually exclusive with references.
+    /// IDs of the entries whose clearings this statement covers, as shown by `txn_show`. Cannot be combined with `references`.
     #[serde(default, deserialize_with = "deserialize_structured")]
     entry_ids: Option<Vec<EntryId>>,
-    /// Select clearings by transaction reference. Mutually exclusive with `entry_ids`.
+    /// References of the transactions whose clearings this statement covers. Cannot be combined with `entry_ids`.
     #[serde(default, deserialize_with = "deserialize_structured")]
     references: Option<Vec<Reference>>,
-    /// Also advance the company posting cutoff, with ledger/admin.
+    /// Set true to also advance the company posting cutoff, which needs ledger/admin. Defaults to false.
     close_period: Option<bool>,
 }
 
@@ -1968,7 +2230,9 @@ impl TryFrom<ReconcileStatement> for crate::commands::reconcile::ReconcileReques
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReconcileList {
     company: Company,
+    /// Only list statements for this account code. Omit for every account.
     account: Option<Account>,
+    /// Only list statements in this ISO 4217 currency. Omit for every currency.
     #[schemars(with = "Option<Text<Currency>>")]
     currency: Option<Currency>,
 }
@@ -1986,7 +2250,7 @@ impl From<ReconcileList> for crate::commands::reconcile::ReconcileRequest {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Restore {
-    /// Path to a standalone backup on the server.
+    /// Path of a standalone backup file on the machine that serves the ledger.
     input: crate::db::audit::restore::BackupPath,
 }
 
@@ -1999,7 +2263,7 @@ impl From<Restore> for crate::db::audit::restore::RestoreRequest {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RestoreUndo {
-    /// Undo ID returned by restore.
+    /// Undo ID returned by `restore` for the restore to roll back.
     undo_id: ReceiptId,
 }
 
@@ -2013,10 +2277,14 @@ impl From<RestoreUndo> for crate::db::audit::restore::RestoreRequest {
 #[serde(deny_unknown_fields)]
 pub(crate) struct CounterpartyCreate {
     pub company: Company,
+    /// Display name of the new customer or vendor, such as Acme Supplies.
     pub name: crate::db::counterparties::CounterpartyName,
     pub role: crate::db::counterparties::CounterpartyRole,
+    /// Contact email address of the party. Omit for none.
     pub email: Option<crate::db::counterparties::ContactEmail>,
+    /// Mailing address of the party as free text; line breaks are allowed. Omit for none.
     pub address: Option<crate::db::counterparties::PostalAddress>,
+    /// Default number of calendar days from a document's issue date to its due date; 0 means due on receipt. Omit for no default terms.
     pub payment_terms: Option<crate::db::counterparties::PaymentTerms>,
 }
 
@@ -2024,7 +2292,9 @@ pub(crate) struct CounterpartyCreate {
 #[serde(deny_unknown_fields)]
 pub(crate) struct CounterpartyAmend {
     pub company: Company,
+    /// ID of the active party to amend, as returned by `counterparty_create` or listed by `counterparty_list`.
     pub id: crate::db::counterparties::CounterpartyId,
+    /// Fields to change: an object with any of `name`, `role`, `email`, `address` and `payment_terms`. Omitted fields are kept; for `email`, `address` and `payment_terms` send "clear" or an object with `set`.
     pub patch: crate::db::counterparties::ContactPatch,
 }
 
@@ -2032,6 +2302,7 @@ pub(crate) struct CounterpartyAmend {
 #[serde(deny_unknown_fields)]
 pub(crate) struct CounterpartySelector {
     pub company: Company,
+    /// ID of the party, as returned by `counterparty_create` or listed by `counterparty_list`.
     pub id: crate::db::counterparties::CounterpartyId,
 }
 
@@ -2039,7 +2310,9 @@ pub(crate) struct CounterpartySelector {
 #[serde(deny_unknown_fields)]
 pub(crate) struct CounterpartyAssociate {
     pub company: Company,
+    /// ID of the active party to link, as returned by `counterparty_create` or listed by `counterparty_list`.
     pub id: crate::db::counterparties::CounterpartyId,
+    /// ID of the posted transaction to associate, as returned by `txn_post` or listed by `txn_list`.
     pub transaction_id: TransactionId,
 }
 
@@ -2047,11 +2320,15 @@ pub(crate) struct CounterpartyAssociate {
 #[serde(deny_unknown_fields)]
 pub(crate) struct CounterpartyList {
     pub company: Company,
+    /// Name text to search for. Omit to list every party.
     pub search: Option<crate::db::counterparties::CounterpartyName>,
+    /// Set true to also list archived parties. Defaults to false.
     #[serde(default)]
     pub include_archived: bool,
+    /// Maximum parties per page, 1 to 100. Defaults to 50.
     #[serde(default)]
     pub limit: crate::db::counterparties::PartyPageLimit,
+    /// Parties to skip before the page starts: the `next_offset` of the previous page. Defaults to 0.
     #[serde(default)]
     pub offset: u32,
 }
@@ -2061,8 +2338,10 @@ pub(crate) struct CounterpartyList {
 pub(crate) struct CounterpartySuggest {
     pub company: Company,
     pub label: crate::db::counterparties::LegacyPartyLabel,
+    /// Maximum suggestions per page, 1 to 100. Defaults to 50.
     #[serde(default)]
     pub limit: crate::db::counterparties::PartyPageLimit,
+    /// Suggestions to skip before the page starts: the `next_offset` of the previous page. Defaults to 0.
     #[serde(default)]
     pub offset: u32,
 }
@@ -2076,9 +2355,13 @@ use crate::db::bank_feed::{
 #[serde(deny_unknown_fields)]
 pub(crate) struct BankFeedConnect {
     pub company: Company,
+    /// Code of the existing asset or liability account that the feed's transactions belong to.
     pub account: Account,
+    /// Plaid account ID of the bank account that the host has authorized.
     pub provider_account: crate::db::bank_feed::ProviderAccountKey,
+    /// ISO 4217 currency of the bank account.
     pub currency: Text<Currency>,
+    /// Plaid environment: sandbox (default) or production.
     #[serde(default)]
     pub environment: crate::db::bank_feed::PlaidEnvironment,
 }
@@ -2087,6 +2370,7 @@ pub(crate) struct BankFeedConnect {
 #[serde(deny_unknown_fields)]
 pub(crate) struct BankFeedShow {
     pub company: Company,
+    /// ID of the bank feed connection, as returned by `bank_feed_connect` or listed by `bank_feed_connections`.
     pub feed: FeedConnectionId,
 }
 
@@ -2100,6 +2384,7 @@ pub(crate) struct BankFeedConnections {
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub(crate) struct BankFeedList {
     pub company: Company,
+    /// ID of the bank feed connection, as returned by `bank_feed_connect` or listed by `bank_feed_connections`.
     pub feed: FeedConnectionId,
     #[serde(flatten)]
     pub page: FeedPageArgs,
@@ -2109,7 +2394,9 @@ pub(crate) struct BankFeedList {
 #[serde(deny_unknown_fields)]
 pub(crate) struct BankFeedReview {
     pub company: Company,
+    /// ID of the bank feed connection, as returned by `bank_feed_connect` or listed by `bank_feed_connections`.
     pub feed: FeedConnectionId,
+    /// ID of the staged feed item to review, as listed by `bank_feed_list`.
     pub item: FeedItemId,
 }
 
@@ -2131,8 +2418,11 @@ pub(crate) struct BankFeedLink {
 #[serde(deny_unknown_fields)]
 pub(crate) struct ContractorTaxW9Input {
     pub company: Company,
+    /// ID of the recipient party the W-9 belongs to, as listed by `counterparty_list`.
     pub party: crate::db::counterparties::CounterpartyId,
+    /// Federal tax classification read from the recipient's W-9: individual, partnership, corporation, other or unknown.
     pub classification: crate::db::contractor_tax::TaxClassification,
+    /// Name of the W-9 JSON file in the host's private contractor artifact directory, such as w9-acme.json. Send the file name only, not a path.
     pub input: crate::commands::contractor_tax::ArtifactName,
 }
 
@@ -2141,6 +2431,7 @@ pub(crate) struct ContractorTaxW9Input {
 pub(crate) struct ContractorTaxExportInput {
     pub company: Company,
     pub year: crate::db::contractor_tax::TaxYear,
+    /// Name of the JSON file to write in the host's private contractor artifact directory, such as contractors-2025.json. Send the file name only, not a path.
     pub output: crate::commands::contractor_tax::ArtifactName,
 }
 
@@ -2155,8 +2446,10 @@ pub(crate) struct ContractorTaxYearInput {
 #[serde(deny_unknown_fields)]
 pub(crate) struct ContractorTaxReviewInput {
     pub company: Company,
+    /// Reviewed facts for one posted payment: an object with `posting_id`, `party`, `amount_minor`, `method`, `service_use`, `source`, `backup_withholding` and `reason`.
     #[serde(deserialize_with = "deserialize_structured")]
     pub payment: Box<crate::db::contractor_tax::PaymentReview>,
+    /// Receipt ID of the latest review of this payment, when revising it. Omit for a first review.
     pub expected_receipt: Option<crate::db::ids::ReceiptId>,
 }
 
@@ -2164,6 +2457,7 @@ pub(crate) struct ContractorTaxReviewInput {
 #[serde(deny_unknown_fields)]
 pub(crate) struct DocumentDraftInput {
     pub company: Company,
+    /// Complete terms of the draft: an object with `kind`, `number`, `counterparty_id`, `control_account`, optional `due_date` and priced `lines`.
     #[serde(deserialize_with = "deserialize_structured")]
     pub terms: crate::db::documents::DocumentDraft,
 }
@@ -2172,8 +2466,11 @@ pub(crate) struct DocumentDraftInput {
 #[serde(deny_unknown_fields)]
 pub(crate) struct DocumentAmendInput {
     pub company: Company,
+    /// ID of the draft invoice or bill to amend, as returned by `document_draft`.
     pub id: crate::db::documents::DocumentId,
+    /// Revision of the draft as you last read it, from `document_draft`, `document_amend` or `document_show`. The amendment applies only at that revision.
     pub revision: crate::db::documents::DocumentRevision,
+    /// Complete replacement terms: the same object as `terms` in `document_draft`.
     #[serde(deserialize_with = "deserialize_structured")]
     pub terms: crate::db::documents::DocumentDraft,
 }
@@ -2182,7 +2479,9 @@ pub(crate) struct DocumentAmendInput {
 #[serde(deny_unknown_fields)]
 pub(crate) struct DocumentIssueInput {
     pub company: Company,
+    /// ID of the draft invoice or bill to issue, as returned by `document_draft`.
     pub id: crate::db::documents::DocumentId,
+    /// Issue date as YYYY-MM-DD.
     pub date: Date,
 }
 
@@ -2190,6 +2489,7 @@ pub(crate) struct DocumentIssueInput {
 #[serde(deny_unknown_fields)]
 pub(crate) struct DocumentSelector {
     pub company: Company,
+    /// ID of the invoice or bill, as returned when it was drafted or listed by `document_list`.
     pub id: crate::db::documents::DocumentId,
 }
 
@@ -2197,6 +2497,7 @@ pub(crate) struct DocumentSelector {
 #[serde(deny_unknown_fields)]
 pub(crate) struct DocumentAsOfInput {
     pub company: Company,
+    /// Date to report as of, as YYYY-MM-DD. Defaults to today.
     pub as_of: Option<Date>,
 }
 
@@ -2204,7 +2505,9 @@ pub(crate) struct DocumentAsOfInput {
 #[serde(deny_unknown_fields)]
 pub(crate) struct DocumentAgingInput {
     pub company: Company,
+    /// Date the aging is measured at, as YYYY-MM-DD. Defaults to today.
     pub as_of: Option<Date>,
+    /// Only age one kind of document: invoice (receivables) or bill (payables). Omit for both.
     pub kind: Option<crate::db::documents::DocumentKind>,
 }
 
@@ -2212,8 +2515,12 @@ pub(crate) struct DocumentAgingInput {
 #[serde(deny_unknown_fields)]
 pub(crate) struct DocumentAllocateInput {
     pub company: Company,
+    /// ID of the posted payment transaction to apply, as returned by `txn_post` or listed by `txn_list`.
     pub source: TransactionId,
+    /// Date the allocation takes effect, as YYYY-MM-DD.
     pub date: Date,
+    /// Documents the payment pays: an array of objects, each with a `document_id` and an `amount_minor` in
+    /// minor units. The amounts together cannot exceed the payment's unapplied amount.
     #[serde(deserialize_with = "deserialize_structured")]
     pub allocations: Vec<crate::db::audit::documents::AllocateItem>,
 }
@@ -2222,6 +2529,7 @@ pub(crate) struct DocumentAllocateInput {
 #[serde(deny_unknown_fields)]
 pub(crate) struct DocumentCreditInput {
     pub company: Company,
+    /// The credit to post against one line of an issued document: an object with `document_id`, `line`, `amount_minor`, `date` and `number`.
     #[serde(deserialize_with = "deserialize_structured")]
     pub credit: crate::db::audit::documents::CreditInput,
 }
@@ -2230,7 +2538,9 @@ pub(crate) struct DocumentCreditInput {
 #[serde(deny_unknown_fields)]
 pub(crate) struct DocumentRevokeInput {
     pub company: Company,
+    /// ID of the payment allocation to remove, as returned by `document_allocate` or listed by `document_allocations`.
     pub id: crate::db::documents::AllocationId,
+    /// Date the revocation takes effect, as YYYY-MM-DD.
     pub date: Date,
 }
 
@@ -2238,6 +2548,7 @@ pub(crate) struct DocumentRevokeInput {
 #[serde(deny_unknown_fields)]
 pub(crate) struct DocumentApprovalInput {
     pub company: Company,
+    /// ID of the frozen document proposal to approve, as listed by `document_proposals`.
     pub id: crate::db::documents::DocumentReviewId,
 }
 
@@ -2245,7 +2556,9 @@ pub(crate) struct DocumentApprovalInput {
 #[serde(deny_unknown_fields)]
 pub(crate) struct DocumentRejectionInput {
     pub company: Company,
+    /// ID of the frozen document proposal to reject, as listed by `document_proposals`.
     pub id: crate::db::documents::DocumentReviewId,
+    /// Explanation recorded with the rejection.
     pub reason: String,
 }
 
@@ -2254,6 +2567,7 @@ pub(crate) struct DocumentRejectionInput {
 pub(crate) struct TaxConfigureInput {
     pub company: Company,
     pub code: crate::db::tax_codes::TaxCodeName,
+    /// Dated terms of the tax code: an object with `treatment`, `rate`, `effective_from` and the optional `input_account` and `output_account`.
     pub terms: crate::db::tax_codes::RateTerms,
 }
 
@@ -2261,8 +2575,11 @@ pub(crate) struct TaxConfigureInput {
 #[serde(deny_unknown_fields)]
 pub(crate) struct TaxReportInput {
     pub company: Company,
+    /// First date of the window, inclusive, as YYYY-MM-DD.
     pub from: Text<CalendarDate>,
+    /// Last date of the window, inclusive, as YYYY-MM-DD.
     pub to: Text<CalendarDate>,
+    /// ISO 4217 currency of the report. Defaults to GBP.
     #[schemars(with = "Option<String>")]
     pub currency: Option<beankeeper::types::Currency>,
 }
@@ -2271,6 +2588,7 @@ pub(crate) struct TaxReportInput {
 #[serde(deny_unknown_fields)]
 pub(crate) struct ProjectCreateInput {
     pub company: Company,
+    /// Terms of the new project: an object with `code`, `name`, `customer` and `currency`.
     #[serde(deserialize_with = "deserialize_structured")]
     pub terms: crate::db::projects::ProjectTerms,
 }
@@ -2279,6 +2597,7 @@ pub(crate) struct ProjectCreateInput {
 #[serde(deny_unknown_fields)]
 pub(crate) struct ProjectSelector {
     pub company: Company,
+    /// ID of the project, as returned by `project_create` or listed by `project_list`.
     pub id: crate::db::projects::ProjectId,
 }
 
@@ -2286,6 +2605,7 @@ pub(crate) struct ProjectSelector {
 #[serde(deny_unknown_fields)]
 pub(crate) struct ProjectListInput {
     pub company: Company,
+    /// Set true to also list archived projects. Defaults to false.
     #[serde(default)]
     pub include_archived: bool,
 }
@@ -2294,6 +2614,7 @@ pub(crate) struct ProjectListInput {
 #[serde(deny_unknown_fields)]
 pub(crate) struct ProjectWorkInput {
     pub company: Company,
+    /// The work to record: an object with `project`, `date`, `minutes`, `description` and an optional `rate_minor`.
     #[serde(deserialize_with = "deserialize_structured")]
     pub work: crate::db::projects::WorkInput,
 }
@@ -2302,7 +2623,9 @@ pub(crate) struct ProjectWorkInput {
 #[serde(deny_unknown_fields)]
 pub(crate) struct ProjectApprovalInput {
     pub company: Company,
+    /// ID of the recorded work entry to approve, as returned by `project_record` or listed by `project_time`.
     pub id: crate::db::projects::TimeEntryId,
+    /// Approval date as YYYY-MM-DD.
     pub date: Date,
 }
 
@@ -2310,20 +2633,21 @@ pub(crate) struct ProjectApprovalInput {
 #[serde(deny_unknown_fields)]
 pub(crate) struct ProjectSplitInput {
     pub company: Company,
-    /// Journal entry ID. With account, it chooses among repeated lines of the account.
+    /// ID of the journal entry to attribute, as shown by `txn_show`. With `account`, it chooses among repeated lines on that account.
     pub entry: Option<EntryId>,
-    /// Transaction containing the line. Supply at most one of `transaction_id` or reference, with account.
+    /// ID of the transaction that contains the line, as listed by `txn_list`. Supply at most one of `transaction_id` or `reference`, together with `account`.
     pub transaction_id: Option<TransactionId>,
-    /// Reference of the transaction containing the line.
+    /// Reference of the transaction that contains the line. Supply at most one of `transaction_id` or `reference`, together with `account`.
     pub reference: Option<Reference>,
-    /// Account of the line. If it occurs more than once, also supply entry.
+    /// Account code of the line to attribute. If the transaction has more than one line on it, also give `entry`.
     pub account: Option<Account>,
+    /// Effective date of the attribution, as YYYY-MM-DD.
     pub date: Date,
-    /// Attribute the full line amount to this project. Use instead of splits.
+    /// ID of the project that receives the full line amount, as listed by `project_list`. Use it instead of `splits`.
     pub project: Option<crate::db::projects::ProjectId>,
-    /// Billable state of the project share. Defaults to internal.
+    /// Whether the `project` share may be invoiced to the project's customer: internal (default) or billable.
     pub billable: Option<crate::db::projects::BillableState>,
-    /// Exact shares with a decimal amount in major units. The deprecated `amount_minor` is still accepted.
+    /// Exact shares to attribute, used instead of `project`: an array of objects with `project`, a decimal `amount` in major units and optional `billable`.
     #[serde(default, deserialize_with = "deserialize_structured")]
     pub splits: Option<Vec<crate::db::projects::SplitRequest>>,
 }
@@ -2355,6 +2679,7 @@ impl From<ProjectSplitInput> for crate::commands::project::ProjectRequest {
 #[serde(deny_unknown_fields)]
 pub(crate) struct ProjectBudgetArgs {
     pub company: Company,
+    /// The monthly expense budget to set: an object with `project`, `month` and `amount_minor`.
     #[serde(deserialize_with = "deserialize_structured")]
     pub budget: crate::db::projects::ProjectBudgetInput,
 }
@@ -2363,8 +2688,11 @@ pub(crate) struct ProjectBudgetArgs {
 #[serde(deny_unknown_fields)]
 pub(crate) struct ProjectUnbilledInput {
     pub company: Company,
+    /// ID of the project, as returned by `project_create` or listed by `project_list`.
     pub id: crate::db::projects::ProjectId,
+    /// First date of the window, inclusive, as YYYY-MM-DD.
     pub from: Date,
+    /// Last date of the window, inclusive, as YYYY-MM-DD.
     pub through: Date,
 }
 
@@ -2372,6 +2700,7 @@ pub(crate) struct ProjectUnbilledInput {
 #[serde(deny_unknown_fields)]
 pub(crate) struct ProjectInvoiceArgs {
     pub company: Company,
+    /// The invoice draft to build from approved work and costs: an object with `project`, `number`, `from`, `through`, `sources`, the accounts and optional `due_date` and `tax`.
     #[serde(deserialize_with = "deserialize_structured")]
     pub invoice: crate::db::audit::projects::ProjectInvoiceInput,
 }
@@ -2380,10 +2709,13 @@ pub(crate) struct ProjectInvoiceArgs {
 #[serde(deny_unknown_fields)]
 pub(crate) struct ProjectReportInput {
     pub company: Company,
+    /// Month to report as YYYY-MM, such as 2026-03.
     pub month: crate::db::projects::ProjectMonth,
+    /// ISO 4217 currency to report in, such as USD.
     #[serde(deserialize_with = "deserialize_currency")]
     #[schemars(with = "String")]
     pub currency: Currency,
+    /// Set true to include detail rows as well as totals. Defaults to false.
     #[serde(default)]
     pub detail: bool,
 }
@@ -2395,25 +2727,25 @@ pub(crate) use crate::commands::disbursement::{
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct GroupIncomeStatement {
-    /// Distinct active company slugs from the selected ledger.
+    /// Slugs of the companies to consolidate: at least two distinct active companies from this ledger, as listed by `company_list`.
     #[schemars(length(min = 2))]
     pub members: Vec<Text<CompanySlug>>,
-    /// The common book currency, such as USD.
+    /// ISO 4217 book currency shared by every member, such as USD.
     pub currency: Text<Currency>,
-    /// Start date, inclusive.
+    /// First date included, as YYYY-MM-DD.
     pub from: Text<CalendarDate>,
-    /// End date, inclusive.
+    /// Last date included, as YYYY-MM-DD.
     pub to: Text<CalendarDate>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct GroupBalanceSheet {
-    /// Distinct active company slugs from the selected ledger.
+    /// Slugs of the companies to consolidate: at least two distinct active companies from this ledger, as listed by `company_list`.
     #[schemars(length(min = 2))]
     pub members: Vec<Text<CompanySlug>>,
-    /// The common book currency, such as USD.
+    /// ISO 4217 book currency shared by every member, such as USD.
     pub currency: Text<Currency>,
-    /// Last date included in the report.
+    /// Last date included in the balance sheet, as YYYY-MM-DD.
     pub as_of: Text<CalendarDate>,
 }

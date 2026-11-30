@@ -78,12 +78,12 @@ macro_rules! id {
 id!(
     FeedConnectionId,
     "feed",
-    "Stable identity of a host-managed bank feed."
+    "Bank feed ID (feed_...) returned by `bank_feed_connect` and listed by `bank_feed_connections`."
 );
 id!(
     FeedItemId,
     "feeditem",
-    "Stable identity of a staged provider transaction."
+    "Staged feed item ID (feeditem_...) listed by `bank_feed_list` after `bank_feed_sync`."
 );
 
 macro_rules! opaque {

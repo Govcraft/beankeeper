@@ -129,8 +129,8 @@ macro_rules! audit_labels {
             $($variant:ident => $label:literal $(| $alias:literal)?),+ $(,)?
         } $($all:ident)?
     ) => {
-        $(#[$meta])*
         #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema, clap::ValueEnum)]
+        $(#[$meta])*
         pub enum $name {
             $(
                 #[serde(rename = $label $(, alias = $alias)?)]
@@ -180,6 +180,9 @@ macro_rules! audit_labels {
 
 audit_labels! {
     /// The entity classification stored in the audit trail.
+    #[schemars(
+        description = "Kind of record an audit row is about, such as transaction, entry, rule or counterparty. Use one of the listed labels exactly; it matches the entity kind shown on audit_log rows."
+    )]
     AuditEntity, "entity" {
         FixedAsset => "fixed_asset",
         FixedAssetMovement => "fixed_asset_movement",
@@ -308,6 +311,9 @@ impl AuditEntity {
 
 audit_labels! {
     /// The action classification stored in the audit trail.
+    #[schemars(
+        description = "Kind of change an audit row records, such as create, reverse or period_close. Use one of the listed labels exactly; it matches the action shown on audit_log rows."
+    )]
     AuditAction, "action" {
         StatementReconcile => "statement_reconcile",
         StatementUnreconcile => "statement_unreconcile",
@@ -3216,7 +3222,8 @@ impl JsonSchema for AuditPageLimit {
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
             "type": "integer", "minimum": 0, "maximum": Self::MAX,
-            "default": Self::default().get()
+            "default": Self::default().get(),
+            "description": "Maximum audit rows per page, from 0 through 100. Defaults to 50. 0 returns only the matching count."
         })
     }
 }
@@ -3278,7 +3285,8 @@ impl JsonSchema for AuditPageOffset {
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
             "type": "integer", "format": "int64", "minimum": 0,
-            "default": i64::from(Self::default())
+            "default": i64::from(Self::default()),
+            "description": "Number of matching audit rows to skip. Defaults to 0. Use the next_offset from the previous page with the same filters."
         })
     }
 }

@@ -82,14 +82,20 @@ macro_rules! tax_id {
     };
 }
 
-tax_id!(TaxCodeId, "taxcode", "Stable company tax code identity.");
+tax_id!(
+    TaxCodeId,
+    "taxcode",
+    "Tax code ID (taxcode_...) returned by `tax_configure` and listed by `tax_list`."
+);
 tax_id!(
     TaxRateRevisionId,
     "taxrate",
-    "Identity of one effective-dated immutable tax revision."
+    "Tax rate revision ID (taxrate_...) of one effective-dated revision, listed by `tax_list`."
 );
 
-/// Human search code distinct from the system identity.
+/// Short tax code name of 1 to 32 letters, digits, underscores or hyphens,
+/// stored in upper case, such as VAT20. Reusing a name adds a dated revision to
+/// that code.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(try_from = "String", into = "String")]
 #[schemars(with = "String")]
@@ -143,7 +149,8 @@ impl From<TaxCodeName> for String {
 
 const RATE_UNIT: i64 = 1_000_000;
 
-/// A percentage from 0 through 100 with up to four exact decimal places.
+/// Tax percentage from 0 through 100 as a decimal string with up to four
+/// decimal places, such as "20" or "17.5".
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
 )]
@@ -207,6 +214,9 @@ impl fmt::Display for TaxRate {
     Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, clap::ValueEnum,
 )]
 #[serde(rename_all = "snake_case")]
+#[schemars(
+    description = "VAT treatment confirmed by the ledger owner: `taxable` (a positive rate is charged), `zero_rated` (taxed at 0 percent) or `exempt` (no VAT applies)."
+)]
 pub enum TaxTreatment {
     /// A positive configured percentage is charged.
     Taxable,
@@ -226,7 +236,8 @@ impl TaxTreatment {
     }
 }
 
-/// Whether the supplied line price already contains VAT.
+/// Whether the line price already contains VAT: `exclusive` (VAT is added on
+/// top of the price, the default) or `inclusive` (the price already contains VAT).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PriceTaxMode {
@@ -239,21 +250,37 @@ pub enum PriceTaxMode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LineTax {
+    /// Tax code ID (taxcode_...) from `tax_configure` or `tax_list`. The revision
+    /// in effect on the issue date sets the rate.
     pub code: TaxCodeId,
+    /// Whether `unit_price_minor` already contains VAT: `exclusive` (VAT is added
+    /// on top) or `inclusive` (VAT is taken out of the price). Defaults to exclusive.
     #[serde(default)]
     pub price_mode: PriceTaxMode,
 }
 
-/// Effective dated record of owner-selected tax treatment and controls.
+/// One effective-dated revision of a tax code: its treatment, rate and VAT
+/// control accounts, as confirmed by the ledger owner.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RateTerms {
+    /// First date this revision applies, as YYYY-MM-DD. Documents issued on or
+    /// after it use these terms until a later revision takes effect.
     #[schemars(with = "String")]
     pub effective_from: NaiveDate,
+    /// VAT treatment: `taxable` needs a positive rate and an `output_account`;
+    /// `zero_rated` and `exempt` need rate 0 and no VAT accounts.
     pub treatment: TaxTreatment,
+    /// Tax percentage as a decimal string with up to four decimal places, such
+    /// as "20" for 20 percent. Use "0" for `zero_rated` and exempt.
     pub rate: TaxRate,
+    /// Liability account code, from `account_list`, that collects VAT charged on
+    /// invoices. Required for taxable; omit for `zero_rated` and exempt.
     #[schemars(with = "Option<String>")]
     pub output_account: Option<AccountCode>,
+    /// Asset account code, from `account_list`, that holds recoverable VAT on
+    /// bills. Optional for taxable: when omitted, VAT on bills stays in the
+    /// line's own account. Omit for `zero_rated` and exempt.
     #[schemars(with = "Option<String>")]
     pub input_account: Option<AccountCode>,
 }

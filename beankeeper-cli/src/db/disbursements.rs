@@ -24,8 +24,13 @@ use crate::{
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Terms {
+    /// Account code of the bank account the payment is drawn from, as listed by
+    /// `account_list`. It must be an active account classified as cash.
     #[schemars(with = "String")]
     pub(crate) cash_account: AccountCode,
+    /// Vendor bills this payment settles: 1 to 100 allocations, each issued bill once, all for
+    /// one vendor, payable account and currency. Their amounts add up to the payment and none
+    /// may exceed its bill's open balance.
     pub(crate) bills: Vec<AllocateItem>,
 }
 

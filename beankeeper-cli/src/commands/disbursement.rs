@@ -244,6 +244,8 @@ fn unsupported_output() -> CliError {
 #[serde(deny_unknown_fields)]
 pub(crate) struct DisbursementDraftInput {
     pub(crate) company: Text<CompanySlug>,
+    /// The payment to draft: the cash account it is drawn from and the vendor bills it pays.
+    /// These terms are frozen once drafted.
     pub(crate) terms: Terms,
 }
 
@@ -251,6 +253,8 @@ pub(crate) struct DisbursementDraftInput {
 #[serde(deny_unknown_fields)]
 pub(crate) struct DisbursementSelector {
     pub(crate) company: Text<CompanySlug>,
+    /// Disbursement ID (`disburse_...`) returned by `disbursement_draft` and listed by
+    /// `disbursement_list`.
     pub(crate) id: DisbursementId,
 }
 
@@ -258,7 +262,11 @@ pub(crate) struct DisbursementSelector {
 #[serde(deny_unknown_fields)]
 pub(crate) struct DisbursementRejectInput {
     pub(crate) company: Text<CompanySlug>,
+    /// Disbursement ID (`disburse_...`) to reject, returned by `disbursement_draft` and listed
+    /// by `disbursement_list`.
     pub(crate) id: DisbursementId,
+    /// Why the payment is rejected, in 1 to 400 bytes with no control characters. It is kept
+    /// on the instruction.
     pub(crate) reason: String,
 }
 
@@ -266,7 +274,11 @@ pub(crate) struct DisbursementRejectInput {
 #[serde(deny_unknown_fields)]
 pub(crate) struct DisbursementReconcileInput {
     pub(crate) company: Text<CompanySlug>,
+    /// Disbursement ID (`disburse_...`) to reconcile, returned by `disbursement_draft` and
+    /// listed by `disbursement_list`.
     pub(crate) id: DisbursementId,
+    /// Accounting date as YYYY-MM-DD for the settlement or return journal. It must be in an
+    /// open period and on or after the provider's settlement or return date.
     pub(crate) date: CalendarDateArg,
 }
 
@@ -274,6 +286,10 @@ pub(crate) struct DisbursementReconcileInput {
 #[serde(deny_unknown_fields)]
 pub(crate) struct DisbursementApproveInput {
     pub(crate) company: Text<CompanySlug>,
+    /// Disbursement ID (`disburse_...`) to approve, returned by `disbursement_draft` and listed
+    /// by `disbursement_list`.
     pub(crate) id: DisbursementId,
+    /// Destination fingerprint returned by `disbursement_preview`, as 64 lowercase hexadecimal
+    /// characters. Approval fails if the vendor's payee details changed after that preview.
     pub(crate) destination: DestinationFingerprint,
 }

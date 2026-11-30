@@ -71,7 +71,8 @@ impl JsonSchema for CountryCode {
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
             "type": "string",
-            "enum": COUNTRIES.split_ascii_whitespace().collect::<Vec<_>>()
+            "enum": COUNTRIES.split_ascii_whitespace().collect::<Vec<_>>(),
+            "description": "Assigned ISO 3166-1 alpha-2 country code in upper case, such as US or MX."
         })
     }
 }

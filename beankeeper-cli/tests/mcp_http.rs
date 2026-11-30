@@ -2496,6 +2496,15 @@ fn assert_current_demo_book(
     Ok(())
 }
 
+/// Limit for a demo ledger creation call, which also bounds the rejected ones.
+///
+/// Creating the demo encrypts a new ledger and seeds books in the call. An
+/// unoptimized test build does that CPU-bound work in about a second alone,
+/// and slower while the file's other tests share the cores, so the 5-second
+/// limit the shared client keeps for ordinary requests is too short for it.
+/// This limit still fails a hung call.
+const DEMO_CREATION_TIMEOUT: Duration = Duration::from_mins(1);
+
 #[test]
 fn demo_host_tool_provisions_only_the_host_managed_path() -> TestResult {
     use beankeeper_cli::mcp::{DemoLedgerTool, http_router_with_host_tools};
@@ -2551,13 +2560,18 @@ fn demo_host_tool_provisions_only_the_host_managed_path() -> TestResult {
             let not_allowed = session.call(Some(token(&ledger.writer)?), DemoLedgerTool::NAME)?;
             assert_eq!(payload(&not_allowed)?["code"], "FORBIDDEN");
             let call = |arguments| {
-                let result = rpc(session.request(
+                let result = rpc(embedded_rpc(
+                    session.client,
+                    session.endpoint,
+                    Some(&session.session),
                     Some(admin),
                     "tools/call",
                     json!({
                         "name": DemoLedgerTool::NAME, "arguments": arguments
                     }),
-                )?)?;
+                )
+                .timeout(DEMO_CREATION_TIMEOUT)
+                .send()?)?;
                 payload(&result)
             };
             assert_eq!(call(json!({"path":"ignored.db"}))?["code"], "VALIDATION");

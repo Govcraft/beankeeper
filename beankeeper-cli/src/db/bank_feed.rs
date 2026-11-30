@@ -128,6 +128,9 @@ pub(crate) struct Item {
 pub struct PageArgs {
     /// Last feed item ID from the previous page.
     #[arg(long)]
+    #[schemars(
+        description = "Feed item ID (feeditem_...) returned as next_after by the previous bank_feed_list page. Omit for the first page. A page holds up to 50 items."
+    )]
     pub after: Option<FeedItemId>,
 }
 
@@ -152,6 +155,9 @@ where
 pub struct ConnectionPageArgs {
     /// Last feed ID from the previous page.
     #[arg(long)]
+    #[schemars(
+        description = "Bank feed ID (feed_...) returned as next_after by the previous bank_feed_connections page. Omit for the first page. A page holds up to 50 feeds."
+    )]
     pub after: Option<FeedConnectionId>,
 }
 
@@ -335,11 +341,18 @@ pub(crate) use model::{FeedTransaction, ProviderTransactionKey};
 #[derive(Debug, Clone, clap::Args, Deserialize, Serialize, JsonSchema)]
 pub struct ItemSelection {
     /// Bank feed connection ID.
+    #[schemars(
+        description = "Bank feed ID (feed_...) that staged the item, as listed by bank_feed_connections."
+    )]
     pub feed: FeedConnectionId,
     /// Staged bank feed item ID.
+    #[schemars(description = "Staged feed item ID (feeditem_...), as listed by bank_feed_list.")]
     pub item: FeedItemId,
     /// Exact item revision to post, propose or link.
     #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
+    #[schemars(
+        description = "Current revision of the staged item: the positive integer shown by bank_feed_list and bank_feed_review. The call is refused as stale if the item has changed since."
+    )]
     pub revision: i64,
 }
 
@@ -350,10 +363,16 @@ pub struct PostArgs {
     pub selection: ItemSelection,
     /// Offset account. If omitted, an active categorization rule must match.
     #[arg(long)]
+    #[schemars(
+        description = "Account code, from account_list, for the side of the posting opposite the bank account. When omitted, the suggested_account of the matching categorization rule is used, and the call fails if no active rule matches."
+    )]
     pub contra: Option<String>,
     /// Explicitly create a distinct posting even though similar entries exist.
     #[arg(long)]
     #[serde(default)]
+    #[schemars(
+        description = "Set true to post even though bank_feed_review lists candidate_transactions that may already record this item. Defaults to false, which refuses the post while such candidates exist."
+    )]
     pub confirm_new: bool,
 }
 
@@ -364,6 +383,9 @@ pub struct LinkArgs {
     pub selection: ItemSelection,
     /// Existing posted transaction shown by review.
     #[arg(long)]
+    #[schemars(
+        description = "Transaction ID of the posted transaction that already records this item, taken from candidate_transactions in bank_feed_review."
+    )]
     pub transaction: TransactionId,
 }
 

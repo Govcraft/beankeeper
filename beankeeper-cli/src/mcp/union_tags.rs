@@ -11,8 +11,8 @@ use serde_json::{Map, Value};
 ///
 /// The branches are left untouched for clients that use them.
 pub(super) fn publish(schema: &mut Map<String, Value>) {
-    for (tag, values, required) in shared_tags(schema) {
-        let property = tag_property(values);
+    for (tag, choices, required) in shared_tags(schema) {
+        let property = tag_property(choices);
         let Value::Object(properties) = schema
             .entry("properties")
             .or_insert_with(|| Value::Object(Map::new()))
@@ -31,9 +31,15 @@ pub(super) fn publish(schema: &mut Map<String, Value>) {
     }
 }
 
-/// The tags pinned by `const` in every branch, with their values in branch
+/// One value of a tag and what its branch says the value selects.
+struct Choice {
+    value: Value,
+    meaning: Option<String>,
+}
+
+/// The tags pinned by `const` in every branch, with their choices in branch
 /// order and whether every branch requires them.
-fn shared_tags(schema: &Map<String, Value>) -> Vec<(String, Vec<Value>, bool)> {
+fn shared_tags(schema: &Map<String, Value>) -> Vec<(String, Vec<Choice>, bool)> {
     let Some(branches) = schema.get("oneOf").and_then(Value::as_array) else {
         return Vec::new();
     };
@@ -44,13 +50,20 @@ fn shared_tags(schema: &Map<String, Value>) -> Vec<(String, Vec<Value>, bool)> {
         .iter()
         .filter(|(_, property)| property.get("const").is_some())
         .filter_map(|(tag, _)| {
-            let values = branches
+            let choices = branches
                 .iter()
                 .map(|branch| {
-                    branch_properties(branch)
+                    let value = branch_properties(branch)
                         .and_then(|properties| properties.get(tag))
                         .and_then(|property| property.get("const"))
-                        .cloned()
+                        .cloned()?;
+                    let meaning = branch
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|text| !text.is_empty())
+                        .map(str::to_owned);
+                    Some(Choice { value, meaning })
                 })
                 .collect::<Option<Vec<_>>>()?;
             let required = branches.iter().all(|branch| {
@@ -59,7 +72,7 @@ fn shared_tags(schema: &Map<String, Value>) -> Vec<(String, Vec<Value>, bool)> {
                     .and_then(Value::as_array)
                     .is_some_and(|names| names.iter().any(|name| name == tag.as_str()))
             });
-            Some((tag.clone(), values, required))
+            Some((tag.clone(), choices, required))
         })
         .collect()
 }
@@ -68,13 +81,50 @@ fn branch_properties(branch: &Value) -> Option<&Map<String, Value>> {
     branch.get("properties").and_then(Value::as_object)
 }
 
-fn tag_property(values: Vec<Value>) -> Value {
+fn tag_property(choices: Vec<Choice>) -> Value {
     let mut property = Map::new();
-    if values.iter().all(Value::is_string) {
+    if choices.iter().all(|choice| choice.value.is_string()) {
         property.insert("type".into(), "string".into());
     }
-    property.insert("enum".into(), Value::Array(values));
+    property.insert("description".into(), tag_description(&choices).into());
+    property.insert(
+        "enum".into(),
+        Value::Array(choices.into_iter().map(|choice| choice.value).collect()),
+    );
     Value::Object(property)
+}
+
+/// Say that the tag chooses the input shape, and what each value selects when
+/// its branch describes itself.
+fn tag_description(choices: &[Choice]) -> String {
+    const LEAD: &str = "Chooses which set of fields this call takes";
+    if choices.iter().any(|choice| choice.meaning.is_none()) {
+        let values = choices
+            .iter()
+            .map(|choice| value_label(&choice.value))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return format!("{LEAD}. One of: {values}.");
+    }
+    let meanings = choices
+        .iter()
+        .filter_map(|choice| {
+            let meaning = choice.meaning.as_deref()?;
+            Some(format!(
+                "{}: {}",
+                value_label(&choice.value),
+                meaning.trim_end_matches('.')
+            ))
+        })
+        .collect::<Vec<_>>()
+        .join(". ");
+    format!("{LEAD}. {meanings}.")
+}
+
+fn value_label(value: &Value) -> String {
+    value
+        .as_str()
+        .map_or_else(|| value.to_string(), str::to_owned)
 }
 
 #[cfg(test)]
@@ -104,7 +154,11 @@ mod tests {
         let result = published(&schema);
         assert_eq!(
             result["properties"]["kind"],
-            json!({"type": "string", "enum": ["a", "b"]})
+            json!({
+                "type": "string",
+                "description": "Chooses which set of fields this call takes. One of: a, b.",
+                "enum": ["a", "b"]
+            })
         );
         assert_eq!(result["required"], json!(["company", "kind"]));
         assert_eq!(result["oneOf"], schema["oneOf"]);
@@ -122,9 +176,61 @@ mod tests {
         let result = published(&schema);
         assert_eq!(
             result["properties"],
-            json!({"target": {"type": "string", "enum": ["entry", "batch"]}})
+            json!({"target": {
+                "type": "string",
+                "description": "Chooses which set of fields this call takes. One of: entry, batch.",
+                "enum": ["entry", "batch"]
+            }})
         );
         assert_eq!(result["required"], json!(["target"]));
+    }
+
+    #[test]
+    fn described_branches_explain_each_tag_value() {
+        let schema = json!({
+            "type": "object",
+            "oneOf": [
+                {
+                    "description": "Select one entry by its ID.",
+                    "properties": {"target": {"const": "entry"}},
+                    "required": ["target"]
+                },
+                {
+                    "description": "Apply a list of statement lines",
+                    "properties": {"target": {"const": "batch"}},
+                    "required": ["target"]
+                }
+            ]
+        });
+        let result = published(&schema);
+        assert_eq!(
+            result["properties"]["target"]["description"],
+            json!(
+                "Chooses which set of fields this call takes. entry: Select one entry by its ID. \
+                 batch: Apply a list of statement lines."
+            )
+        );
+    }
+
+    #[test]
+    fn a_branch_without_a_description_falls_back_to_listing_the_values() {
+        let schema = json!({
+            "type": "object",
+            "oneOf": [
+                {
+                    "description": "Select one entry by its ID.",
+                    "properties": {"kind": {"const": "entry"}},
+                    "required": ["kind"]
+                },
+                {"properties": {"kind": {"const": 2}}, "required": ["kind"]}
+            ]
+        });
+        let result = published(&schema);
+        assert_eq!(
+            result["properties"]["kind"]["description"],
+            json!("Chooses which set of fields this call takes. One of: entry, 2.")
+        );
+        assert!(result["properties"]["kind"].get("type").is_none());
     }
 
     #[test]

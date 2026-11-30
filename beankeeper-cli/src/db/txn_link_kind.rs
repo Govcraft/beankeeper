@@ -75,7 +75,11 @@ impl JsonSchema for TxnLinkKind {
     }
 
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        json_schema!({"type": "string", "enum": Self::ALL.map(Self::as_str)})
+        json_schema!({
+            "type": "string",
+            "enum": Self::ALL.map(Self::as_str),
+            "description": "Relationship the link records: `transfer` (the two legs of one transfer), `refund` (source is the refund, target the original charge), `payment` (source is the payment, target the charge it paid), `adjustment` (source adjusts the target), `recategorization` (transactions related by a change of category) or `related` (any other relationship)."
+        })
     }
 }
 

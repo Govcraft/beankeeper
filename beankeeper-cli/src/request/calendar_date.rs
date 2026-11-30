@@ -10,7 +10,7 @@ use crate::error::CliError;
 
 /// A real calendar date. Text input accepts the CLI's legacy unpadded dates.
 #[derive(Clone, Copy, Debug, JsonSchema, PartialEq, Eq, Serialize)]
-#[schemars(transparent)]
+#[schemars(transparent, description = "Calendar date as YYYY-MM-DD.")]
 #[serde(transparent)]
 pub struct CalendarDateArg(#[schemars(with = "String")] NaiveDate);
 

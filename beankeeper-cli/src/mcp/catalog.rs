@@ -47,8 +47,30 @@ pub(super) fn input_schema<Input: JsonSchema>(name: &str) -> Map<String, Value> 
     );
     schema.remove("title");
     schema.remove("description");
+    schema.values_mut().for_each(unwrap_descriptions);
     union_tags::publish(&mut schema);
     schema
+}
+
+/// Join the wrapped lines of every description in `schema`.
+///
+/// A doc comment's line breaks are source layout. Published as they are, they
+/// would split a sentence in the middle for a client that shows the text.
+fn unwrap_descriptions(schema: &mut Value) {
+    match schema {
+        Value::Object(object) => {
+            for (key, value) in object.iter_mut() {
+                match value {
+                    Value::String(text) if key == "description" && text.contains('\n') => {
+                        *text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                    }
+                    _ => unwrap_descriptions(value),
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(unwrap_descriptions),
+        _ => {}
+    }
 }
 
 fn tool<Input: JsonSchema>(
@@ -298,5 +320,57 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn wrapped_description_lines_are_joined_wherever_they_are_nested() {
+        let mut schema = serde_json::json!({
+            "properties": {
+                "file": {"description": "Name of a statement file saved in the\n`imports` folder."},
+                "description": {"type": "string", "description": "Shown on the\n  journal."},
+                "lines": {"items": {"properties": {"memo": {"description": "One line."}}}}
+            },
+            "oneOf": [{"description": "Runs the\ntrend report.", "properties": {}}]
+        });
+        unwrap_descriptions(&mut schema);
+        assert_eq!(
+            schema,
+            serde_json::json!({
+                "properties": {
+                    "file": {"description": "Name of a statement file saved in the `imports` folder."},
+                    "description": {"type": "string", "description": "Shown on the journal."},
+                    "lines": {"items": {"properties": {"memo": {"description": "One line."}}}}
+                },
+                "oneOf": [{"description": "Runs the trend report.", "properties": {}}]
+            })
+        );
+    }
+
+    #[test]
+    fn no_published_description_contains_a_line_break() {
+        fn broken(value: &Value, found: &mut Vec<String>) {
+            match value {
+                Value::Object(object) => {
+                    for (key, value) in object {
+                        match value {
+                            Value::String(text) if key == "description" && text.contains('\n') => {
+                                found.push(text.clone());
+                            }
+                            _ => broken(value, found),
+                        }
+                    }
+                }
+                Value::Array(items) => items.iter().for_each(|item| broken(item, found)),
+                _ => {}
+            }
+        }
+        let mut found = Vec::new();
+        for entry in LedgerAccess::ReadWrite.catalog() {
+            broken(
+                &Value::Object((*entry.tool().input_schema).clone()),
+                &mut found,
+            );
+        }
+        assert!(found.is_empty(), "{found:#?}");
     }
 }

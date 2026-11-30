@@ -11,7 +11,10 @@ use serde::{Deserialize, Serialize};
 use super::{Events, ForecastSource};
 use crate::{error::CliError, output::amounts::MoneyField};
 
-/// One projected schedule occurrence explicitly designated to pay one open item.
+/// Statement that one scheduled occurrence pays one open invoice or bill, so
+/// the forecast counts the cash once. Format:
+/// scheduled:TEMPLATE:YYYY-MM-DD=open-item:DOCUMENT, the `scheduled_source_id`
+/// and `document_source_id` of a `possible_overlaps` row joined by `=`.
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(try_from = "String", into = "String")]
 #[schemars(with = "String")]

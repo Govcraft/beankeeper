@@ -34,13 +34,16 @@ use crate::{
     error::CliError,
 };
 
-/// Apply part of an existing payment to one invoice or bill.
+/// One amount of a payment applied to one issued invoice or bill.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AllocateItem {
-    /// The invoice or bill.
+    /// ID (doc_...) of the issued invoice or bill the amount applies to, from
+    /// `document_list`. Each document may appear once in the list.
     pub document_id: DocumentId,
-    /// Positive amount in integer minor units.
+    /// Amount applied to this document as a positive integer in minor units of
+    /// its currency, such as 12550 for 125.50 USD. It cannot exceed the
+    /// document's open balance.
     #[schemars(with = "u64")]
     pub amount_minor: PositiveMinorUnits,
 }
@@ -49,16 +52,20 @@ pub struct AllocateItem {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CreditInput {
-    /// The document being credited.
+    /// ID (doc_...) of the issued invoice or bill to credit, from `document_list`.
     pub document_id: DocumentId,
-    /// User-supplied credit note reference.
+    /// Credit note number chosen by the user, such as CN-1001: 1 to 64 ASCII
+    /// letters, digits, periods, underscores, slashes or hyphens.
     pub number: DocumentNumber,
-    /// One-based original line number.
+    /// Line of the original document to credit, counted from 1 in the order
+    /// shown by `document_show`.
     pub line: u32,
-    /// Positive amount in integer minor units.
+    /// Amount to credit as a positive integer in minor units of the document
+    /// currency, such as 12550 for 125.50 USD. For a line with VAT this is the
+    /// gross amount including VAT.
     #[schemars(with = "u64")]
     pub amount_minor: PositiveMinorUnits,
-    /// Effective accounting date.
+    /// Posting date of the credit as YYYY-MM-DD.
     #[schemars(with = "String")]
     pub date: NaiveDate,
 }
