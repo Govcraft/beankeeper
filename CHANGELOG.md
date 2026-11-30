@@ -6,6 +6,12 @@ releases use `beankeeper-cli-vX.Y.Z`; library releases have independent versions
 
 ## [Unreleased]
 
+## [0.45.0] - 2026-11-30
+
+This release changes only what the MCP server publishes about its tools, so
+agents can fill every call from the published schemas. The ledger schema stays
+at v58 and no tool, input or ledger behavior changed.
+
 ### Changed
 
 - Every MCP tool input now carries a description in its published schema: what the value is and its format, which tool returns an ID, revision, token or digest, and the default. Tool descriptions say when to use a tool instead of its neighbors, what a change fixes or locks, and how it is corrected. The top-level `kind` and `target` selectors of `report` and `txn_clear` are described too. A connection whose grant lists fewer tools drops each routing sentence that names a tool it does not list, and wrapped doc comment lines publish as one line. No tool, input or ledger behavior changed. ([#400](https://github.com/Govcraft/beankeeper/issues/400))
