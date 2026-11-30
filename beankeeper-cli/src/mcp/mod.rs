@@ -58,6 +58,7 @@ use crate::error::CliError;
 pub use crate::ledger_target::{LedgerTarget, NamedLedgerTarget};
 use crate::output::json::EnvelopeError;
 use crate::request::LedgerRequest;
+pub use neighbors::publish as drop_uncallable_mentions;
 use statement_file::{ImportFolder, StatementFileName, StatementFiles};
 use targets::OpenedLedger;
 

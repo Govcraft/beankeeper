@@ -24,8 +24,10 @@ static LEDGER_TOOLS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
 /// Drop, from each listed tool's description, the sentences that name a
 /// ledger tool the list does not offer.
 ///
-/// A list that offers every ledger tool is left untouched.
-pub(super) fn publish(tools: &mut [Tool]) {
+/// A list that offers every ledger tool is left untouched. Every list this
+/// crate publishes is already filtered; a host that narrows a list, such as
+/// one from `LedgerAccess::tools`, filters the list it publishes again.
+pub fn publish(tools: &mut [Tool]) {
     let listed: HashSet<String> = tools.iter().map(|tool| tool.name.to_string()).collect();
     if LEDGER_TOOLS.iter().all(|tool| listed.contains(*tool)) {
         return;
