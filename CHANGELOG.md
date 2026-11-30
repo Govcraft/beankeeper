@@ -6,6 +6,14 @@ releases use `beankeeper-cli-vX.Y.Z`; library releases have independent versions
 
 ## [Unreleased]
 
+### Added
+
+- `beankeeper_cli::mcp::drop_uncallable_mentions` lets a host that lists fewer ledger tools than it received drop the description sentences that name the tools it left out, as the CLI already does for its own lists.
+
+### Changed
+
+- The MCP descriptions of `contractor_tax_preview`, `contractor_tax_worksheet`, `inform_preference_show`, `project_create`, `tax_report`, `tax_list`, `audit_receipts`, `financial_summary` and `bank_feed_post` now say what each returns, its defaults and refusals, and which neighboring tool to use instead. `contractor_tax_preview` explains which older 1099 annotations it lists, and `audit_receipts` no longer mentions a ledger input it does not have. No tool, input or ledger behavior changed.
+
 ## [0.45.0] - 2026-11-30
 
 This release changes only what the MCP server publishes about its tools, so
