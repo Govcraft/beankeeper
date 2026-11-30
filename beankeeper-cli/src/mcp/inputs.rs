@@ -280,9 +280,9 @@ pub(crate) struct AccountList {
     /// Set true to include debit, credit, and balance totals. Defaults to false.
     #[serde(default)]
     pub with_balances: bool,
-    /// First date of activity counted in balance totals, inclusive, as YYYY-MM-DD. Used with `with_balances`; omit for no start date.
+    /// First date of activity counted in balance totals, inclusive, as YYYY-MM-DD, on or before `to`. Ignored unless `with_balances` is true; omit for no start date.
     pub from: Option<Date>,
-    /// Last date of activity counted in balance totals, inclusive, as YYYY-MM-DD. Used with `with_balances`; omit for no end date.
+    /// Last date of activity counted in balance totals, inclusive, as YYYY-MM-DD. Ignored unless `with_balances` is true; omit for no end date.
     pub to: Option<Date>,
     /// ISO 4217 currency of the balance totals. Required when the company uses several currencies.
     #[serde(default, deserialize_with = "deserialize_optional_currency")]
@@ -969,7 +969,8 @@ pub(crate) struct LedgerSetupStatementReceipt {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct LedgerSetupBegin {
-    /// Name of the setup agent that will use the credential.
+    /// Name of the setup agent that will use the credential: 1 to 63 lowercase letters and underscores,
+    /// starting and ending with a letter, such as `llm_setup`. A new agent identity is created under it.
     pub name: String,
     /// Base64-encoded Ed25519 public key of the setup agent. The credential is issued for this key.
     pub public_key: String,
@@ -1048,7 +1049,7 @@ pub(crate) struct LedgerSetupBookUpdate {
     /// The book and request this call applies to: an object with `company`, the active `generation` and a retry `reference`.
     #[serde(deserialize_with = "deserialize_structured")]
     pub target: SetupTarget<Generation>,
-    /// Positive `revision` number of the book's current profile, as shown by `ledger_setup_book_show`. This update replaces that revision.
+    /// Positive `revision` number of the book's current profile, as returned in `profile.revision` by `ledger_setup_book_show`. This update replaces that revision.
     pub supersedes: ProfileRevision,
     /// Replacement profile: an object with `purpose`, `base_currency` and `fiscal_year_start`.
     #[serde(deserialize_with = "deserialize_structured")]
@@ -1242,7 +1243,7 @@ pub(crate) enum TxnClear {
         date: Option<Date>,
         /// Statement identifier stored on the clearing, such as 2026-01. With the entry it forms the idempotency key for retries. Omit for none.
         statement: Option<String>,
-        /// Clearing state to set: cleared (default), reconciled or uncleared. An amount cannot be sent with uncleared.
+        /// Clearing state to set: cleared (default), reconciled or uncleared. An amount cannot be sent with uncleared. `uncleared` deletes the entry's clearings, or only those carrying `statement` when it is given; clearings of a completed statement are refused until `audit_undo` reverses its receipt.
         status: Option<ClearanceArg>,
     },
     /// Select the entry on an account by transaction reference.
@@ -1258,7 +1259,7 @@ pub(crate) enum TxnClear {
         date: Option<Date>,
         /// Statement identifier stored on the clearing, such as 2026-01. With the entry it forms the idempotency key for retries. Omit for none.
         statement: Option<String>,
-        /// Clearing state to set: cleared (default), reconciled or uncleared.
+        /// Clearing state to set: cleared (default), reconciled or uncleared. `uncleared` deletes the entry's clearings, or only those carrying `statement` when it is given; clearings of a completed statement are refused until `audit_undo` reverses its receipt.
         status: Option<ClearanceArg>,
     },
     /// Apply in-memory statement lines to the selected account.
@@ -1273,7 +1274,7 @@ pub(crate) enum TxnClear {
         date: Option<Date>,
         /// Statement identifier stored on each clearing, such as 2026-01. With the entry it forms the idempotency key for retries. Omit for none.
         statement: Option<String>,
-        /// Clearing state to set: cleared (default), reconciled or uncleared. Line amounts cannot be sent with uncleared.
+        /// Clearing state to set: cleared (default), reconciled or uncleared. Line amounts cannot be sent with uncleared. `uncleared` deletes the entry's clearings, or only those carrying `statement` when it is given; clearings of a completed statement are refused until `audit_undo` reverses its receipt.
         status: Option<ClearanceArg>,
     },
 }
@@ -1397,7 +1398,7 @@ pub(crate) struct CashForecastInput {
     /// Scenario adjustments as strings such as `posted:123=move:2026-12-15`. Defaults to none.
     #[serde(default)]
     pub adjust: Vec<String>,
-    /// Confirmed source links as strings of the form `scheduled:TEMPLATE:DATE=open-item:DOCUMENT`. Defaults to none.
+    /// Confirmed source links as strings of the form `scheduled:TEMPLATE:DATE=open-item:DOCUMENT`: the `scheduled_source_id` and `document_source_id` of a `possible_overlaps` row from an earlier cash forecast, joined by `=`. Each linked occurrence is counted once. Defaults to none.
     #[serde(default)]
     pub link_sources: Vec<crate::commands::report_forecast::ForecastLink>,
 }
@@ -1866,7 +1867,7 @@ pub(crate) struct SecurityCreate {
     pub symbol: Text<SecuritySymbol>,
     /// Display name of the security, such as Acme Corp Common Stock.
     pub name: String,
-    /// ISO 4217 currency the security is quoted in; it is fixed once created. Omit for the default quotation currency.
+    /// ISO 4217 currency the security is quoted in; it is fixed once created. Defaults to USD.
     #[serde(default, deserialize_with = "deserialize_optional_currency")]
     #[schemars(with = "Option<Text<Currency>>")]
     pub currency: Option<Currency>,
@@ -2008,7 +2009,7 @@ pub(crate) struct SummaryOptions {
     /// Codes of the receivable asset accounts. Defaults to the accounts named receivable.
     #[serde(default, deserialize_with = "deserialize_structured")]
     pub receivable_account: Vec<Account>,
-    /// Show open card holds older than this many days.
+    /// Report an open card hold as stale once it is strictly older than this many days. Defaults to 7.
     #[serde(default)]
     pub stale_hold_age_days: StaleHoldAge,
     /// Set true to match receivables and payables within each counterparty instead of combining all records. Defaults to false.

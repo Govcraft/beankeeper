@@ -29,8 +29,10 @@ pub(crate) struct PayrollPreview {
     /// integer minor units. Components are `gross_wages`, `reimbursements`, `employer_taxes`,
     /// `employer_benefits` and `provider_fees` (debits, mapped to expense accounts) and
     /// `net_pay`, `tax_withholdings`, `benefit_withholdings` and `funding_clearing` (credits,
-    /// mapped to liability accounts); each side must total `total_minor`. A Gusto totals
-    /// export under `gusto` in place of `run` is also accepted.
+    /// mapped to liability accounts); each side must total `total_minor`. Instead of `run`, a
+    /// processed regular or off-cycle Gusto run may be sent as `gusto`: `processed`, `organization`,
+    /// `run_id`, `revision`, `period`, `check_date`, `kind` and `totals` with decimal USD strings,
+    /// where every total except gross pay, net pay and employee and employer taxes must be zero.
     #[schemars(length(max = 65536))]
     export_json: String,
 }

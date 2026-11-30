@@ -13,8 +13,8 @@ use crate::{error::CliError, output::amounts::MoneyField};
 
 /// Statement that one scheduled occurrence pays one open invoice or bill, so
 /// the forecast counts the cash once. Format:
-/// scheduled:TEMPLATE:YYYY-MM-DD=open-item:DOCUMENT, where TEMPLATE is the
-/// schedule ID and DOCUMENT the document ID (doc_...).
+/// scheduled:TEMPLATE:YYYY-MM-DD=open-item:DOCUMENT, the `scheduled_source_id`
+/// and `document_source_id` of a `possible_overlaps` row joined by `=`.
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(try_from = "String", into = "String")]
 #[schemars(with = "String")]

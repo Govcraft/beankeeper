@@ -4,9 +4,9 @@
 //! property, at the top level and inside objects and lists, carries a
 //! `description`. A new input without one fails here.
 
-use super::LedgerAccess;
+use super::{DemoLedgerTool, LedgerAccess, host::HostToolHandler};
 use serde_json::{Map, Value};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, path::PathBuf};
 
 /// Inputs published without a description, as `(tool, path)`.
 ///
@@ -80,13 +80,22 @@ fn join(path: &str, name: &str) -> String {
     }
 }
 
-/// Every undescribed input of every tool an owner connection publishes.
+/// Every undescribed input of every ledger tool an owner connection publishes,
+/// and of the host tools composed beside them.
 fn published_gaps() -> BTreeSet<Input> {
-    LedgerAccess::ReadWrite
+    let ledger = LedgerAccess::ReadWrite
         .catalog()
         .iter()
-        .flat_map(|entry| {
-            let tool = entry.tool();
+        .map(|entry| entry.tool().clone())
+        .collect::<Vec<_>>();
+    let host = DemoLedgerTool::new(PathBuf::new(), None)
+        .tools()
+        .into_iter()
+        .map(|entry| entry.tool);
+    ledger
+        .into_iter()
+        .chain(host)
+        .flat_map(|tool| {
             let name = tool.name.to_string();
             undescribed(&Value::Object((*tool.input_schema).clone()))
                 .into_iter()

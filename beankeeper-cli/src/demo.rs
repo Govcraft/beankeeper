@@ -127,8 +127,8 @@ pub struct DemoBookProfile {
     /// it.
     pub(crate) industry: DemoIndustry,
     /// Financial accounts to include, at most 32, in the order given. Kinds
-    /// may repeat. Defaults to none; a book with no cash account still gets a
-    /// checking account.
+    /// may repeat. Defaults to none; a book with neither a checking nor a cash
+    /// account gets a checking account.
     #[schemars(length(max = MAX_ACCOUNTS))]
     pub(crate) accounts: Vec<DemoAccountProfile>,
 }
@@ -156,8 +156,8 @@ impl DemoBookProfile {
 #[serde(default, deny_unknown_fields)]
 pub struct DemoCurrencyChoices {
     /// Three-letter ISO 4217 code of the main currency, such as USD. Defaults
-    /// to the currency the demo supports for `country`, for example MXN for
-    /// MX, otherwise USD.
+    /// to the national currency of `country`, such as MXN for MX or EUR for
+    /// DE, and to USD for a country the demo has no currency for.
     primary: Option<Text<Currency>>,
     /// Further ISO 4217 currency codes the books use, at most 9, each
     /// different from the primary and from each other. Defaults to none.
