@@ -124,7 +124,8 @@ macro_rules! checked_text {
 }
 
 checked_text!(
-    /// User-selected book-unique project code.
+    /// Project code chosen by the user and unique within the company, such as
+    /// WEB-2026: 1 to 64 ASCII letters, digits, periods, underscores or hyphens.
     ProjectCode,
     InvalidCode,
     |value: &str| !value.is_empty()
@@ -135,13 +136,15 @@ checked_text!(
 );
 
 checked_text!(
-    /// A bounded project or work description.
+    /// Project name or work description: 1 to 200 characters without control
+    /// characters.
     ProjectLabel,
     InvalidLabel,
     |value: &str| !value.is_empty() && value.len() <= 200 && !value.chars().any(char::is_control)
 );
 
-/// Minutes worked on one dated record.
+/// Whole minutes worked on one day, from 1 through 1440, such as 90 for an
+/// hour and a half.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(try_from = "u16", into = "u16")]
 pub struct WorkMinutes(#[schemars(range(min = 1, max = 1440))] u16);
@@ -182,7 +185,8 @@ impl FromStr for WorkMinutes {
     }
 }
 
-/// A positive per-hour rate in minor units.
+/// Positive hourly billing rate as an integer in minor units of the project
+/// currency, such as 15000 for 150.00 USD per hour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(transparent)]
 pub struct BillingRate(#[schemars(with = "u64")] PositiveMinorUnits);
@@ -218,6 +222,9 @@ impl From<PositiveMinorUnits> for BillingRate {
     Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema, clap::ValueEnum,
 )]
 #[serde(rename_all = "snake_case")]
+#[schemars(
+    description = "Whether the cost or work can be invoiced to the project customer: `internal` (tracked for the project but never invoiced, the default) or `billable` (may be included in a project invoice)."
+)]
 pub enum BillableState {
     /// Counts as work or cost without entering a customer invoice.
     #[default]
@@ -242,17 +249,20 @@ impl From<bool> for BillableState {
     }
 }
 
-/// Validated company-contained project terms.
+/// Terms of a new project: its code, name, customer and currency.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectTerms {
-    /// Code unique within the company.
+    /// Project code chosen by the user and unique within the company, such as
+    /// WEB-2026: 1 to 64 ASCII letters, digits, periods, underscores or hyphens.
     pub code: ProjectCode,
-    /// Human-readable project name.
+    /// Project name of 1 to 200 characters, such as "Website redesign".
     pub name: ProjectLabel,
-    /// Active customer used for project invoices.
+    /// Counterparty ID (party_...) of the active customer the project invoices,
+    /// from `counterparty_create` or `counterparty_list`.
     pub customer: CounterpartyId,
-    /// Currency for every amount in the project.
+    /// Three-letter ISO 4217 currency code, such as USD, for every amount in
+    /// the project.
     #[schemars(with = "String")]
     pub currency: Currency,
 }
@@ -279,20 +289,26 @@ impl Project {
     }
 }
 
-/// A dated piece of work submitted to a project.
+/// One day's work on a project: the date, minutes, description and optional
+/// hourly billing rate.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WorkInput {
-    /// Project that received the work.
+    /// Project ID (project_...) that the work belongs to, from `project_create`
+    /// or `project_list`. The project must not be archived.
     pub project: ProjectId,
-    /// Calendar day on which it occurred.
+    /// Day the work was done, as YYYY-MM-DD.
     #[schemars(with = "String")]
     pub date: NaiveDate,
-    /// Bounded integer work minutes.
+    /// Whole minutes worked that day, from 1 through 1440, such as 90 for an
+    /// hour and a half.
     pub minutes: WorkMinutes,
-    /// What was done.
+    /// What was done, in 1 to 200 characters. It becomes the invoice line text
+    /// when the work is billed.
     pub description: ProjectLabel,
-    /// Optional billable hourly rate. Without a rate the work is internal.
+    /// Hourly billing rate as a positive integer in minor units of the project
+    /// currency, such as 15000 for 150.00 USD per hour. Omit for internal work
+    /// that is never invoiced.
     pub rate_minor: Option<BillingRate>,
 }
 
@@ -312,12 +328,16 @@ pub struct TimeEntry {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct SplitInput {
-    /// Project to attribute.
+    /// Project ID (project_...) that receives this share, from `project_create`
+    /// or `project_list`. Each project may appear once per line.
     pub project: ProjectId,
-    /// Exact amount in the journal currency's minor units.
+    /// Share of the line as a positive integer in minor units of the journal
+    /// currency, such as 12550 for 125.50 USD. Shares cannot total more than
+    /// the line amount.
     #[schemars(with = "u64")]
     pub amount_minor: PositiveMinorUnits,
-    /// Mark only positive expenses for rebilling.
+    /// Whether the share is `billable` to the project customer or `internal`.
+    /// Only a share of an expense debit can be billable. Defaults to internal.
     #[serde(default)]
     pub billable: BillableState,
 }
@@ -409,7 +429,7 @@ pub(in crate::db) fn check_splits(
     Ok(remainder)
 }
 
-/// A whole calendar month used for an expense budget.
+/// Calendar month as YYYY-MM, such as 2026-03.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(try_from = "String", into = "String")]
 #[schemars(with = "String")]
@@ -471,24 +491,31 @@ impl fmt::Display for ProjectMonth {
     }
 }
 
-/// Input for a monthly project expense budget.
+/// Expense target for one project in one calendar month.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectBudgetInput {
-    /// Project being planned.
+    /// Project ID (project_...) the budget applies to, from `project_create` or
+    /// `project_list`.
     pub project: ProjectId,
-    /// Whole calendar month.
+    /// Budget month as YYYY-MM, such as 2026-03.
     pub month: ProjectMonth,
-    /// Expense target in integer minor units.
+    /// Expense target for the month as an integer in minor units of the project
+    /// currency, such as 250000 for 2500.00 USD. It replaces any earlier target
+    /// for that month.
     pub amount_minor: u64,
 }
 
-/// A billable item eligible to be used exactly once per active invoice line.
+/// One billable item to put on the invoice, as listed by `project_unbilled`:
+/// {"kind": "time", "id": "timeentry_..."} or {"kind": "expense", "id":
+/// "projectsplit_..."}. Each item can be on one active invoice only.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", content = "id", rename_all = "snake_case")]
 pub enum BillingSource {
-    /// An approved time entry.
+    /// Approved billable time. `id` is the time entry ID (timeentry_...) from
+    /// `project_unbilled` or `project_time`.
     Time(TimeEntryId),
-    /// A positive assigned expense.
+    /// A billable expense share. `id` is the project split ID
+    /// (projectsplit_...) from `project_unbilled` or `project_split`.
     Expense(ProjectSplitId),
 }

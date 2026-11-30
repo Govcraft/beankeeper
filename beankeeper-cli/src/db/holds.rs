@@ -31,11 +31,14 @@ use crate::{
     identity::{Granted, Post, Propose},
 };
 
-/// The posting status shared by the balanced journal's entries.
+/// Posting status of every line of the transaction: `pending` for a card
+/// authorization hold that has not settled yet, or `posted` (the default) for
+/// actual movement.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum EntryStatus {
-    /// A card authorization that affects available funds.
+    /// A card authorization hold that affects available funds and has not
+    /// settled. Settle it later with `txn_settle_hold`.
     Pending,
     /// Actual movement recorded in the books.
     #[default]

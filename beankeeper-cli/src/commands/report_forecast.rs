@@ -42,6 +42,9 @@ const MAX_OVERLAP_EXAMPLES: usize = 200;
     Debug, Clone, Copy, clap::ValueEnum, serde::Deserialize, serde::Serialize, schemars::JsonSchema,
 )]
 #[serde(rename_all = "snake_case")]
+#[schemars(
+    description = "Width of each cash forecast period: `weekly` or `monthly`. The report tool defaults to weekly."
+)]
 pub(crate) enum ForecastCadenceArg {
     Weekly,
     Monthly,

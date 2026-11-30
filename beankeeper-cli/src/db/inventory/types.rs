@@ -180,18 +180,33 @@ impl From<StockQuantity> for String {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ItemTerms {
+    /// Stock-keeping code, unique in the company: 1 to 64 ASCII letters, digits, periods,
+    /// underscores or hyphens, such as WIDGET-1001. Stored in uppercase.
     pub sku: Sku,
+    /// Display name of the item, such as Blue widget. Nonblank.
     #[schemars(with = "String")]
     pub name: AccountName,
+    /// Unit that quantities are counted in, such as each or kg: 1 to 24 characters with no
+    /// control characters.
     pub unit: StockUnit,
+    /// Three-letter ISO 4217 currency code that the item is valued in, such as USD. It must be
+    /// the company's functional currency.
     #[schemars(with = "String")]
     pub currency: Currency,
+    /// Asset account code that carries the value of stock on hand, as listed by
+    /// `account_list`. The four item accounts must be active and all different.
     #[schemars(with = "String")]
     pub stock_account: AccountCode,
+    /// Expense account code charged with the FIFO cost of goods when stock is issued, as
+    /// listed by `account_list`.
     #[schemars(with = "String")]
     pub cogs_account: AccountCode,
+    /// Liability account code for goods received but not yet billed, as listed by
+    /// `account_list`. Receipts credit it, and the vendor bill line must post to it.
     #[schemars(with = "String")]
     pub receiving_clearing: AccountCode,
+    /// Expense account code that absorbs count adjustments, as listed by `account_list`: found
+    /// stock is credited to it and shrinkage is debited.
     #[schemars(with = "String")]
     pub adjustment_account: AccountCode,
 }
@@ -267,26 +282,52 @@ pub(crate) struct Movement {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum MovementInput {
+    /// Stock received from a vendor. Creates a FIFO lot, debits the stock account and credits
+    /// receiving clearing.
     Receipt {
+        /// Counterparty ID (`party_...`) of the supplying vendor, as returned by
+        /// `counterparty_create` and listed by `counterparty_list`. Must be an active vendor.
         vendor: CounterpartyId,
+        /// Total cost of the whole received quantity, not a unit cost, as a positive integer in
+        /// the item currency's minor units, such as 12550 for 125.50 USD.
         #[schemars(with = "i64", range(min = 1))]
         total_minor: PositiveMinorUnits,
     },
+    /// Stock shipped or used. Relieves the oldest lots at FIFO cost, debits cost of goods sold
+    /// and credits the stock account.
     Issue {
+        /// Counterparty ID (`party_...`) of the customer the stock went to, as listed by
+        /// `counterparty_list`. Optional; omit for an issue with no customer.
         customer: Option<CounterpartyId>,
     },
+    /// Stock a customer sent back. Restores it at the original issue cost, limited to the
+    /// quantity of that issue not already returned.
     CustomerReturn {
+        /// Movement ID (`stockmove_...`) of the earlier issue of the same item, as returned by
+        /// `inventory_move` and listed by `inventory_movements`.
         shipment: StockMovementId,
     },
+    /// Stock sent back to the vendor. Relieves the lot of the named receipt at its cost and
+    /// reverses the receiving clearing credit.
     SupplierReturn {
+        /// Movement ID (`stockmove_...`) of the earlier receipt of the same item, as returned by
+        /// `inventory_move` and listed by `inventory_movements`.
         receipt: StockMovementId,
     },
+    /// Stock found in a count. Adds a lot at the cost you assign, offset to the adjustment
+    /// account.
     CountIn {
+        /// Total cost assigned to the found quantity, as a nonnegative integer in the item
+        /// currency's minor units, such as 12550 for 125.50 USD. 0 adds the stock at no cost.
         #[schemars(range(min = 0))]
         total_minor: i64,
+        /// Why the count differs from the records, in 1 to 512 bytes.
         reason: String,
     },
+    /// Stock missing in a count. Relieves the oldest lots at FIFO cost and debits the
+    /// adjustment account.
     CountOut {
+        /// Why the count differs from the records, in 1 to 512 bytes.
         reason: String,
     },
 }

@@ -21,7 +21,16 @@ use super::{Export, PayrollAction, PayrollRequest};
 #[serde(deny_unknown_fields)]
 pub(crate) struct PayrollPreview {
     company: Text<CompanySlug>,
-    /// Aggregate payroll export encoded as JSON. Exclude individual payroll and employee data.
+    /// Aggregate payroll run as a JSON string of at most 64 KiB, with no employee-level data.
+    /// Shape: `{"run": {"key": {"provider", "organization", "run"}, "revision": 1, "kind":
+    /// "regular" | "off_cycle" | "reversal", "period": {"start", "end"}, "pay_date",
+    /// "currency", "total_minor", "components": [{"component", "amount_minor"}], "reverses":
+    /// null}, "accounts": [{"component", "code"}]}`. Dates are YYYY-MM-DD and amounts are
+    /// integer minor units. Components are `gross_wages`, `reimbursements`, `employer_taxes`,
+    /// `employer_benefits` and `provider_fees` (debits, mapped to expense accounts) and
+    /// `net_pay`, `tax_withholdings`, `benefit_withholdings` and `funding_clearing` (credits,
+    /// mapped to liability accounts); each side must total `total_minor`. A Gusto totals
+    /// export under `gusto` in place of `run` is also accepted.
     #[schemars(length(max = 65536))]
     export_json: String,
 }
@@ -30,10 +39,12 @@ pub(crate) struct PayrollPreview {
 #[serde(deny_unknown_fields)]
 pub(crate) struct PayrollImport {
     company: Text<CompanySlug>,
-    /// The same aggregate JSON export that was previewed.
+    /// The same aggregate JSON export string that was passed to `payroll_preview`, unchanged.
+    /// See that tool's `export_json` for the shape.
     #[schemars(length(max = 65536))]
     export_json: String,
-    /// Reviewed digest returned by `payroll_preview`.
+    /// Review digest returned by `payroll_preview` for this exact export and company, as 64
+    /// lowercase hexadecimal characters. The import fails if the export no longer matches it.
     digest: Text<Sha256Hex>,
 }
 
@@ -41,10 +52,21 @@ pub(crate) struct PayrollImport {
 #[serde(deny_unknown_fields)]
 pub(crate) struct PayrollFund {
     company: Text<CompanySlug>,
+    /// Payroll run ID (`payroll_...`) returned by `payroll_import`. The run's journal must be
+    /// posted, not a pending proposal.
     payroll: Text<PayrollRunId>,
+    /// Entry ID of the liability credit in the payroll journal that this payment settles, as
+    /// listed under liabilities by `payroll_show`.
     liability_entry: EntryId,
+    /// Transaction ID of the posted withdrawal or remittance that paid the liability, as
+    /// listed by `txn_list`. It cannot be the payroll journal itself.
     payment_transaction: TransactionId,
+    /// Entry ID of the debit line in `payment_transaction` on the same liability account, as
+    /// shown by `txn_show`.
     payment_entry: EntryId,
+    /// Amount to apply, as a positive integer in the payroll currency's minor units, such as
+    /// 12550 for 125.50 USD. It cannot exceed the unpaid liability or the unapplied part of
+    /// the payment entry.
     #[schemars(with = "i64", range(min = 1))]
     amount_minor: PositiveMinorUnits,
 }
@@ -53,6 +75,7 @@ pub(crate) struct PayrollFund {
 #[serde(deny_unknown_fields)]
 pub(crate) struct PayrollShow {
     company: Text<CompanySlug>,
+    /// Payroll run ID (`payroll_...`) returned by `payroll_import`.
     payroll: Text<PayrollRunId>,
 }
 

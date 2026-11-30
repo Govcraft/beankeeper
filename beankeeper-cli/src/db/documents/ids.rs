@@ -72,10 +72,13 @@ macro_rules! document_ids {
 }
 
 document_ids! {
-    /// A sales invoice or vendor bill ID.
+    /// Invoice or bill ID (doc_...) returned by `document_draft` and listed by
+    /// `document_list`.
     DocumentId => "doc",
-    /// An immutable allocation of a posting against a document.
+    /// Allocation ID (alloc_...) returned by `document_allocate` and listed by
+    /// `document_allocations`.
     AllocationId => "alloc",
-    /// A frozen request for an owner to review.
+    /// Document proposal ID (docreview_...) returned by `document_issue` when a
+    /// separate reviewer must approve, and listed by `document_proposals`.
     DocumentReviewId => "docreview",
 }

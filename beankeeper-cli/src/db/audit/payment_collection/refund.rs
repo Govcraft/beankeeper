@@ -112,8 +112,11 @@ pub(super) fn record_evidence(
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RefundSettlement {
+    /// Stripe refund ID (`re_...`) whose evidence is already recorded, by
+    /// `collection_report_evidence` or a signed delivery. Listed by `collection_refunds`.
     pub refund: StripeRefundId,
-    /// An open accounting date on or after both the payment and refund.
+    /// Accounting date as YYYY-MM-DD for the refund journal. It must be in an open period and
+    /// on or after both the original receipt and the refund.
     pub booked_on: CalendarDateArg,
 }
 

@@ -130,8 +130,12 @@ impl From<ClaimError> for CliError {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ExpenseSplit {
+    /// Expense account code to charge, as listed by `account_list`. It must be an active
+    /// expense account in the functional currency, and each account may appear only once.
     #[schemars(with = "Text<AccountCode>")]
     pub(crate) account: AccountCode,
+    /// Portion charged to this account, as a positive integer in the currency's minor units,
+    /// such as 4500 for 45.00 USD.
     #[schemars(with = "i64", range(min = 1))]
     pub(crate) amount_minor: PositiveMinorUnits,
 }
@@ -140,11 +144,20 @@ pub(crate) struct ExpenseSplit {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum ClaimFunding {
+    /// The claimant paid personally and is owed the money. Approval posts a journal that debits
+    /// the split accounts and credits the payable account.
     Reimbursable {
+        /// Liability account code that holds the amount owed to the claimant, as listed by
+        /// `account_list`. It must be an active liability account in the functional currency.
         #[schemars(with = "Text<AccountCode>")]
         payable: AccountCode,
     },
+    /// The expense is already posted as a company card purchase. Approval attaches the receipt
+    /// to that transaction and posts no new journal.
     CompanyCard {
+        /// Transaction ID of the posted card purchase, as returned by `txn_post` and listed by
+        /// `txn_list`. Its debits must match the splits exactly, with one further line crediting
+        /// the card or bank account.
         transaction: TransactionId,
     },
 }
@@ -152,18 +165,34 @@ pub(crate) enum ClaimFunding {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ClaimTerms {
+    /// Counterparty ID (`party_...`) of the person who incurred the expense, as returned by
+    /// `counterparty_create` and listed by `counterparty_list`. Must be active; an amendment
+    /// cannot change it.
     pub(crate) claimant: CounterpartyId,
+    /// Receipt intake ID (`receiptin_...`) of the supporting file, returned by
+    /// `expense_claim_receipt_intake`. An amendment cannot change it.
     pub(crate) receipt: ReceiptIntakeId,
+    /// Name of the merchant that was paid, such as Acme Office Supply. Nonblank.
     #[schemars(with = "Text<AccountName>")]
     pub(crate) merchant: AccountName,
+    /// Date the expense was incurred, as YYYY-MM-DD. Approving a reimbursable claim posts its
+    /// journal on this date.
     #[schemars(with = "crate::request::CalendarDateArg")]
     pub(crate) incurred_on: NaiveDate,
+    /// Three-letter ISO 4217 currency code of the expense, such as USD. It must be the
+    /// company's functional currency.
     #[schemars(with = "Text<Currency>")]
     pub(crate) currency: Currency,
+    /// Confirmed receipt total, as a positive integer in the currency's minor units, such as
+    /// 12550 for 125.50 USD. The splits must add up to exactly this amount.
     #[schemars(with = "i64", range(min = 1))]
     pub(crate) amount_minor: PositiveMinorUnits,
+    /// Allocation of the total across 1 to 20 distinct expense accounts. The split amounts
+    /// must sum to `amount_minor`.
     #[schemars(length(min = 1, max = 20))]
     pub(crate) splits: Vec<ExpenseSplit>,
+    /// How the expense was paid. Set `kind` to `reimbursable` when the claimant paid and is
+    /// owed the money, or `company_card` when it is already posted as a company card purchase.
     pub(crate) funding: ClaimFunding,
 }
 

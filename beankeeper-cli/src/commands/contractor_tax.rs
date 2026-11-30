@@ -85,7 +85,9 @@ fn parse_review(raw: &str) -> Result<Box<PaymentReview>, CliError> {
         .map_err(|error| CliError::Validation(format!("invalid payment review: {error}")))
 }
 
-/// A file name beneath the private, host-selected contractor artifact directory.
+/// Plain file name ending in .json inside the host's private contractor
+/// artifact directory, such as w9-acme.json: up to 80 letters, digits,
+/// underscores or hyphens before the extension. Send the name only, not a path.
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(try_from = "String")]
 #[schemars(with = "String")]

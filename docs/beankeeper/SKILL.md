@@ -1139,6 +1139,16 @@ when translating the owner's answer to a setting.
 | Review costs, assets or stock | Use `project_report` for profitability and unbilled costs, `expense_claim_submit` to route a claim for review, `fixed_asset_preview` to preview book depreciation, and `inventory_valuation` for FIFO stock value. [Projects](references/commands.md#project-accounting) · [Expense claims](https://github.com/Govcraft/beankeeper/blob/main/docs/expense-claims.md) · [Fixed assets](https://github.com/Govcraft/beankeeper/blob/main/docs/fixed-assets.md) · [Inventory](https://github.com/Govcraft/beankeeper/blob/main/docs/inventory.md) |
 | Prepare payroll or tax records | Preview aggregate payroll with `payroll_preview`, import with the reviewed digest, and match actual withdrawals with `payroll_fund`. Use `tax_report` for UK GBP invoice VAT, and `contractor_tax_worksheet` for the 2025 US Form 1099-NEC worksheet. Keep W-9 materials on the configured private host path. [Payroll](references/commands.md#import-finalized-payroll) · [VAT](https://github.com/Govcraft/beankeeper/blob/main/docs/document-vat.md) · [Contractor tax](https://github.com/Govcraft/beankeeper/blob/main/docs/contractor-tax.md) |
 
+Each tool description says when to use the tool, which neighbor to use
+otherwise, what a change locks and how it is corrected. Each input in the
+schema says what the value is and which tool returns it. Journals owned by a
+register or workflow are refused by `txn_reverse`: correct an issued document
+with `document_credit`, an approved unpaid expense claim with
+`expense_claim_void`, and a stock movement with a return or count adjustment.
+A fixed asset disposal, an investment trade, and archiving a counterparty or
+project have no reverse tool, so confirm them with the owner first. See
+[Choose between neighboring tools](references/commands.md#choose-between-neighboring-tools).
+
 Keep provider keys and raw provider deliveries on the configured host. Check
 the tool result for the posting or proposal status before describing a
 financial write as complete.

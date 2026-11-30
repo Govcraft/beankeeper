@@ -113,17 +113,25 @@ pub(super) fn record_evidence(
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PayoutManifest {
+    /// Stripe payout ID (`po_...`) whose evidence is already recorded, by
+    /// `collection_report_evidence` or a signed delivery. Listed by `collection_payouts`.
     pub payout: StripePayoutId,
-    /// Payment intents included by Stripe in this payout's balance report.
+    /// Stripe `PaymentIntent` IDs (`pi_...`) of the recorded receipts that Stripe included in this
+    /// payout's balance report: 1 to 1,000, each once.
     pub payments: Vec<StripePaymentIntentId>,
-    /// Refund IDs included by Stripe in this payout's balance report.
+    /// Stripe refund IDs (`re_...`) that Stripe deducted in this payout's balance report: at
+    /// most 1,000, each once. Defaults to none.
     #[serde(default)]
     pub refunds: Vec<StripeRefundId>,
-    /// Processor fees charged against the included receipts.
+    /// Processor fees deducted from the payout, as a nonnegative integer in minor units, such
+    /// as 395 for 3.95 USD. It must equal any fees reported with the payout evidence.
     #[schemars(range(min = 0))]
     pub fees_minor: i64,
+    /// Asset account code of the bank account that received the deposit, as listed by
+    /// `account_list`. It must differ from the receipts' processor clearing account.
     #[schemars(with = "String")]
     pub bank_account: AccountCode,
+    /// Expense account code charged with the processor fees, as listed by `account_list`.
     #[schemars(with = "String")]
     pub fee_account: AccountCode,
 }

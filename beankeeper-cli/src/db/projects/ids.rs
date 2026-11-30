@@ -72,10 +72,13 @@ macro_rules! project_ids {
 }
 
 project_ids! {
-    /// Stable identity of a project in a company.
+    /// Project ID (project_...) returned by `project_create` and listed by
+    /// `project_list`.
     ProjectId => "project",
-    /// Immutable submitted work record.
+    /// Time entry ID (timeentry_...) returned by `project_record` and listed by
+    /// `project_time` and `project_unbilled`.
     TimeEntryId => "timeentry",
-    /// One allocation of a journal entry to a project.
+    /// Project split ID (projectsplit_...) returned by `project_split` and listed
+    /// by `project_unbilled`.
     ProjectSplitId => "projectsplit",
 }

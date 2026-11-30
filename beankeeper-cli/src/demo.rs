@@ -19,7 +19,10 @@ mod country;
 pub use anchor::DemoAnchor;
 pub use country::{CountryCode, CountryCodeError};
 
-/// Owner's work shape. It selects a synthetic income scenario.
+/// The owner's work situation, which picks the income shown in a personal
+/// book: `employee` (wages, the default), `self_employed` or `business_owner`
+/// (income from their own business), `retired` (pension income) or `other`
+/// (general household income).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkShape {
@@ -31,7 +34,8 @@ pub enum WorkShape {
     Other,
 }
 
-/// Legal shape of a synthetic book.
+/// Kind of book to create: `personal` (a household, the default),
+/// `sole_proprietorship`, `llc` or `corporation`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CompanyKind {
@@ -42,7 +46,9 @@ pub enum CompanyKind {
     Corporation,
 }
 
-/// Optional industry hint. Only predefined synthetic scenarios may be selected.
+/// Industry of a business book, which picks its sample revenue and expenses:
+/// `general` (the default), `professional_services`, `retail` or `trades`. A
+/// personal book ignores it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DemoIndustry {
@@ -53,7 +59,8 @@ pub enum DemoIndustry {
     Trades,
 }
 
-/// Financial account shapes supported by the generator.
+/// Kind of financial account to include: `checking` (the default), `savings`,
+/// `credit_card`, `payment_app`, `loan`, `investment` or `cash`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DemoAccountKind {
@@ -67,11 +74,17 @@ pub enum DemoAccountKind {
     Cash,
 }
 
-/// A requested account. An omitted currency inherits the primary currency.
+/// One financial account to include in a demo book: its kind and optional
+/// currency.
 #[derive(Debug, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct DemoAccountProfile {
+    /// Kind of account: `checking` (the default), `savings`, `credit_card`,
+    /// `payment_app`, `loan`, `investment` or `cash`.
     pub(crate) kind: DemoAccountKind,
+    /// Three-letter ISO 4217 code of the account's currency, such as USD. It
+    /// must be the primary currency or one of the secondary currencies.
+    /// Defaults to the primary currency.
     currency: Option<Text<Currency>>,
 }
 
@@ -102,12 +115,20 @@ impl DemoAccountProfile {
     }
 }
 
-/// One requested book. Account order is preserved, including repeated kinds.
+/// One demo book to create: its kind, industry and financial accounts.
 #[derive(Debug, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct DemoBookProfile {
+    /// Kind of book: `personal` (a household, the default),
+    /// `sole_proprietorship`, `llc` or `corporation`.
     pub(crate) kind: CompanyKind,
+    /// Industry of a business book: `general` (the default),
+    /// `professional_services`, `retail` or `trades`. A personal book ignores
+    /// it.
     pub(crate) industry: DemoIndustry,
+    /// Financial accounts to include, at most 32, in the order given. Kinds
+    /// may repeat. Defaults to none; a book with no cash account still gets a
+    /// checking account.
     #[schemars(length(max = MAX_ACCOUNTS))]
     pub(crate) accounts: Vec<DemoAccountProfile>,
 }
@@ -134,7 +155,12 @@ impl DemoBookProfile {
 #[derive(Debug, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct DemoCurrencyChoices {
+    /// Three-letter ISO 4217 code of the main currency, such as USD. Defaults
+    /// to the currency the demo supports for `country`, for example MXN for
+    /// MX, otherwise USD.
     primary: Option<Text<Currency>>,
+    /// Further ISO 4217 currency codes the books use, at most 9, each
+    /// different from the primary and from each other. Defaults to none.
     #[schemars(length(max = MAX_SECONDARY))]
     secondary: Vec<Text<Currency>>,
 }
@@ -160,7 +186,13 @@ impl DemoCurrencyChoices {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct DemoFeatures {
+    /// When true, records sample investment purchases and adds an investment
+    /// account in the primary currency to any book without one. Defaults to
+    /// false, which leaves requested investment accounts without activity.
     pub(crate) include_investments: bool,
+    /// When true (the default), posts a sample owner draw, or a shareholder
+    /// distribution for a corporation, from each business book to the first
+    /// personal book. It has no effect without a personal book.
     pub(crate) include_owner_draws: bool,
 }
 
@@ -189,16 +221,22 @@ const MAX_SECONDARY: usize = 9;
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct DemoInterview {
-    /// Owner's broad work situation.
+    /// The owner's work situation: `employee` (the default), `self_employed`,
+    /// `business_owner`, `retired` or `other`. It picks the income shown in a
+    /// personal book.
     pub work_shape: WorkShape,
-    /// ISO 3166-1 alpha-2 country.
+    /// Owner's country as an uppercase ISO 3166-1 alpha-2 code, such as US or
+    /// MX. Defaults to US. It picks the default primary currency.
     pub country: CountryCode,
-    /// Primary and optional secondary currencies.
+    /// Currencies the demo books use: an optional primary and up to 9
+    /// secondary currencies. Defaults to the country's currency alone.
     pub currencies: DemoCurrencyChoices,
-    /// One or more books, in the desired order.
+    /// Books to create, 1 to 16, in the order given. Defaults to one personal
+    /// book.
     #[schemars(length(min = 1, max = MAX_BOOKS))]
     pub books: Vec<DemoBookProfile>,
-    /// Optional synthetic activities.
+    /// Optional sample activity. Defaults to owner draws on and investments
+    /// off.
     pub features: DemoFeatures,
 }
 

@@ -43,6 +43,9 @@ use crate::{
     schemars::JsonSchema,
 )]
 #[serde(rename_all = "snake_case")]
+#[schemars(
+    description = "Recognition basis of the income statement: `accrual` (the default) recognizes each journal on its posting date; `cash` recognizes supported receipts and disbursements when the money moves."
+)]
 /// Basis selected for a profit and loss statement.
 pub enum AccountingBasis {
     /// Recognize the recorded journal on its posting date.

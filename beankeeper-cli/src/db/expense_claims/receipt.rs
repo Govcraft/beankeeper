@@ -97,8 +97,12 @@ impl From<OcrConfidence> for u8 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct OcrField<T> {
+    /// Suggested value read from the receipt, in the format the parent field describes.
     pub(crate) candidate: T,
+    /// Excerpt of the receipt text that supports the candidate: 1 to 512 bytes, not blank.
     pub(crate) evidence: EvidenceExcerpt,
+    /// OCR confidence as an integer from 0 to 100. Optional; omit when the extractor reports
+    /// none.
     pub(crate) confidence: Option<OcrConfidence>,
 }
 
@@ -107,12 +111,18 @@ type CandidateAmount = OcrField<PositiveMinorUnits>;
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Findings {
+    /// Merchant name read from the receipt; candidate is nonblank text. Optional.
     #[schemars(with = "Option<OcrField<Text<AccountName>>>")]
     pub(crate) merchant: Option<OcrField<AccountName>>,
+    /// Purchase date read from the receipt; candidate is YYYY-MM-DD. Optional.
     #[schemars(with = "Option<OcrField<String>>")]
     pub(crate) date: Option<OcrField<NaiveDate>>,
+    /// Currency read from the receipt; candidate is a three-letter ISO 4217 code such as USD.
+    /// Optional.
     #[schemars(with = "Option<OcrField<Text<Currency>>>")]
     pub(crate) currency: Option<OcrField<Currency>>,
+    /// Total read from the receipt; candidate is a positive integer in the currency's minor
+    /// units, such as 12550 for 125.50 USD. Optional.
     #[schemars(with = "Option<OcrField<i64>>")]
     pub(crate) total_minor: Option<CandidateAmount>,
 }

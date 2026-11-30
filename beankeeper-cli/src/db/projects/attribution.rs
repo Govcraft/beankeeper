@@ -248,16 +248,21 @@ impl JsonSchema for SplitAmount {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SplitRequest {
-    /// Project to attribute.
+    /// Project ID (project_...) that receives this share, from `project_create`
+    /// or `project_list`. Each project may appear once per line.
     pub project: ProjectId,
-    /// Exact share in decimal major units of the journal currency, such as "12.50".
+    /// Share of the line as a positive decimal string in major units of the
+    /// journal currency, such as "12.50". Supply exactly one of amount or
+    /// `amount_minor`. Shares cannot total more than the line amount.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub amount: Option<SplitAmount>,
-    /// Deprecated: exact share in minor units. Use amount instead.
+    /// Deprecated: the share as a positive integer in minor units, such as
+    /// 1250 for 12.50 USD. Use amount instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<u64>")]
     pub amount_minor: Option<PositiveMinorUnits>,
-    /// Mark only positive expenses for rebilling.
+    /// Whether the share is `billable` to the project customer or `internal`.
+    /// Only a share of an expense debit can be billable. Defaults to internal.
     #[serde(default)]
     pub billable: BillableState,
 }

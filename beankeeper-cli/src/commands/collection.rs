@@ -81,21 +81,37 @@ pub enum CollectionCommand {
 pub struct CheckoutArgs {
     /// Issued invoice to collect.
     #[arg(long)]
+    #[schemars(
+        description = "Document ID (doc_...) of the issued sales invoice to collect, as listed by `document_list`."
+    )]
     invoice: DocumentId,
     /// Gross amount in the invoice currency's minor units.
     #[arg(long)]
-    #[schemars(with = "i64", range(min = 1))]
+    #[schemars(
+        with = "i64",
+        range(min = 1),
+        description = "Gross amount to collect, as a positive integer in the invoice currency's minor units, such as 12550 for 125.50 USD. It cannot exceed the invoice's open balance less other open checkout requests."
+    )]
     amount_minor: PositiveMinorUnits,
     /// A stable caller-issued key for this exact request.
     #[arg(long)]
-    #[schemars(with = "String")]
+    #[schemars(
+        with = "String",
+        description = "Idempotency key you choose for this checkout, such as checkout-INV-1001, at most 128 bytes. Repeating it with identical terms returns the same link; different terms fail."
+    )]
     request_key: TransactionReference,
     /// Asset to receive the gross payment.
     #[arg(long)]
-    #[schemars(with = "String")]
+    #[schemars(
+        with = "String",
+        description = "Asset account code that holds the gross payment until the Stripe payout is reconciled, as listed by `account_list`. It must differ from the invoice's receivable account."
+    )]
     clearing_account: AccountCode,
     /// Evaluate the open balance on this date.
     #[arg(long)]
+    #[schemars(
+        description = "Date as YYYY-MM-DD on which the invoice's open balance is measured. Required."
+    )]
     as_of: CalendarDateArg,
 }
 

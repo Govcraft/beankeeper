@@ -21,7 +21,12 @@ impl TextValue for PeriodDate {
     const NAME: &'static str = "calendar date";
 
     fn schema() -> Schema {
-        json_schema!({"type": "string", "format": "date", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"})
+        json_schema!({
+            "type": "string",
+            "format": "date",
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+            "description": "Calendar date as YYYY-MM-DD."
+        })
     }
 }
 

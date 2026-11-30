@@ -170,7 +170,7 @@ impl TextValue for TransactionReference {
     const NAME: &'static str = "transaction reference";
 
     fn schema() -> Schema {
-        json_schema!({"type": "string", "pattern": "\\S"})
+        json_schema!({"type": "string", "pattern": "\\S", "description": "Transaction reference: a nonblank label unique within the company, such as an invoice or bank reference, as shown by txn_list and txn_show."})
     }
 }
 
@@ -190,7 +190,7 @@ impl TextValue for DescriptionPattern {
     const NAME: &'static str = "description pattern";
 
     fn schema() -> Schema {
-        json_schema!({"type": "string", "pattern": "\\S"})
+        json_schema!({"type": "string", "pattern": "\\S", "description": "Nonblank text to find in a transaction description, compared without regard to case."})
     }
 }
 
@@ -226,7 +226,7 @@ impl TextValue for ActorLabel {
     const NAME: &'static str = "actor label";
 
     fn schema() -> Schema {
-        json_schema!({"type": "string", "pattern": "\\S"})
+        json_schema!({"type": "string", "pattern": "\\S", "description": "Actor label exactly as recorded in the audit log, as shown by audit_log."})
     }
 }
 
@@ -330,7 +330,7 @@ impl JsonSchema for Month {
     }
 
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        json_schema!({"type": "integer", "minimum": 1, "maximum": 12})
+        json_schema!({"type": "integer", "minimum": 1, "maximum": 12, "description": "Month number from 1 (January) to 12 (December)."})
     }
 }
 
@@ -466,7 +466,7 @@ impl TextValue for crate::commands::setup::OpeningDescription {
     const NAME: &'static str = "opening description";
 
     fn schema() -> Schema {
-        json_schema!({"type": "string", "minLength": 1})
+        json_schema!({"type": "string", "minLength": 1, "description": "Description of the opening journal. Defaults to Opening balances."})
     }
 }
 
@@ -474,7 +474,7 @@ impl TextValue for SetupReference {
     const NAME: &'static str = "setup reference";
 
     fn schema() -> Schema {
-        json_schema!({"type": "string", "pattern": "\\S", "maxLength": 128})
+        json_schema!({"type": "string", "pattern": "\\S", "maxLength": 128, "description": "Stable request key for this setup call, up to 128 bytes. The same reference with the same inputs returns the original result; different inputs under it are refused."})
     }
 }
 
@@ -484,7 +484,7 @@ impl JsonSchema for BookPurpose {
     }
 
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        json_schema!({"type": "string", "enum": ["personal", "business"]})
+        json_schema!({"type": "string", "enum": ["personal", "business"], "description": "Book purpose: personal for household books or business for a company's books."})
     }
 }
 
@@ -494,7 +494,7 @@ impl JsonSchema for ChartTemplate {
     }
 
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        json_schema!({"type": "string", "enum": ["personal-v1", "business-v1"]})
+        json_schema!({"type": "string", "enum": ["personal-v1", "business-v1"], "description": "Chart template: personal-v1 for a personal book or business-v1 for a business book. It must match the book's purpose."})
     }
 }
 
@@ -504,7 +504,7 @@ impl JsonSchema for ProfileRevision {
     }
 
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        json_schema!({"type": "integer", "format": "int64", "minimum": 1})
+        json_schema!({"type": "integer", "format": "int64", "minimum": 1, "description": "Book profile revision number, as returned by ledger_setup_book_show."})
     }
 }
 
@@ -514,7 +514,7 @@ impl JsonSchema for crate::db::audit::setup::Generation {
     }
 
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        json_schema!({"type": "integer", "format": "int64", "minimum": 1})
+        json_schema!({"type": "integer", "format": "int64", "minimum": 1, "description": "Setup session generation number returned by ledger_setup_begin."})
     }
 }
 
@@ -553,7 +553,7 @@ impl TextValue for crate::db::statement::StatementMonth {
     const NAME: &'static str = "statement month-end";
 
     fn schema() -> Schema {
-        json_schema!({"type": "string", "format": "date"})
+        json_schema!({"type": "string", "format": "date", "description": "Last day of the statement's calendar month as YYYY-MM-DD."})
     }
 }
 
@@ -561,6 +561,6 @@ impl TextValue for crate::db::statement::StatementRef {
     const NAME: &'static str = "statement reference";
 
     fn schema() -> Schema {
-        json_schema!({"type": "string", "minLength": 1})
+        json_schema!({"type": "string", "minLength": 1, "description": "Statement identifier stored on the clearings, as passed to txn_clear."})
     }
 }

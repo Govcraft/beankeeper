@@ -30,28 +30,48 @@ use crate::{
 pub enum ReportedEvidence {
     /// A succeeded payment allocated to a Beankeeper invoice.
     Payment {
+        /// Account, mode, date, currency and gross amount of the payment as Stripe reports
+        /// them.
         facts: Facts,
+        /// Stripe `PaymentIntent` ID (`pi_...`) of the succeeded payment.
         payment: StripePaymentIntentId,
+        /// Which invoice the payment belongs to. Set `type` to `checkout` for a Beankeeper
+        /// checkout link, or `invoice` for a payment taken outside one.
         target: PaymentTarget,
     },
     /// A paid payout. Supply its balance-report fees before selecting movements.
     Payout {
+        /// Account, mode, bank arrival date, currency and net deposited amount of the payout
+        /// as Stripe reports them.
         facts: Facts,
+        /// Stripe payout ID (`po_...`) of the paid payout.
         payout: StripePayoutId,
+        /// Total Stripe fees in the payout's balance report, as a nonnegative integer in minor
+        /// units, such as 395 for 3.95 USD. `collection_reconcile_payout` must state the same
+        /// fees.
         #[schemars(range(min = 0))]
         fees_minor: i64,
     },
     /// A succeeded refund against a known payment.
     Refund {
+        /// Account, mode, date, currency and amount of the refund as Stripe reports them.
         facts: Facts,
+        /// Stripe refund ID (`re_...`) of the succeeded refund.
         refund: StripeRefundId,
+        /// Stripe `PaymentIntent` ID (`pi_...`) of the payment that was refunded.
         payment: StripePaymentIntentId,
     },
     /// One actual principal movement from a dispute's balance transactions.
     Dispute {
+        /// Account, mode, date, currency and amount of this one dispute movement as Stripe
+        /// reports them.
         facts: Facts,
+        /// Stripe dispute ID (`dp_...`) that the movement belongs to.
         dispute: StripeDisputeId,
+        /// Stripe `PaymentIntent` ID (`pi_...`) of the disputed payment.
         payment: StripePaymentIntentId,
+        /// Direction of the movement: `withdrawn` when Stripe took the funds from the balance,
+        /// `reinstated` when it returned them.
         movement: DisputeMovement,
     },
 }
@@ -60,16 +80,18 @@ pub enum ReportedEvidence {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Facts {
-    /// API account owning the object.
+    /// Stripe account ID (`acct_...`) that owns the object.
     pub account: StripeAccountId,
     /// True for live data, false for Stripe sandbox.
     pub live: bool,
-    /// Date of payment, refund, dispute movement, or bank arrival for payouts.
+    /// Date as YYYY-MM-DD of the payment, refund or dispute movement, or of bank arrival for a
+    /// payout.
     pub date: CalendarDateArg,
-    /// ISO currency of this movement.
+    /// Three-letter ISO 4217 currency code of this movement, such as USD.
     #[schemars(with = "String")]
     pub currency: Currency,
-    /// Positive amount in minor units before fees, or net amount for payouts.
+    /// Positive integer in the currency's minor units, such as 12550 for 125.50 USD: the gross
+    /// amount before fees, or the net deposit for a payout.
     #[schemars(with = "i64", range(min = 1))]
     pub amount_minor: PositiveMinorUnits,
 }
@@ -108,12 +130,20 @@ impl Facts {
 pub enum PaymentTarget {
     /// A Checkout session already associated with frozen Beankeeper terms.
     Checkout {
+        /// Collection ID (`collect_...`) returned by `collection_create_link`.
         collection: CollectionId,
+        /// Stripe Checkout Session ID (`cs_...`) of that link, returned by
+        /// `collection_create_link` and shown by `collection_show`.
         session: StripeSessionId,
     },
     /// A payment collected outside a Beankeeper-managed Checkout session.
     Invoice {
+        /// Document ID (`doc_...`) of the issued sales invoice the payment settles, as listed by
+        /// `document_list`.
         invoice: DocumentId,
+        /// Asset account code that holds the gross payment until the Stripe payout is
+        /// reconciled, as listed by `account_list`. It must differ from the invoice's
+        /// receivable account.
         #[schemars(with = "String")]
         clearing_account: AccountCode,
     },

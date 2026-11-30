@@ -18,7 +18,8 @@ use crate::{
     error::CliError,
 };
 
-/// Company-scoped tax profile for one structured counterparty.
+/// Contractor tax profile ID (taxprofile_...) of one counterparty, returned by
+/// `contractor_tax_w9`.
 #[derive(
     Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
 )]
@@ -80,7 +81,8 @@ impl ToSql for ContractorTaxProfileId {
     }
 }
 
-/// A four-digit calendar year; a worksheet separately requires a supported policy.
+/// Four-digit calendar tax year, such as 2025. The contractor worksheet,
+/// preview and export currently support 2025 only.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
 )]
@@ -199,6 +201,9 @@ impl From<ContractorTaxError> for CliError {
     Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, clap::ValueEnum,
 )]
 #[serde(rename_all = "snake_case")]
+#[schemars(
+    description = "Federal tax classification read from the recipient's W-9: `individual`, `partnership`, `corporation`, `other` or `unknown`. Payments to individuals and partnerships count toward Form 1099-NEC, corporations count only for legal services, and other or unknown leaves the payments unresolved."
+)]
 pub enum TaxClassification {
     Individual,
     Partnership,
@@ -224,7 +229,9 @@ pub struct TaxProfile {
     pub w9_status: W9Status,
 }
 
-/// Mechanism actually used to settle a payment.
+/// How the payment was settled: `direct` (cash, check or bank transfer; counts
+/// toward Form 1099-NEC), `payment_card` or `third_party_network` (excluded,
+/// because the processor reports them) or `unknown` (left unresolved).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PaymentMethod {
@@ -234,7 +241,9 @@ pub enum PaymentMethod {
     Unknown,
 }
 
-/// Reviewed nature of the payment.
+/// What the payment was for: `contractor_services` or `legal_services` (both
+/// count toward Form 1099-NEC box 1), `outside_box_one` (excluded, for example
+/// goods or rent) or `unknown` (left unresolved).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ServiceUse {
@@ -244,25 +253,49 @@ pub enum ServiceUse {
     Unknown,
 }
 
-/// Source that corroborates a reviewed positive or negative cash movement.
+/// Ledger evidence that backs the reviewed amount. Set `kind` to
+/// `bill_settlement`, `direct_payment` or `refund`; the ledger checks the
+/// amount against it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum EvidenceSource {
+    /// The journal pays this vendor's bills through `document_allocate`. Its
+    /// allocations to the vendor's bills must total `amount_minor`.
     BillSettlement,
+    /// The journal pays the vendor directly, with no document allocation.
     DirectPayment {
+        /// Account code the money left: a cash or cash-equivalent asset
+        /// account, or the card or processor liability account when method is
+        /// `payment_card` or `third_party_network`. Its net outflow in the journal
+        /// must equal `amount_minor`.
         #[schemars(with = "String")]
         account: AccountCode,
     },
+    /// The journal records money the vendor returned for an earlier reviewed
+    /// payment.
     Refund {
+        /// Transaction ID of the earlier payment this refund returns. That
+        /// payment must already be reviewed for the same party and method, be
+        /// dated on or before the refund and not be reversed.
         original: TransactionId,
+        /// Account code that received the refund: a cash or cash-equivalent
+        /// asset account, or the card or processor liability account when
+        /// method is `payment_card` or `third_party_network`. Its net inflow in
+        /// the journal must equal `amount_minor`.
         #[schemars(with = "String")]
         account: AccountCode,
+        /// Set true only when a refund dated in a different calendar year from
+        /// the original payment belongs in the refund's year, as the preparer
+        /// instructs. Defaults to false, which rejects a cross-year refund.
         #[serde(default)]
         confirm_cross_year: bool,
     },
 }
 
-/// Reason recorded when revising the treatment of a reviewed payment.
+/// Why this review is recorded, kept in the audit trail: `source_reviewed`
+/// (the evidence was checked), `corrected_payment_method`,
+/// `corrected_service_use`, `corrected_source` (an earlier review was wrong in
+/// that field) or `preparer_determination` (the tax preparer decided).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewReason {
@@ -273,18 +306,36 @@ pub enum ReviewReason {
     PreparerDetermination,
 }
 
-/// Audited facts manually reviewed for one posted journal.
+/// Reviewed facts about one posted USD payment or refund to a vendor, used to
+/// prepare Form 1099-NEC. Every field is required.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PaymentReview {
+    /// Transaction ID of the posted USD journal under review, from `txn_list`.
+    /// It cannot be a reversal or the journal that issued an invoice or bill.
     pub posting_id: TransactionId,
+    /// Counterparty ID (party_...) of the vendor that was paid, from
+    /// `counterparty_list`. The counterparty must have the vendor role.
     pub party: CounterpartyId,
+    /// Reviewed amount as a positive integer in cents, such as 12550 for
+    /// 125.50 USD. It must match the evidence named by `source`.
     #[schemars(with = "i64", range(min = 1))]
     pub amount_minor: PositiveMinorUnits,
+    /// Ledger evidence that backs the amount: a bill settlement, a direct
+    /// payment from an account, or a refund of an earlier reviewed payment.
     pub source: EvidenceSource,
+    /// How the payment was settled: `direct` (cash, check or bank transfer),
+    /// `payment_card`, `third_party_network` or `unknown`. Only direct payments
+    /// count toward Form 1099-NEC.
     pub method: PaymentMethod,
+    /// What the payment was for: `contractor_services`, `legal_services`,
+    /// `outside_box_one` (excluded, for example goods or rent) or `unknown`.
     pub service_use: ServiceUse,
+    /// True when backup withholding was taken from this payment. The worksheet
+    /// then leaves the payment unresolved for the preparer.
     pub backup_withholding: bool,
+    /// Why this review is recorded: `source_reviewed` for a first review, or
+    /// the correction that applies when revising an earlier review.
     pub reason: ReviewReason,
 }
 

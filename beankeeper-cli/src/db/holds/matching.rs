@@ -77,19 +77,23 @@ macro_rules! hold_setting {
 }
 
 hold_setting!(
-    /// Maximum absolute amount difference, in minor units of the statement currency.
+    /// Largest difference allowed between a posted bank line and the pending
+    /// card hold it settles, as a nonnegative integer in minor units of the
+    /// statement currency, such as 500 for 5.00 USD. Defaults to 0.
     HoldAmountTolerance,
     0,
     "hold amount tolerance must be a nonnegative 32-bit count of minor units"
 );
 hold_setting!(
-    /// Inclusive number of days a posting may follow its authorization.
+    /// Most days a posted bank line may follow the pending card hold it
+    /// settles, inclusive. Defaults to 7.
     HoldPostingWindow,
     7,
     "hold posting window must be a nonnegative 32-bit count of days"
 );
 hold_setting!(
-    /// An open hold must be strictly older than this age to need attention.
+    /// Age in days. An open card hold strictly older than this is reported as
+    /// stale. Defaults to 7.
     StaleHoldAge,
     7,
     "stale hold age must be a nonnegative 32-bit count of days"
@@ -101,9 +105,15 @@ hold_setting!(
 pub struct HoldMatchOptions {
     /// Maximum amount difference in minor units of the statement currency.
     #[arg(long, default_value_t)]
+    #[schemars(
+        description = "Largest difference allowed between a statement row and the pending card hold it settles, as a nonnegative integer in minor units of the statement currency, such as 500 for 5.00 USD. Defaults to 0, an exact match."
+    )]
     hold_amount_tolerance: HoldAmountTolerance,
     /// Maximum days between authorization and posting, inclusive.
     #[arg(long, default_value_t)]
+    #[schemars(
+        description = "Most days a statement row may follow the pending card hold it settles, inclusive. Defaults to 7. A row that matches more than one open hold is rejected."
+    )]
     hold_posting_window_days: HoldPostingWindow,
 }
 

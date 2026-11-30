@@ -473,6 +473,40 @@ direct `ledger/reconcile` and `ledger/admin`.
 string in major units (omit it to clear the remaining amount); the batch commits atomically. File and stdin inputs are
 not exposed to tools.
 
+### Choose between neighboring tools
+
+Every tool's description says when to use it and which neighbor to use
+otherwise, and every input in its schema says what the value is, where it
+comes from and its default. The same choices, in one place:
+
+| Task | Use | Not |
+|------|-----|-----|
+| Record one transaction | `txn_post`; it proposes by itself under a propose-only grant | `txn_propose`, unless the owner wants sign-off on an entry the agent could post |
+| Record many balanced journals | `txn_import` | `ledger_setup_statement_import`, which takes a bank or card statement |
+| Record opening balances | `ledger_setup_opening_post` | `txn_post` |
+| Record an invoice or bill | `document_draft`, then `document_issue` | `txn_post` |
+| Tick off statement lines | `txn_clear` | `reconcile_statement`, which completes and locks a month from existing clearings |
+| Find broken intercompany pairs | `txn_reconcile` | It is not bank reconciliation |
+| Read one record | The `_show` tool with the ID from the matching `_list` tool | `account_show` returns no balance: use `account_list` with `with_balances: true` |
+
+A mutation's description also says what it changes and how it is corrected.
+`audit_undo` reverses postings, recategorizations, links, annotations, account
+changes, statement reconciliations and onboarding receipts. Journals owned by
+a register or workflow are refused by `txn_reverse` and corrected in their own
+family:
+
+| Journal | Correction |
+|---------|------------|
+| Issued invoice or bill | `document_credit`; remove a payment allocation with `document_revoke` |
+| Approved expense claim | `expense_claim_void` while no payment is recorded |
+| Stock movement | A return or count adjustment with `inventory_move` |
+| Payroll run | Import an export of kind `reversal` with `payroll_import` |
+| Vendor disbursement | Return evidence through `disbursement_reconcile` |
+| Fixed asset depreciation or disposal | None: check `fixed_asset_preview` and confirm the disposal first |
+| Investment trade | None: confirm quantity, amount and date first, and inspect `investment_lots` before any further entry |
+
+Archiving a counterparty or a project has no reverse tool.
+
 ### Direct onboarding
 
 A bookkeeper can configure books in either write mode over its normal

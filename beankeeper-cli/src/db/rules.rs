@@ -94,7 +94,9 @@ impl fmt::Display for DescriptionPattern {
     }
 }
 
-/// The precedence of a rule. Higher values take precedence.
+/// Rule precedence as an integer. When several rules match a line, the rule
+/// with the highest priority applies; ties go to the earlier rule. Defaults
+/// to 0.
 #[derive(
     Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
 )]
@@ -132,6 +134,9 @@ impl fmt::Display for RulePriority {
     Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, clap::ValueEnum,
 )]
 #[serde(rename_all = "lowercase")]
+#[schemars(
+    description = "Which way money moved through the bank or card account: `inflow` (money arrived) or `outflow` (money left)."
+)]
 pub enum Flow {
     /// Money arrived: the bank line is a debit and the categorized line a credit.
     Inflow,

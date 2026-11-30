@@ -87,7 +87,10 @@ impl JsonSchema for AuditCursor {
     }
 
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        json_schema!({"type": "integer", "format": "int64", "minimum": 0, "default": i64::from(Self::default())})
+        json_schema!({
+            "type": "integer", "format": "int64", "minimum": 0, "default": i64::from(Self::default()),
+            "description": "Position in a company's audit order after which receipts are read: the `through` value saved from the last completed audit_receipts range. Defaults to 0, the beginning."
+        })
     }
 }
 
@@ -158,7 +161,8 @@ impl JsonSchema for ReceiptPageLimit {
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
             "type": "integer", "minimum": 1, "maximum": super::AuditPageLimit::MAX,
-            "default": u8::from(Self::default())
+            "default": u8::from(Self::default()),
+            "description": "Maximum receipts per page, from 1 through 100. Defaults to 50."
         })
     }
 }
@@ -250,7 +254,10 @@ impl JsonSchema for ReceiptContinuation {
     }
 
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        json_schema!({"type": "string", "description": "Copy the continuation from the previous receipt page."})
+        json_schema!({
+            "type": "string",
+            "description": "Opaque continuation token copied unchanged from the previous audit_receipts page. Omit on the first page."
+        })
     }
 }
 

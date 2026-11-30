@@ -89,6 +89,9 @@ fn fetch_window(
     clap::ValueEnum,
 )]
 #[serde(rename_all = "snake_case")]
+#[schemars(
+    description = "Plaid environment the feed reads from: `sandbox` (Plaid test data, the default) or `production` (live bank data)."
+)]
 pub enum PlaidEnvironment {
     #[default]
     Sandbox,

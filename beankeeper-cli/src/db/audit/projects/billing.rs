@@ -35,31 +35,39 @@ use crate::{
 
 use super::{distribution::attribute_invoice, encode, record};
 
-/// Selected approved obligations to include in a new invoice draft.
+/// A new invoice draft for a project's customer, built from approved time and
+/// billable expenses chosen from `project_unbilled`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectInvoiceInput {
-    /// Project issuing its customer's invoice.
+    /// Project ID (project_...) whose customer is invoiced, from `project_list`.
     pub project: ProjectId,
-    /// Unique invoice number.
+    /// Invoice number, unique within the company, such as INV-1001: 1 to 64
+    /// ASCII letters, digits, periods, underscores, slashes or hyphens.
     pub number: DocumentNumber,
-    /// Receivable control account.
+    /// Accounts receivable asset account code, from `account_list`, that the
+    /// invoice total is charged to.
     #[schemars(with = "String")]
     pub receivable_account: AccountCode,
-    /// Revenue account used for billed work and expenses.
+    /// Revenue account code, from `account_list`, credited for the billed time
+    /// and expenses.
     #[schemars(with = "String")]
     pub revenue_account: AccountCode,
-    /// First day when work or costs can qualify.
+    /// First day of the source window, as YYYY-MM-DD. Use the same window as
+    /// the `project_unbilled` call that listed the sources.
     #[schemars(with = "String")]
     pub from: NaiveDate,
-    /// Last day of the approved source window.
+    /// Last day of the source window, as YYYY-MM-DD, inclusive.
     #[schemars(with = "String")]
     pub through: NaiveDate,
-    /// Explicit due date when overriding the customer's default terms.
+    /// Due date as YYYY-MM-DD. When omitted, it is the issue date plus the
+    /// customer's payment terms.
     pub due_date: Option<DueDate>,
-    /// Optional VAT code and price treatment shared by the invoice lines.
+    /// VAT code and price mode applied to every invoice line. Omit for an
+    /// invoice without VAT.
     pub tax: Option<LineTax>,
-    /// Unique exact source IDs selected by the caller.
+    /// Items to bill, 1 to 1000, each listed once: time entries and expense
+    /// shares returned by `project_unbilled` for this project and window.
     pub sources: Vec<BillingSource>,
 }
 
