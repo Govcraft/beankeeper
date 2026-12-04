@@ -52,6 +52,8 @@ pub(super) struct RangeState {
     currency: Currency,
     #[serde(flatten)]
     bounds: Bounds,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    account: Option<String>,
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     comparison: Option<ComparisonBounds>,
 }
@@ -62,8 +64,6 @@ pub(super) struct TrendState {
     range: RangeState,
     period: PeriodArg,
     metric: TrendMetric,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    account: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -88,6 +88,7 @@ fn range(company: &str, currency: Currency, bounds: Bounds, prior: Option<Bounds
         company: company.into(),
         currency,
         bounds,
+        account: None,
         comparison: prior.map(|prior| ComparisonBounds {
             compare_from: prior.from,
             compare_to: prior.to,
@@ -187,15 +188,43 @@ pub(crate) fn income_statement(
     )
 }
 
+fn trend_title(metric: TrendMetric, account: Option<&str>) -> &'static str {
+    match (metric, account) {
+        (TrendMetric::Spending, Some(_)) => "Account spending over time",
+        (TrendMetric::Spending, None) => "Spending by category over time",
+        (TrendMetric::NetWorth, _) => "Net worth at recorded book values",
+    }
+}
+
+fn trend_target(
+    mut range: RangeState,
+    period: PeriodArg,
+    metric: TrendMetric,
+    account: Option<&str>,
+) -> Target {
+    if let Some(account) = account {
+        // Desktop's Trends view has no account filter. Link the expense
+        // account's activity instead, with the same dates and currency.
+        range.account = Some(account.to_owned());
+        Target::Transactions(range)
+    } else {
+        Target::Trend(TrendState {
+            range,
+            period,
+            metric,
+        })
+    }
+}
+
 pub(crate) fn trend(company: &str, trend: &TrendReport, all: bool) -> Result<Chart, CliError> {
     let currency = trend.currency();
     let spending = matches!(trend.metric(), TrendMetric::Spending);
-    let target = Target::Trend(TrendState {
-        range: range(company, currency, trend.dates().into(), None),
-        period: trend.period(),
-        metric: trend.metric(),
-        account: trend.account().map(str::to_owned),
-    });
+    let target = trend_target(
+        range(company, currency, trend.dates().into(), None),
+        trend.period(),
+        trend.metric(),
+        trend.account(),
+    );
     // The spending total overlaps the categories. Net worth keeps all three balances.
     let rows = trend
         .series()
@@ -212,11 +241,7 @@ pub(crate) fn trend(company: &str, trend: &TrendReport, all: bool) -> Result<Cha
         .collect();
     Chart::new(
         Kind::Line,
-        if spending {
-            "Spending by category over time"
-        } else {
-            "Net worth at recorded book values"
-        },
+        trend_title(trend.metric(), trend.account()),
         trend.labels().map(str::to_owned).collect(),
         rows,
         Context {
@@ -306,16 +331,8 @@ pub(crate) fn comparison(
             "Account activity on its normal side",
         ),
         ComparisonView::Trend(period, metric, account) => (
-            Target::Trend(TrendState {
-                range,
-                period,
-                metric,
-                account: account.map(str::to_owned),
-            }),
-            match metric {
-                TrendMetric::Spending => "Spending by category over time",
-                TrendMetric::NetWorth => "Net worth at recorded book values",
-            },
+            trend_target(range, period, metric, account),
+            trend_title(metric, account),
         ),
         ComparisonView::CashFlow(cash_accounts) => (
             Target::CashFlow(CashState {

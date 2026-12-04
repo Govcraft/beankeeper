@@ -157,6 +157,7 @@ fn one_expense_account_controls_report_and_chart_series() -> TestResult {
     assert_eq!(report["data"]["series"].as_array().map(Vec::len), Some(1));
     let chart = &report["data"]["chart"];
     assert_eq!(chart["series"].as_array().map(Vec::len), Some(1));
+    assert_eq!(chart["desktop_view"]["view_id"], "transactions");
     assert_eq!(chart["desktop_view"]["state"]["account"], "5000");
     assert_eq!(
         series(&report, "Rent, office")["amounts"],
@@ -319,6 +320,7 @@ fn quarters_years_defaults_and_company_isolation() -> TestResult {
     assert_eq!(report["data"]["series"].as_array().map(Vec::len), Some(1));
     let chart = &report["data"]["chart"];
     assert_eq!(chart["series"].as_array().map(Vec::len), Some(1));
+    assert_eq!(chart["desktop_view"]["view_id"], "transactions");
     assert_eq!(chart["desktop_view"]["state"]["account"], "5000");
     let raw = ledger.ok(&[
         "--company",
