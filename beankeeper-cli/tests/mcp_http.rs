@@ -447,7 +447,7 @@ fn posting_retry_compares_the_journal_instead_of_only_the_reference() -> TestRes
         .reverse();
     let replay = payload(&server.call("txn_post", request.clone(), writer)?)?;
     assert_eq!(replay["skipped"], true, "{replay}");
-    assert_eq!(replay["id"], first["id"]);
+    assert_eq!(replay["existing_id"], first["id"]);
 
     for (field, value) in [
         ("description", json!("A different sale")),

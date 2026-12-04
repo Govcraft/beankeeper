@@ -546,7 +546,7 @@ fn cli_post_skip_reports_the_original_transaction_when_amount_changes() -> TestR
     let original = ledger.run("acme", &args("5000:120.00", "1000:120.00"), None)?;
     let retry = ledger.run("acme", &args("5000:120", "1000:120"), None)?;
     assert_eq!(retry["skipped"], true);
-    assert_eq!(retry["id"], original["id"]);
+    assert_eq!(retry["existing_id"], original["id"]);
 
     let changed = ledger.call("acme", &args("5000:120.01", "1000:120.01"), None)?;
     error_code(&changed, "REFERENCE_CONFLICT", 3)?;
