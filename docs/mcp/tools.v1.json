@@ -6410,6 +6410,13 @@
       "oneOf": [
         {
           "properties": {
+            "account": {
+              "pattern": "^[0-9.-]+$",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "compare": {
               "pattern": "^(previous|year-ago|prior-period|prior-year|[0-9]{4}-[0-9]{2}-[0-9]{2}\\.\\.[0-9]{4}-[0-9]{2}-[0-9]{2})$",
               "type": [
@@ -7405,6 +7412,13 @@
             "null"
           ]
         },
+        "bank_account": {
+          "pattern": "^[0-9.-]+$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "company": {
           "pattern": "^[a-z0-9][a-z0-9-]{0,63}$",
           "type": "string"
@@ -7424,6 +7438,14 @@
         },
         "currency": {
           "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "description_regex": {
+          "maxLength": 512,
+          "minLength": 1,
           "type": [
             "string",
             "null"
@@ -7579,6 +7601,13 @@
             "null"
           ]
         },
+        "bank_account": {
+          "pattern": "^[0-9.-]+$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "company": {
           "pattern": "^[a-z0-9][a-z0-9-]{0,63}$",
           "type": "string"
@@ -7598,6 +7627,14 @@
         },
         "currency": {
           "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "description_regex": {
+          "maxLength": 512,
+          "minLength": 1,
           "type": [
             "string",
             "null"
@@ -7687,6 +7724,13 @@
       "properties": {
         "amount": {
           "pattern": "^[+-]?[0-9]+(\\.[0-9]*)?$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "bank_account": {
+          "pattern": "^[0-9.-]+$",
           "type": [
             "string",
             "null"
@@ -8763,6 +8807,69 @@
       ],
       "type": "object"
     },
+    "txn_intercompany": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "amount": {
+          "pattern": "^[+-]?[0-9]+(\\.[0-9]*)?$",
+          "type": "string"
+        },
+        "company": {
+          "pattern": "^[a-z0-9][a-z0-9-]{0,63}$",
+          "type": "string"
+        },
+        "credit": {
+          "pattern": "^[0-9.-]+$",
+          "type": "string"
+        },
+        "currency": {
+          "type": "string"
+        },
+        "date": {
+          "format": "date",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+          "type": "string"
+        },
+        "debit": {
+          "pattern": "^[0-9.-]+$",
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "other_company": {
+          "pattern": "^[a-z0-9][a-z0-9-]{0,63}$",
+          "type": "string"
+        },
+        "other_credit": {
+          "pattern": "^[0-9.-]+$",
+          "type": "string"
+        },
+        "other_debit": {
+          "pattern": "^[0-9.-]+$",
+          "type": "string"
+        },
+        "reference": {
+          "pattern": "\\S",
+          "type": "string"
+        }
+      },
+      "required": [
+        "company",
+        "other_company",
+        "debit",
+        "credit",
+        "other_debit",
+        "other_credit",
+        "amount",
+        "currency",
+        "date",
+        "description",
+        "reference"
+      ],
+      "type": "object"
+    },
     "txn_link": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -9650,6 +9757,30 @@
     "txn_show": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
+      "oneOf": [
+        {
+          "properties": {
+            "id": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "id"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "reference": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "reference"
+          ],
+          "type": "object"
+        }
+      ],
       "properties": {
         "company": {
           "pattern": "^[a-z0-9][a-z0-9-]{0,63}$",
@@ -9658,12 +9789,21 @@
         "id": {
           "format": "int64",
           "minimum": 1,
-          "type": "integer"
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "reference": {
+          "pattern": "\\S",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
-        "company",
-        "id"
+        "company"
       ],
       "type": "object"
     },

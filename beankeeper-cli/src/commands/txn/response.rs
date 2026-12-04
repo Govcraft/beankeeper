@@ -28,7 +28,7 @@ use crate::db::{
     ids::{EntryId, TransactionId},
     proposals::{Proposal, ProposalCreation},
     recategorized::MovedLine,
-    transactions::PostResult,
+    transactions::{PostResult, intercompany::IntercompanyResult},
 };
 use crate::error::CliError;
 use crate::operation::Operation;
@@ -44,6 +44,7 @@ pub(super) struct ListPage {
     pub links: HashMap<TransactionId, Vec<TxnLink>>,
     /// The original transaction each recategorization correction on the page corrects.
     pub recategorizes: HashMap<TransactionId, TransactionId>,
+    pub matching_entry_ids: HashMap<TransactionId, Vec<EntryId>>,
     pub pagination: Pagination,
 }
 
@@ -116,6 +117,7 @@ pub(super) enum TxnData {
         settlement_link: Option<LinkNote>,
         entries: Vec<PostedEntry>,
     },
+    Intercompany(IntercompanyResult),
     Settled(SettlementOutcome),
     Proposed {
         result: ProposalCreation,
@@ -201,10 +203,12 @@ struct ListRowJson<'a, T> {
     /// The original transaction, when this row is a recategorization correction.
     #[serde(skip_serializing_if = "Option::is_none")]
     recategorizes: Option<TransactionId>,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    matching_entry_ids: &'a [EntryId],
 }
 
 impl ListPage {
-    /// The rows as a table, then one line per correction naming its original.
+    /// Render the journals and identify the entries that matched the filters.
     fn write_table(&self, use_color: bool, out: &mut dyn Write) -> Result<(), CliError> {
         writeln!(
             out,
@@ -212,6 +216,29 @@ impl ListPage {
             table::render_transaction_list(&self.rows, use_color)
         )?;
         for row in &self.rows {
+            if let (Some(ids), Some(entries)) = (
+                self.matching_entry_ids.get(&row.id),
+                self.entries.get(&row.id),
+            ) {
+                for entry in entries
+                    .iter()
+                    .filter(|entry| ids.binary_search(&entry.id).is_ok())
+                {
+                    let amount = beankeeper::types::Money::from_minor(
+                        i128::from(entry.amount.minor_units()),
+                        row.currency,
+                    );
+                    writeln!(
+                        out,
+                        "Transaction {} matched entry {}: {} {} {}.",
+                        row.id,
+                        entry.id,
+                        entry.account_code,
+                        entry.direction.code(),
+                        output::amounts::format_money_grouped(amount),
+                    )?;
+                }
+            }
             if let Some(original) = self.recategorizes.get(&row.id) {
                 writeln!(
                     out,
@@ -255,6 +282,10 @@ impl Serialize for ListPage {
                     links: self.links.get(&row.id).map_or(&[], Vec::as_slice),
                 },
                 recategorizes: self.recategorizes.get(&row.id).copied(),
+                matching_entry_ids: self
+                    .matching_entry_ids
+                    .get(&row.id)
+                    .map_or(&[], Vec::as_slice),
             })
             .collect::<Vec<_>>()
             .serialize(serializer)
@@ -330,6 +361,7 @@ impl Serialize for TxnResponse {
                 entries,
                 serializer,
             ),
+            TxnData::Intercompany(result) => result.serialize(serializer),
             TxnData::Reversed { result, .. } => {
                 #[derive(Serialize)]
                 struct ReversalJson<T> {
@@ -538,6 +570,7 @@ impl TxnResponse {
                     )?;
                 }
             }
+            TxnData::Intercompany(result) => write_intercompany(result, format, out)?,
             TxnData::Linked(link) => {
                 writeln!(
                     out,
@@ -646,6 +679,35 @@ impl TxnResponse {
             _ => {}
         }
     }
+}
+
+fn write_intercompany(
+    result: &IntercompanyResult,
+    format: OutputFormat,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let status = if result.skipped {
+        "Already recorded"
+    } else {
+        "Posted"
+    };
+    if format == OutputFormat::Csv {
+        writeln!(out, "company,transaction_id,receipt_id")?;
+    }
+    for side in &result.transactions {
+        let company = &side.company;
+        let transaction_id = side.transaction_id;
+        let receipt_id = side.receipt_id;
+        if format == OutputFormat::Csv {
+            writeln!(out, "{company},{transaction_id},{receipt_id}")?;
+        } else {
+            writeln!(
+                out,
+                "{status} in {company}: transaction #{transaction_id}, receipt #{receipt_id}."
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// Print what a written settlement link resolves to, one line per target and warning.

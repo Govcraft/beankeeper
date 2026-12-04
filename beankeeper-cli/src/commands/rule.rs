@@ -20,8 +20,8 @@ use crate::db::{
     counterparties::CounterpartyId,
     projects::ProjectId,
     rules::{
-        self, DescriptionPattern, Flow, LineFacts, Rule, RuleActions, RuleAmount, RuleConditions,
-        RuleId, RuleMatch, RulePriority, RuleTerms,
+        self, DescriptionPattern, DescriptionRegex, Flow, LineFacts, Rule, RuleActions, RuleAmount,
+        RuleConditions, RuleId, RuleMatch, RulePriority, RuleTerms,
     },
     transactions::{ConflictStrategy, TransactionValueFilter},
 };
@@ -47,6 +47,8 @@ impl RuleCommand {
 /// Rule terms after transport decoding, before amounts use the book's currency.
 pub struct RuleSpec {
     pub(crate) contains: Option<DescriptionPattern>,
+    pub(crate) description_regex: Option<DescriptionRegex>,
+    pub(crate) bank_account: Option<AccountCode>,
     pub(crate) direction: Option<Flow>,
     /// Exclusive minimum, exclusive maximum and exact line amounts in major units.
     pub(crate) amounts: [Option<MajorAmount>; 3],
@@ -62,7 +64,14 @@ impl RuleSpec {
     fn resolve(self, db: &Db, company: &CompanySlug) -> Result<RuleTerms, CliError> {
         let amount = resolve_amount(db, company, self.amounts, self.currency)?;
         Ok(RuleTerms::new(
-            RuleConditions::new(self.contains, self.direction, amount, self.counterparty)?,
+            RuleConditions::with_statement_conditions(
+                self.contains,
+                self.direction,
+                amount,
+                self.counterparty,
+                self.bank_account,
+                self.description_regex,
+            )?,
             RuleActions::new(self.account, self.set_counterparty, self.set_project),
             self.priority,
         ))
@@ -76,6 +85,8 @@ impl TryFrom<&RuleTermsArgs> for RuleSpec {
         let amount = |raw: &Option<String>| raw.as_deref().map(str::parse).transpose();
         Ok(Self {
             contains: args.contains.clone(),
+            description_regex: args.description_regex.clone(),
+            bank_account: args.bank_account.clone(),
             direction: args.direction,
             amounts: [
                 amount(&args.amount_gt)?,
@@ -143,6 +154,7 @@ fn resolve_amount(
 /// A candidate bank line to check against the active rules without posting.
 pub struct RuleProbe {
     pub(crate) description: String,
+    pub(crate) bank_account: Option<AccountCode>,
     pub(crate) direction: Option<Flow>,
     pub(crate) amount: Option<MajorAmount>,
     pub(crate) currency: Option<Currency>,
@@ -173,6 +185,7 @@ impl RuleProbe {
         let active = rules::list_active_rules(&Company::bind(db.read(), company)?)?;
         let line = LineFacts {
             description: &self.description,
+            bank_account: self.bank_account.as_ref().map(AccountCode::as_str),
             direction: self.direction,
             amount,
             counterparty: self.counterparty.as_ref(),
@@ -263,6 +276,7 @@ impl TryFrom<RuleCliInput<'_>> for Option<RuleRequest> {
             RuleCommand::List => Some(RuleRequest::List(company)),
             RuleCommand::Match {
                 description,
+                bank_account,
                 direction,
                 amount,
                 currency,
@@ -271,6 +285,7 @@ impl TryFrom<RuleCliInput<'_>> for Option<RuleRequest> {
                 company,
                 RuleProbe {
                     description: description.clone(),
+                    bank_account: bank_account.clone(),
                     direction: *direction,
                     amount: amount.as_deref().map(str::parse).transpose()?,
                     currency: *currency,

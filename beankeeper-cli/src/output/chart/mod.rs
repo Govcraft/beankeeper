@@ -126,7 +126,7 @@ struct Series {
 
 struct Context {
     currency: Currency,
-    target: source::Target,
+    target: Option<source::Target>,
     all: bool,
 }
 
@@ -139,7 +139,8 @@ pub(crate) struct Chart {
     /// Account identifiers aligned with category labels, never display names.
     x_accounts: Vec<Option<String>>,
     series: Vec<Series>,
-    desktop_view: source::Target,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    desktop_view: Option<source::Target>,
     truncated: bool,
     omitted_count: usize,
 }
@@ -202,7 +203,7 @@ impl Chart {
             rows,
             Context {
                 currency,
-                target,
+                target: Some(target),
                 all,
             },
         )?;

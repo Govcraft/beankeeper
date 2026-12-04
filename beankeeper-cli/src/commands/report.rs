@@ -431,10 +431,9 @@ impl ReportReader<'_> {
                 scope,
                 period,
                 metric,
+                account,
                 window,
-            } => self.compare_or(Kind::Trend(period, metric), scope, &window, || {
-                self.trend(scope, period, metric)
-            }),
+            } => self.trend(scope, period, metric, account.as_ref(), &window),
             ReportQuery::CashForecast(request) => report_forecast::read(
                 self.reader,
                 self.company,
@@ -614,17 +613,33 @@ impl ReportReader<'_> {
         scope: ReportScope,
         period: report_periods::PeriodArg,
         metric: report_trend::TrendMetric,
+        account: Option<&AccountSelector>,
+        window: &ComparisonWindow,
     ) -> Result<ReportData, CliError> {
-        report_trend::compute_trend_on(
-            self.company,
-            report_trend::TrendRequest {
-                dates: scope.dates.try_into()?,
-                currency: self.currency(scope.currency)?,
-                metric,
-                period,
+        let account = account.map(AsRef::as_ref);
+        if account.is_some() && matches!(metric, report_trend::TrendMetric::NetWorth) {
+            return Err(CliError::Usage(
+                "account requires the spending trend metric".into(),
+            ));
+        }
+        self.compare_or(
+            report_compare::Kind::Trend(period, metric, account),
+            scope,
+            window,
+            || {
+                report_trend::compute_trend_on(
+                    self.company,
+                    report_trend::TrendRequest {
+                        dates: scope.dates.try_into()?,
+                        currency: self.currency(scope.currency)?,
+                        metric,
+                        period,
+                    },
+                    account,
+                )
+                .map(ReportData::Trend)
             },
         )
-        .map(ReportData::Trend)
     }
 
     fn cash_flow(

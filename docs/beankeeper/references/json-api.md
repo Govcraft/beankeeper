@@ -445,10 +445,12 @@ Account, tax category, direction and amount filters also skip lines an active
 recategorization moved away, with the correction's offsetting lines, when
 the original and the correction both fall inside any `from`/`to` window. A
 correction then also matches description, reference and metadata filters
-through the transaction it corrects. Pass `--include-recategorized` or
+through the chain of transactions it corrects. Pass `--include-recategorized` or
 `"include_recategorized": true` to match every stored line. A row that is a
 recategorization correction carries `recategorizes`, the ID of the
-transaction it corrects; other rows omit the key.
+transaction it corrects; other rows omit the key. When entry filters apply,
+`matching_entry_ids` identifies the entries that match all of them, while
+`entries` retains the complete journal for each row.
 
 ```json
 {
@@ -1074,7 +1076,7 @@ credit and `remaining_amount` its excess; `description` includes any reasons.
 
 ### `txn show`
 
-Same shape as a single element from `txn list` (as a one-element array), with
+Select a transaction by `id` or exact company-scoped `reference`. Same shape as a single element from `txn list` (as a one-element array), with
 entries and `attachments` included. Each entry also carries:
 
 - `cleared_amount`: total cleared amount (all clearings, minor units);

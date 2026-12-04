@@ -317,6 +317,7 @@ impl PreparedRow {
             date: self.journal.date(),
             currency: self.journal.currency(),
             bank: bank.as_str(),
+            tagged_account: rules::statement_tag(self.journal.description()),
             direction: self.bank_direction,
             amount: self.bank_amount,
             metadata: self.journal.metadata(),
@@ -356,6 +357,7 @@ pub(super) fn prepare(
     let suspense = StatementAccount::load(&scope, suspense_code)?;
     let rules = rules::RuleBook::load(&scope)?;
     let mut notices = rules::InactiveRuleNotices::default();
+    let mut tags = rules::StatementAccountTags::default();
     let sources = request.source.decode(request)?;
     if sources.is_empty() {
         return Err(CliError::Validation(
@@ -364,7 +366,7 @@ pub(super) fn prepare(
     }
 
     let mut refs = HashSet::with_capacity(sources.len());
-    let mut contra_accounts = HashMap::from([(suspense_code, suspense)]);
+    let mut contra_accounts = HashMap::from([(suspense_code.to_owned(), suspense)]);
     let mut rows = Vec::with_capacity(sources.len());
     let mut prior_posting = conn
         .prepare_cached("SELECT id FROM transactions WHERE company_slug = ?1 AND reference = ?2")?;
@@ -386,14 +388,21 @@ pub(super) fn prepare(
             source.bank_direction,
             source.amount.money(),
         );
-        let (categorized, firing) = rules.contra_account(&line, bank_code, suspense_code)?;
+        let (contra_code, firing) = rules
+            .statement_contra_account(&scope, &line, bank_code, suspense_code, &mut tags)
+            .map_err(|error| match error {
+                CliError::Validation(message) => {
+                    CliError::Validation(format!("statement row '{}': {message}", source.reference))
+                }
+                other => other,
+            })?;
         notices.note(&firing);
-        let contra_code = categorized.account;
-        let rule = categorized.rule.cloned();
+        let rule = firing.rule.cloned();
         let contra = match contra_accounts.entry(contra_code) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(StatementAccount::load(&scope, contra_code)?)
+                let account = StatementAccount::load(&scope, entry.key())?;
+                entry.insert(account)
             }
         };
         let existing_transaction = prior_posting

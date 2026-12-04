@@ -319,7 +319,7 @@ pub(crate) struct TxnList {
     pub amount_lt: Option<Amount>,
     /// Only match entries with exactly this amount, as a decimal in major units, such as 125.50. Omit for no exact-amount filter.
     pub amount_eq: Option<Amount>,
-    /// ISO 4217 currency of the amount filters. Required with an amount filter when the company uses several currencies.
+    /// Only list postings in this ISO 4217 currency. With amount filters, defaults to the book's functional currency or its sole posting currency. Specify the currency for foreign postings.
     #[serde(default, deserialize_with = "deserialize_optional_currency")]
     #[schemars(with = "Option<Text<Currency>>")]
     pub currency: Option<Currency>,
@@ -389,9 +389,9 @@ pub(crate) struct TxnRecategorize {
     pub split: Vec<RecategorizeSplitLine>,
     /// Code of the account the selected line is on now. If the transaction has more than one line on it, also give `entry_id`.
     pub from_account: Option<Account>,
-    /// ID of the original entry to move, as shown by `txn_show`. Needed when `from_account` alone does not pick one line.
+    /// ID of the source entry to move, as shown by `txn_show`. For an earlier recategorization, select a live destination entry. Needed when `from_account` alone does not pick one line.
     pub entry_id: Option<EntryId>,
-    /// Posting date of the correction as YYYY-MM-DD, on or after the original transaction date. Defaults to the original date.
+    /// Posting date of the correction as YYYY-MM-DD, on or after the source transaction date. Defaults to the source date.
     pub date: Option<Date>,
     /// Tax category for the `to_account` line. Defaults to the source line's category.
     pub tax_category: Option<String>,
@@ -696,10 +696,16 @@ pub(crate) struct TxnMetaUnset {
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(extend("oneOf" = [
+    {"type":"object","required":["id"],"properties":{"id":{"type":"integer","description":"ID of the transaction to show, as returned by txn_post or listed by txn_list."}}},
+    {"type":"object","required":["reference"],"properties":{"reference":{"type":"string","description":"Exact reference of the transaction within the selected company."}}}
+]))]
 pub(crate) struct TxnShow {
     pub company: Company,
-    /// ID of the transaction to show, as returned by `txn_post` or listed by `txn_list`.
-    pub id: TransactionId,
+    /// ID of the transaction to show, as returned by `txn_post` or listed by `txn_list`. Provide exactly one of id or reference.
+    pub id: Option<TransactionId>,
+    /// Exact reference within the selected company. Provide exactly one of id or reference.
+    pub reference: Option<Reference>,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -1181,6 +1187,32 @@ pub(crate) struct TxnPost {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct TxnIntercompany {
+    pub company: Company,
+    /// Slug of the second book, different from company.
+    pub other_company: Company,
+    /// Debit account code in company.
+    pub debit: Account,
+    /// Credit account code in company.
+    pub credit: Account,
+    /// Debit account code in `other_company`.
+    pub other_debit: Account,
+    /// Credit account code in `other_company`.
+    pub other_credit: Account,
+    /// Positive decimal amount in major units, used for both journals.
+    pub amount: Amount,
+    /// ISO 4217 currency of both journals.
+    pub currency: Text<Currency>,
+    /// Posting date of both journals, as YYYY-MM-DD.
+    pub date: Date,
+    /// Description recorded in both books.
+    pub description: String,
+    /// Stable reference for both journals. Retry with identical terms to return the original IDs.
+    pub reference: Reference,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct TxnImport {
     pub company: Company,
     /// Balanced journals to post, 1 to 500, each an object with `date`, `description`, `entries` and optional `reference`, `currency` and `metadata`.
@@ -1408,6 +1440,8 @@ pub(crate) struct CashForecastInput {
 pub(crate) struct TrendInput {
     /// Quantity to track: spending or net-worth.
     pub metric: TrendMetricArg,
+    /// Limit a spending trend to one expense account code. Omit for all expense accounts.
+    pub account: Option<Account>,
     /// First date included, as YYYY-MM-DD. Omit for no start date.
     pub from: Option<Date>,
     /// Last date included, as YYYY-MM-DD. Defaults to today.
@@ -1701,6 +1735,10 @@ pub(crate) struct CompanyScope {
 pub(crate) struct RuleTermsInput {
     /// Condition: text the description must contain, matched literally and ignoring case. Omit for no description condition.
     pub contains: Option<Text<DescriptionPattern>>,
+    /// Condition: case-insensitive Rust regex searched within the description, up to 512 bytes. Omit for no regex condition.
+    pub description_regex: Option<Text<crate::db::rules::DescriptionRegex>>,
+    /// Condition: code of the bank or card account the line came from. Omit to match any source account.
+    pub bank_account: Option<Account>,
     /// Condition: inflow when money arrived in the bank account, outflow when it left. Omit to match both.
     pub direction: Option<crate::db::rules::Flow>,
     /// Condition: exact line amount as a decimal in major units. Omit for no exact-amount condition.
@@ -1729,6 +1767,8 @@ impl From<RuleTermsInput> for crate::commands::rule::RuleSpec {
     fn from(input: RuleTermsInput) -> Self {
         Self {
             contains: input.contains.map(Text::into_inner),
+            description_regex: input.description_regex.map(Text::into_inner),
+            bank_account: input.bank_account.map(Text::into_inner),
             direction: input.direction,
             amounts: [input.amount_gt, input.amount_lt, input.amount_eq]
                 .map(|amount| amount.map(Text::into_inner)),
@@ -1766,6 +1806,8 @@ pub(crate) struct RuleMatch {
     pub company: Company,
     /// Description text of the candidate bank line to test against the rules.
     pub description: String,
+    /// Code of the candidate line's bank or card account. Omit if unknown.
+    pub bank_account: Option<Account>,
     /// Direction of the candidate line: inflow when money arrived in the bank account, outflow when it left. Omit if unknown.
     pub direction: Option<crate::db::rules::Flow>,
     /// Amount of the candidate line as a positive decimal in major units. Omit if unknown.
@@ -1784,6 +1826,7 @@ impl From<RuleMatch> for crate::commands::rule::RuleRequest {
             input.company.into_inner(),
             crate::commands::rule::RuleProbe {
                 description: input.description,
+                bank_account: input.bank_account.map(Text::into_inner),
                 direction: input.direction,
                 amount: input.amount.map(Text::into_inner),
                 currency: input.currency,

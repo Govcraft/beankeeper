@@ -135,6 +135,77 @@ fn monthly_spending_includes_refunds_zero_categories_and_clipped_boundaries() ->
 }
 
 #[test]
+fn one_expense_account_controls_report_and_chart_series() -> TestResult {
+    let ledger = Ledger::new()?;
+    ledger.post("2024-01-10", "5000:100", "1000:100", "USD")?;
+    ledger.post("2024-02-10", "5100:12", "1000:12", "USD")?;
+    ledger.post("2024-03-10", "1000:25", "5000:25", "USD")?;
+
+    let report = ledger.report(
+        "spending",
+        &[
+            "--account",
+            "5000",
+            "--from",
+            "2024-01-01",
+            "--to",
+            "2024-03-31",
+            "--chart",
+        ],
+    )?;
+    assert_eq!(report["data"]["account"], "5000");
+    assert_eq!(report["data"]["series"].as_array().map(Vec::len), Some(1));
+    let chart = &report["data"]["chart"];
+    assert_eq!(chart["series"].as_array().map(Vec::len), Some(1));
+    assert_eq!(chart["desktop_view"]["view_id"], "transactions");
+    assert_eq!(chart["desktop_view"]["state"]["account"], "5000");
+    assert_eq!(
+        series(&report, "Rent, office")["amounts"],
+        json!([10000, 0, -2500])
+    );
+
+    let comparison = ledger.report(
+        "spending",
+        &[
+            "--account",
+            "5000",
+            "--from",
+            "2024-01-01",
+            "--to",
+            "2024-03-31",
+            "--compare",
+            "previous",
+        ],
+    )?;
+    assert_eq!(
+        comparison["data"]["accounts"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(comparison["data"]["accounts"][0]["code"], "5000");
+
+    for (metric, account) in [
+        ("spending", "1000"),
+        ("spending", "9999"),
+        ("net-worth", "5000"),
+    ] {
+        let output = ledger.run(&[
+            "--json",
+            "report",
+            "trend",
+            "--metric",
+            metric,
+            "--account",
+            account,
+        ])?;
+        assert!(
+            !output.status.success(),
+            "accepted {metric} with account {account}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn net_worth_carries_opening_balances_through_empty_months_and_ignores_future_entries() -> TestResult
 {
     let ledger = Ledger::new()?;

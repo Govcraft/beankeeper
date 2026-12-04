@@ -4,7 +4,7 @@
 //! all of them hold. When it fires, it routes the line to an account and can
 //! also link a counterparty and attribute a project.
 
-use std::{fmt, str::FromStr};
+use std::{collections::HashMap, fmt, str::FromStr, sync::Arc};
 
 use beankeeper::types::{AccountCode, AccountType, Currency, DebitOrCredit, Money};
 use mti::prelude::{MagicTypeId, MagicTypeIdExt, V7};
@@ -19,7 +19,7 @@ use super::{
     connection::ReadConn,
     counterparties::{self, CounterpartyId},
     projects::{self, ProjectId},
-    schema::rules_store_conditions,
+    schema::{rules_store_conditions, rules_store_statement_conditions},
     transactions::TransactionValueFilter,
 };
 use crate::{error::CliError, output::amounts::MoneyField};
@@ -91,6 +91,55 @@ impl FromStr for DescriptionPattern {
 impl fmt::Display for DescriptionPattern {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(f)
+    }
+}
+
+/// A compiled, case-insensitive Rust regular expression for a description.
+#[derive(Debug, Clone)]
+pub struct DescriptionRegex(Arc<regex::Regex>);
+
+impl DescriptionRegex {
+    fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl fmt::Display for DescriptionRegex {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.as_str().fmt(f)
+    }
+}
+
+impl PartialEq for DescriptionRegex {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for DescriptionRegex {}
+
+impl Serialize for DescriptionRegex {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl FromStr for DescriptionRegex {
+    type Err = CliError;
+
+    fn from_str(pattern: &str) -> Result<Self, Self::Err> {
+        if pattern.trim().is_empty() || pattern.len() > 512 {
+            return Err(CliError::Validation(
+                "rule description_regex must be nonblank and at most 512 bytes".into(),
+            ));
+        }
+        regex::RegexBuilder::new(pattern)
+            .case_insensitive(true)
+            .size_limit(256 * 1024)
+            .build()
+            .map(Arc::new)
+            .map(Self)
+            .map_err(|error| CliError::Validation(format!("rule description_regex: {error}")))
     }
 }
 
@@ -235,6 +284,18 @@ impl Serialize for RuleAmount {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct BankAccountCondition {
+    #[serde(serialize_with = "serialize_account")]
+    bank_account: AccountCode,
+}
+
+impl BankAccountCondition {
+    fn as_str(&self) -> &str {
+        self.bank_account.as_str()
+    }
+}
+
 /// What a bank line must look like for a rule to fire. All conditions must hold.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RuleConditions {
@@ -246,6 +307,10 @@ pub struct RuleConditions {
     amount: Option<RuleAmount>,
     #[serde(skip_serializing_if = "Option::is_none")]
     counterparty: Option<CounterpartyId>,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    bank_account: Option<BankAccountCondition>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description_regex: Option<DescriptionRegex>,
 }
 
 impl RuleConditions {
@@ -259,9 +324,30 @@ impl RuleConditions {
         amount: Option<RuleAmount>,
         counterparty: Option<CounterpartyId>,
     ) -> Result<Self, CliError> {
-        if contains.is_none() && direction.is_none() && amount.is_none() && counterparty.is_none() {
+        Self::with_statement_conditions(contains, direction, amount, counterparty, None, None)
+    }
+
+    /// Combine rule conditions, including constraints on the statement account and description.
+    ///
+    /// # Errors
+    /// Returns a validation error when every condition is absent.
+    pub fn with_statement_conditions(
+        contains: Option<DescriptionPattern>,
+        direction: Option<Flow>,
+        amount: Option<RuleAmount>,
+        counterparty: Option<CounterpartyId>,
+        bank_account: Option<AccountCode>,
+        description_regex: Option<DescriptionRegex>,
+    ) -> Result<Self, CliError> {
+        if contains.is_none()
+            && direction.is_none()
+            && amount.is_none()
+            && counterparty.is_none()
+            && bank_account.is_none()
+            && description_regex.is_none()
+        {
             return Err(CliError::Validation(
-                "a rule needs at least one condition: contains, direction, an amount or counterparty"
+                "a rule needs at least one condition: contains, direction, amount, counterparty, bank_account or description_regex"
                     .into(),
             ));
         }
@@ -270,6 +356,8 @@ impl RuleConditions {
             direction,
             amount,
             counterparty,
+            bank_account: bank_account.map(|bank_account| BankAccountCondition { bank_account }),
+            description_regex,
         })
     }
 
@@ -277,9 +365,17 @@ impl RuleConditions {
     /// caller did not supply does not hold.
     fn admits(&self, line: &LineFacts<'_>, party_name: Option<&str>) -> bool {
         let description = || line.description.to_lowercase();
-        self.contains
+        self.bank_account
             .as_ref()
-            .is_none_or(|pattern| description().contains(&pattern.0))
+            .is_none_or(|account| line.bank_account == Some(account.as_str()))
+            && self
+                .contains
+                .as_ref()
+                .is_none_or(|pattern| description().contains(&pattern.0))
+            && self
+                .description_regex
+                .as_ref()
+                .is_none_or(|pattern| pattern.0.is_match(line.description))
             && self
                 .direction
                 .is_none_or(|direction| line.direction == Some(direction))
@@ -421,6 +517,8 @@ impl From<(DescriptionPattern, AccountCode, Option<RulePriority>)> for RuleTerms
                 direction: None,
                 amount: None,
                 counterparty: None,
+                bank_account: None,
+                description_regex: None,
             },
             RuleActions::new(account_code, None, None),
             priority,
@@ -456,6 +554,23 @@ impl Rule {
         supersedes: Option<RuleId>,
     ) -> Result<Self, CliError> {
         let account = accounts::get_active_account(company, terms.actions.account.as_str())?;
+        if let Some(source) = &terms.conditions.bank_account {
+            if source.bank_account == terms.actions.account {
+                return Err(CliError::Validation(
+                    "rule bank_account and destination account must differ".into(),
+                ));
+            }
+            let bank = accounts::get_active_account(company, source.as_str())?;
+            if !matches!(
+                bank.account_type,
+                AccountType::Asset | AccountType::Liability
+            ) {
+                return Err(CliError::Validation(format!(
+                    "rule bank_account '{}' must be an asset or liability account",
+                    source.as_str()
+                )));
+            }
+        }
         let party_name = terms
             .conditions
             .counterparty
@@ -581,6 +696,12 @@ impl Rule {
         if let Some(pattern) = &conditions.contains {
             parts.push(format!("contains {:?}", pattern.0));
         }
+        if let Some(pattern) = &conditions.description_regex {
+            parts.push(format!("description matches {:?}", pattern.as_str()));
+        }
+        if let Some(account) = &conditions.bank_account {
+            parts.push(format!("bank account {}", account.as_str()));
+        }
         if let Some(direction) = conditions.direction {
             parts.push(direction.as_str().to_owned());
         }
@@ -646,6 +767,8 @@ pub struct LineFacts<'a> {
     pub direction: Option<Flow>,
     /// The positive line amount, when known.
     pub amount: Option<Money>,
+    /// The source bank or card account code, when the statement side is known.
+    pub bank_account: Option<&'a str>,
     /// The counterparty already linked to the transaction, if any. Without a
     /// link, a counterparty condition looks for the party's name in the description.
     pub counterparty: Option<&'a CounterpartyId>,
@@ -660,6 +783,7 @@ impl<'a> LineFacts<'a> {
             direction: None,
             amount: None,
             counterparty: None,
+            bank_account: None,
         }
     }
 
@@ -671,7 +795,15 @@ impl<'a> LineFacts<'a> {
             direction: Some(Flow::of_bank(bank)),
             amount: Some(amount),
             counterparty: None,
+            bank_account: None,
         }
+    }
+
+    /// Record the known source account for a bank line.
+    #[must_use]
+    pub const fn with_bank_account(mut self, bank_account: &'a str) -> Self {
+        self.bank_account = Some(bank_account);
+        self
     }
 }
 
@@ -690,6 +822,8 @@ struct StoredRule {
     set_counterparty: Option<CounterpartyId>,
     set_project: Option<ProjectId>,
     party_name: Option<String>,
+    bank_account: Option<String>,
+    description_regex: Option<String>,
 }
 
 impl StoredRule {
@@ -708,6 +842,8 @@ impl StoredRule {
             set_counterparty: row.get(12)?,
             set_project: row.get(13)?,
             party_name: row.get(14)?,
+            bank_account: row.get(15)?,
+            description_regex: row.get(16)?,
         })
     }
 }
@@ -728,11 +864,35 @@ impl TryFrom<StoredRule> for Rule {
             .and_then(|currency| TransactionValueFilter::from_parts(currency, gt, lt, eq))
             .map(RuleAmount::new)
             .transpose()?;
-        let conditions = RuleConditions::new(
+        let bank_account = row
+            .bank_account
+            .as_deref()
+            .map(str::parse)
+            .transpose()
+            .map_err(|error| {
+                CliError::Database(format!(
+                    "rule {} has an invalid bank account code: {error}",
+                    row.id
+                ))
+            })?;
+        let description_regex = row
+            .description_regex
+            .as_deref()
+            .map(str::parse)
+            .transpose()
+            .map_err(|error| {
+                CliError::Database(format!(
+                    "rule {} has an invalid description regex: {error}",
+                    row.id
+                ))
+            })?;
+        let conditions = RuleConditions::with_statement_conditions(
             row.contains.as_deref().map(str::parse).transpose()?,
             row.direction.as_deref().map(str::parse).transpose()?,
             amount,
             row.counterparty,
+            bank_account,
+            description_regex,
         )?;
         Ok(Self {
             id: row.id.parse()?,
@@ -760,6 +920,8 @@ pub(super) struct RuleColumns<'a> {
     pub(super) counterparty: Option<&'a CounterpartyId>,
     pub(super) set_counterparty: Option<&'a CounterpartyId>,
     pub(super) set_project: Option<&'a ProjectId>,
+    pub(super) bank_account: Option<&'a str>,
+    pub(super) description_regex: Option<&'a str>,
 }
 
 impl<'a> From<&'a Rule> for RuleColumns<'a> {
@@ -776,6 +938,18 @@ impl<'a> From<&'a Rule> for RuleColumns<'a> {
             counterparty: rule.counterparty(),
             set_counterparty: rule.set_counterparty(),
             set_project: rule.set_project(),
+            bank_account: rule
+                .terms
+                .conditions
+                .bank_account
+                .as_ref()
+                .map(BankAccountCondition::as_str),
+            description_regex: rule
+                .terms
+                .conditions
+                .description_regex
+                .as_ref()
+                .map(DescriptionRegex::as_str),
         }
     }
 }
@@ -814,12 +988,22 @@ pub(super) fn stores_conditions(scope: &Company<'_>) -> Result<bool, CliError> {
     rules_store_conditions(scope.read().connection())
 }
 
-fn columns(scope: &Company<'_>) -> Result<&'static str, CliError> {
-    Ok(if stores_conditions(scope)? {
+pub(super) fn stores_statement_conditions(scope: &Company<'_>) -> Result<bool, CliError> {
+    rules_store_statement_conditions(scope.read().connection())
+}
+
+fn columns(scope: &Company<'_>) -> Result<String, CliError> {
+    let base = if stores_conditions(scope)? {
         RULE_COLUMNS
     } else {
         LEGACY_RULE_COLUMNS
-    })
+    };
+    let statement = if stores_statement_conditions(scope)? {
+        "r.bank_account, r.description_regex"
+    } else {
+        "NULL, NULL"
+    };
+    Ok(format!("{base}, {statement}"))
 }
 
 /// Load a company's rules that have not been deactivated, in evaluation order.
@@ -844,6 +1028,8 @@ pub fn list_active_rules(scope: &Company<'_>) -> Result<Vec<Rule>, CliError> {
 pub enum InactiveTarget {
     /// The rule's destination account is archived or missing.
     Account,
+    /// The rule's source bank account is archived or missing.
+    BankAccount,
     /// The counterparty the rule links is archived.
     SetCounterparty,
     /// The project the rule attributes is archived.
@@ -863,6 +1049,7 @@ impl InactiveReason {
     fn describe(&self) -> String {
         match self.target {
             InactiveTarget::Account => format!("account {} is archived", self.id),
+            InactiveTarget::BankAccount => format!("bank account {} is archived", self.id),
             InactiveTarget::SetCounterparty => format!("counterparty {} is archived", self.id),
             InactiveTarget::SetProject => format!("project {} is archived", self.id),
         }
@@ -1018,10 +1205,105 @@ impl RuleBook {
         bank: &str,
         suspense: &'a str,
     ) -> Result<(Categorization<'a>, Firing<'a>), CliError> {
-        let firing = self.fire(line);
+        let firing = self.fire(&(*line).with_bank_account(bank));
         let categorization = categorization(firing.rule, bank, suspense)?;
         Ok((categorization, firing))
     }
+
+    /// Route a statement line using its explicit leading account tag, when
+    /// present. Rules and suspense apply to untagged lines.
+    ///
+    /// # Errors
+    /// Returns a validation error for an invalid, unavailable or self-posting
+    /// destination.
+    pub(crate) fn statement_contra_account<'a>(
+        &'a self,
+        scope: &Company<'_>,
+        line: &LineFacts<'_>,
+        bank: &str,
+        suspense: &'a str,
+        tags: &mut StatementAccountTags,
+    ) -> Result<(String, Firing<'a>), CliError> {
+        let Some(tag) = tags.validate(scope, line.description, bank)? else {
+            let (categorized, firing) = self.contra_account(line, bank, suspense)?;
+            return Ok((categorized.account.to_owned(), firing));
+        };
+        Ok((
+            tag.to_owned(),
+            Firing {
+                rule: None,
+                shadowed: Vec::new(),
+            },
+        ))
+    }
+}
+
+/// Account status cache for one statement import and its company snapshot.
+#[derive(Default)]
+pub(crate) struct StatementAccountTags(HashMap<String, Option<accounts::AccountStatus>>);
+
+impl StatementAccountTags {
+    pub(crate) fn validate<'a>(
+        &mut self,
+        scope: &Company<'_>,
+        description: &'a str,
+        bank: &str,
+    ) -> Result<Option<&'a str>, CliError> {
+        let Some((tag, rest)) = leading_account_tag(description) else {
+            return Ok(None);
+        };
+        let error = |reason: &str| {
+            CliError::Validation(format!(
+                "Statement account tag [{tag}] {reason}. Correct the tag or remove it to apply rules."
+            ))
+        };
+        if leading_account_tag(rest).is_some() {
+            return Err(error("is followed by a second account tag"));
+        }
+        if tag == bank {
+            return Err(error("names the source bank account"));
+        }
+        match self.status(scope, tag)? {
+            Some(accounts::AccountStatus::Active) => Ok(Some(tag)),
+            Some(accounts::AccountStatus::Archived) => Err(error("names an archived account")),
+            None => Err(error("names an account that is missing in this book")),
+        }
+    }
+
+    fn status(
+        &mut self,
+        scope: &Company<'_>,
+        tag: &str,
+    ) -> Result<Option<accounts::AccountStatus>, CliError> {
+        if let Some(status) = self.0.get(tag) {
+            return Ok(*status);
+        }
+        let code = AccountCode::new(tag).map_err(|error| {
+            CliError::Validation(format!("statement account tag [{tag}]: {error}"))
+        })?;
+        let status = accounts::find_status(scope, code.as_str())?;
+        self.0.insert(code.to_string(), status);
+        Ok(status)
+    }
+}
+
+pub(crate) fn statement_tag(description: &str) -> Option<&str> {
+    leading_account_tag(description).map(|(code, _)| code)
+}
+
+/// Treat a leading bracketed chart code as explicit categorization. Bracketed
+/// numbers within the ordinary bank description (for example card suffixes)
+/// have no special meaning.
+fn leading_account_tag(description: &str) -> Option<(&str, &str)> {
+    let (tag, rest) = description
+        .trim_start()
+        .strip_prefix('[')?
+        .split_once(']')?;
+    (tag.bytes().any(|char| char.is_ascii_digit())
+        && tag
+            .bytes()
+            .all(|char| matches!(char, b'0'..=b'9' | b'-' | b'.')))
+    .then_some((tag, rest))
 }
 
 fn inactive_reasons(
@@ -1034,16 +1316,17 @@ fn inactive_reasons(
         Ok(reader.query_row(sql, params![scope.slug(), id], |row| row.get(0))?)
     };
     let mut reasons = Vec::new();
-    let account = rule.account_code().as_str();
-    if archived(
-        "SELECT NOT EXISTS (SELECT 1 FROM accounts WHERE company_slug = ?1 AND code = ?2
-           AND archived = 0)",
-        account,
-    )? {
-        reasons.push(InactiveReason {
-            target: InactiveTarget::Account,
-            id: account.to_owned(),
-        });
+    let source = rule.terms.conditions.bank_account.as_ref();
+    for (target, code) in [(InactiveTarget::Account, rule.account_code().as_str())]
+        .into_iter()
+        .chain(source.map(|source| (InactiveTarget::BankAccount, source.as_str())))
+    {
+        if accounts::find_status(scope, code)? != Some(accounts::AccountStatus::Active) {
+            reasons.push(InactiveReason {
+                target,
+                id: code.to_owned(),
+            });
+        }
     }
     if !conditions {
         return Ok(reasons);
@@ -1219,7 +1502,7 @@ pub fn matching_rule<'a>(rules: &'a [Rule], line: &LineFacts<'_>) -> Option<&'a 
 pub struct Categorization<'a> {
     /// The account that receives the categorized line.
     pub account: &'a str,
-    /// The rule that fired, or `None` when the line stays in suspense.
+    /// The rule that fired, if a rule selected the destination.
     pub rule: Option<&'a Rule>,
 }
 
@@ -1232,7 +1515,11 @@ pub fn contra_account<'a>(
     bank: &str,
     suspense: &'a str,
 ) -> Result<Categorization<'a>, CliError> {
-    categorization(matching_rule(rules, line), bank, suspense)
+    categorization(
+        matching_rule(rules, &(*line).with_bank_account(bank)),
+        bank,
+        suspense,
+    )
 }
 
 fn categorization<'a>(

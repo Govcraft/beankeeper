@@ -162,6 +162,7 @@ impl TryFrom<ReportOptions> for ReportQuery {
                 scope: scope(input.from, input.to, input.currency)?,
                 period: input.period.map(Into::into).unwrap_or_default(),
                 metric: input.metric.into(),
+                account: input.account.map(account),
                 window: (
                     input.compare.map(Text::into_inner),
                     input.explain_change.map(account),

@@ -222,10 +222,10 @@ impl JournalImportRequest {
     }
 
     pub(crate) fn execute(self, db: &Db, actor: &db::Actor) -> Result<BatchResult, CliError> {
-        Company::bind(db.read(), self.company.clone())?;
+        let scope = Company::bind(db.read(), self.company)?;
         let ctx = ImportContext {
             db,
-            company: &self.company,
+            scope: &scope,
             actor,
             format: ImportFormat::Json,
             rules: &db::rules::RuleBook::default(),
@@ -625,6 +625,9 @@ struct ImportOutcome {
     status: ImportStatus,
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     settlement: Option<ImportSettlement>,
+    /// The chosen contra account for a new statement posting, including in previews.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    contra_account: Option<String>,
     /// The categorization rule that chose this line's contra account.
     #[serde(skip_serializing_if = "Option::is_none")]
     rule: Option<db::rules::RuleId>,
@@ -666,7 +669,7 @@ enum ImportStatus {
 
 struct ImportContext<'a> {
     db: &'a Db,
-    company: &'a db::companies::CompanySlug,
+    scope: &'a Company<'a>,
     actor: &'a db::Actor,
     format: ImportFormat,
     rules: &'a db::rules::RuleBook,
@@ -688,6 +691,7 @@ impl ImportContext<'_> {
             inactive_rules: Vec::new(),
         };
         let mut notices = db::rules::InactiveRuleNotices::default();
+        let mut tags = db::rules::StatementAccountTags::default();
         // Every transaction this batch creates gets a larger id than any
         // before it; a matched hold may name an earlier, committed one.
         let last_before: i64 = self.db.read().query_row(
@@ -699,7 +703,7 @@ impl ImportContext<'_> {
         let mut metadata = Vec::with_capacity(prepared.len());
         for (index, prepared) in prepared.into_iter().enumerate() {
             metadata.push(prepared.metadata.as_ref().map(|m| m.as_str().to_owned()));
-            let outcome = post_import(self, prepared, &mut occurrences, &mut notices)
+            let outcome = post_import(self, prepared, &mut occurrences, &mut notices, &mut tags)
                 .map_err(|error| import_error(index + 1, error))?;
             match outcome.status {
                 ImportStatus::Imported => result.imported += 1,
@@ -722,7 +726,7 @@ impl ImportContext<'_> {
             if matches!(outcome.status, ImportStatus::Imported) {
                 outcome.settlement_link = super::report_aging::LinkNote::for_metadata(
                     self.db.read(),
-                    self.company.as_str(),
+                    self.scope.slug().as_str(),
                     metadata.as_deref(),
                 )?
                 .map(|note| {
@@ -778,63 +782,21 @@ fn post_import(
     mut prepared: PreparedTransaction,
     occurrences: &mut HashMap<String, usize>,
     notices: &mut db::rules::InactiveRuleNotices,
+    tags: &mut db::rules::StatementAccountTags,
 ) -> Result<ImportOutcome, CliError> {
     let reference = row_reference(&mut prepared, ctx.format, occurrences)?;
-    if ctx.format == ImportFormat::Csv
-        && let Some(bank) = ctx.bank
-        && let Some(entry) = prepared
-            .entries
-            .iter()
-            .find(|entry| entry.account_code == bank)
-    {
-        let payee = prepared.description.parse().ok();
-        let line = BankLine {
-            reference: &reference,
-            description: &prepared.description,
-            payee: payee.as_ref(),
-            date: prepared.date,
-            currency: prepared.currency,
-            bank,
-            direction: entry.direction,
-            amount: entry.amount,
-            metadata: None,
-        };
-        if let Some(matched) =
-            match_bank_import(ctx.db, ctx.actor, ctx.company, &line, ctx.matching)?
-        {
-            let id = (!ctx.dry_run).then_some(matched.transaction_id);
-            return Ok(ImportOutcome {
-                id,
-                batch_transaction: Some(matched.transaction_id),
-                date: prepared.date.to_string(),
-                description: prepared.description,
-                reference: reference.into(),
-                status: ImportStatus::Imported,
-                existing_id: None,
-                entries: Vec::new(),
-                project_attribution: Vec::new(),
-                settlement: Some(ImportSettlement::new(
-                    matched.settlement,
-                    ctx.company.as_str(),
-                    ctx.bank,
-                    matched.currency,
-                    matched.date,
-                )),
-                rule: None,
-                rule_effects: db::audit::rule_actions::RuleEffects::default(),
-                settlement_link: None,
-            });
-        }
-    }
-    // Existing CSV references are checked against the uncategorized source.
-    // A changed rule cannot change the identity or validation of a replay.
+    // A changed rule or chart cannot change the identity of a CSV replay.
     let skip_source = ctx.format == ImportFormat::Csv
         && ctx.strategy == transactions::ConflictStrategy::Skip
-        && transactions::reference_exists(ctx.db.read(), ctx.company, reference.as_str())?;
-    let rule = if !skip_source && ctx.format == ImportFormat::Csv {
-        categorize_csv(&mut prepared, ctx.rules, ctx.bank, ctx.suspense, notices)?
+        && transactions::reference_exists(ctx.db.read(), ctx.scope.slug(), reference.as_str())?;
+    if let Some(matched) = match_csv_hold(ctx, &prepared, &reference, tags, skip_source)? {
+        return Ok(matched);
+    }
+    let (rule, contra_account) = if !skip_source && ctx.format == ImportFormat::Csv {
+        let (rule, contra) = categorize_csv(&mut prepared, ctx, notices, tags)?;
+        (rule, Some(contra))
     } else {
-        None
+        (None, None)
     };
     let entries = prepared
         .entries
@@ -848,7 +810,7 @@ fn post_import(
         })
         .collect::<Vec<_>>();
     let params = transactions::PostTransactionParams {
-        company_slug: ctx.company,
+        company_slug: ctx.scope.slug(),
         description: &prepared.description,
         metadata: prepared
             .metadata
@@ -871,6 +833,7 @@ fn post_import(
         reference: reference.into(),
         status: committed.status,
         settlement: None,
+        contra_account,
         rule: rule.map(|rule| rule.id().clone()),
         rule_effects: committed.rule_effects,
         settlement_link: None,
@@ -878,6 +841,73 @@ fn post_import(
         entries: committed.entries,
         project_attribution: committed.project_attribution,
     })
+}
+
+/// Settle a matching pending hold for a CSV row before ordinary posting.
+fn match_csv_hold(
+    ctx: &ImportContext<'_>,
+    prepared: &PreparedTransaction,
+    reference: &TransactionReference,
+    tags: &mut db::rules::StatementAccountTags,
+    skip_source: bool,
+) -> Result<Option<ImportOutcome>, CliError> {
+    let Some(bank) = ctx.bank.filter(|_| ctx.format == ImportFormat::Csv) else {
+        return Ok(None);
+    };
+    let Some(entry) = prepared
+        .entries
+        .iter()
+        .find(|entry| entry.account_code == bank)
+    else {
+        return Ok(None);
+    };
+    let payee = prepared.description.parse().ok();
+    let tagged_account =
+        if !skip_source && db::rules::statement_tag(&prepared.description).is_some() {
+            tags.validate(ctx.scope, &prepared.description, bank)?
+        } else {
+            db::rules::statement_tag(&prepared.description)
+        };
+    let line = BankLine {
+        reference,
+        description: &prepared.description,
+        payee: payee.as_ref(),
+        date: prepared.date,
+        currency: prepared.currency,
+        bank,
+        tagged_account,
+        direction: entry.direction,
+        amount: entry.amount,
+        metadata: None,
+    };
+    let Some(matched) =
+        match_bank_import(ctx.db, ctx.actor, ctx.scope.slug(), &line, ctx.matching)?
+    else {
+        return Ok(None);
+    };
+    let id = (!ctx.dry_run).then_some(matched.transaction_id);
+    Ok(Some(ImportOutcome {
+        id,
+        batch_transaction: Some(matched.transaction_id),
+        date: prepared.date.to_string(),
+        description: prepared.description.clone(),
+        reference: reference.to_string(),
+        status: ImportStatus::Imported,
+        existing_id: None,
+        entries: Vec::new(),
+        project_attribution: Vec::new(),
+        settlement: Some(ImportSettlement::new(
+            matched.settlement,
+            ctx.scope.slug().as_str(),
+            ctx.bank,
+            matched.currency,
+            matched.date,
+        )),
+        contra_account: None,
+        rule: None,
+        rule_effects: db::audit::rule_actions::RuleEffects::default(),
+        settlement_link: None,
+    }))
 }
 
 /// The stored result of one journal in the batch.
@@ -923,11 +953,7 @@ impl Committed {
         existing: TransactionId,
         prepared: &PreparedTransaction,
     ) -> Result<Self, CliError> {
-        let found = replay::describe(
-            &Company::bind(ctx.db.read(), ctx.company.clone())?,
-            existing,
-            &prepared.entries,
-        )?;
+        let found = replay::describe(ctx.scope, existing, &prepared.entries)?;
         Ok(Self {
             id: None,
             batch_transaction: None,
@@ -952,7 +978,7 @@ fn commit(
     if skip_source {
         transactions::build_journal(ctx.db.read(), params, source)?;
         let reference = params.reference.unwrap_or_default();
-        let existing = transactions::find_reference(ctx.db.read(), ctx.company, reference)?
+        let existing = transactions::find_reference(ctx.db.read(), ctx.scope.slug(), reference)?
             .ok_or_else(|| {
                 CliError::Database(format!(
                     "skipped reference '{reference}' has no transaction"
@@ -984,10 +1010,7 @@ fn record_lines(
     id: TransactionId,
     prepared: &PreparedTransaction,
 ) -> Result<Vec<ImportedEntry>, CliError> {
-    let stored = transactions::get_entries_for_transaction(
-        &Company::bind(ctx.db.read(), ctx.company.clone())?,
-        id,
-    )?;
+    let stored = transactions::get_entries_for_transaction(ctx.scope, id)?;
     let lines_match = stored.len() == prepared.entries.len()
         && stored
             .iter()
@@ -1015,7 +1038,7 @@ fn record_lines(
                             billable: target.billable,
                         }],
                     }
-                    .submit(ctx.db, ctx.actor, ctx.company)
+                    .submit(ctx.db, ctx.actor, ctx.scope.slug())
                 })
                 .transpose()?;
             Ok(ImportedEntry {
@@ -1029,8 +1052,7 @@ fn record_lines(
 }
 
 fn load_csv_rules(
-    db: &Db,
-    company: &str,
+    scope: &Company<'_>,
     format: ImportFormat,
     bank: Option<&str>,
     suspense: Option<&str>,
@@ -1039,29 +1061,24 @@ fn load_csv_rules(
         return Ok(db::rules::RuleBook::default());
     }
     for code in [bank, suspense].into_iter().flatten() {
-        accounts::get_active_account(
-            &crate::db::companies::Company::bind(db.read(), company.parse()?)?,
-            code,
-        )
-        .map_err(|error| invalid(format!("CSV account validation: {error}")))?;
+        accounts::require_active(scope, code)
+            .map_err(|error| invalid(format!("CSV account validation: {error}")))?;
     }
-    db::rules::RuleBook::load(&crate::db::companies::Company::bind(
-        db.read(),
-        company.parse()?,
-    )?)
+    db::rules::RuleBook::load(scope)
 }
 
-/// Route the suspense line to the first matching rule's account and return
-/// that rule, noting inactive rules that would have fired first.
+/// Route the suspense line to an explicit tag or the first matching rule.
+/// Return the firing rule and track inactive rules that matched first.
 fn categorize_csv<'a>(
     prepared: &mut PreparedTransaction,
-    rules: &'a db::rules::RuleBook,
-    bank: Option<&str>,
-    suspense: Option<&'a str>,
+    ctx: &ImportContext<'a>,
     notices: &mut db::rules::InactiveRuleNotices,
-) -> Result<Option<&'a db::rules::Rule>, CliError> {
-    let bank = bank.ok_or_else(|| invalid("missing bank account"))?;
-    let fallback = suspense.ok_or_else(|| invalid("missing suspense account"))?;
+    tags: &mut db::rules::StatementAccountTags,
+) -> Result<(Option<&'a db::rules::Rule>, String), CliError> {
+    let bank = ctx.bank.ok_or_else(|| invalid("missing bank account"))?;
+    let fallback = ctx
+        .suspense
+        .ok_or_else(|| invalid("missing suspense account"))?;
     let bank_entry = prepared
         .entries
         .iter()
@@ -1069,14 +1086,17 @@ fn categorize_csv<'a>(
         .ok_or_else(|| invalid("CSV row has no bank entry"))?;
     let amount = Money::from_minor(i128::from(bank_entry.amount), prepared.currency);
     let line = db::rules::LineFacts::bank_line(&prepared.description, bank_entry.direction, amount);
-    let (contra, firing) = rules.contra_account(&line, bank, fallback)?;
+    let (contra, firing) = ctx
+        .rules
+        .statement_contra_account(ctx.scope, &line, bank, fallback, tags)?;
     notices.note(&firing);
-    for entry in &mut prepared.entries {
-        if entry.account_code == fallback {
-            entry.account_code = contra.account.to_string();
-        }
-    }
-    Ok(contra.rule)
+    let contra_entry = prepared
+        .entries
+        .iter_mut()
+        .find(|entry| entry.account_code == fallback)
+        .ok_or_else(|| invalid("CSV row has no suspense entry"))?;
+    contra_entry.account_code.clone_from(&contra);
+    Ok((firing.rule, contra))
 }
 
 /// Run the CSV/JSON importer, committing the entire batch or rolling it back.
@@ -1116,10 +1136,11 @@ pub fn run(
     let actor = cli.principal();
     let company_slug = company.parse()?;
     let import = || {
-        let rules = load_csv_rules(db, company, format, account.as_deref(), suspense.as_deref())?;
+        let scope = Company::bind(db.read(), company_slug)?;
+        let rules = load_csv_rules(&scope, format, account.as_deref(), suspense.as_deref())?;
         let ctx = ImportContext {
             db,
-            company: &company_slug,
+            scope: &scope,
             actor: &actor,
             format,
             rules: &rules,
@@ -1257,6 +1278,7 @@ mod tests {
                 reference: reference.into(),
                 status: ImportStatus::Imported,
                 settlement: None,
+                contra_account: None,
                 rule: None,
                 rule_effects: db::audit::rule_actions::RuleEffects::default(),
                 settlement_link: None,

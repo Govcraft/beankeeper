@@ -19,7 +19,7 @@ use std::{
 
 use beankeeper::types::Currency;
 use chrono::NaiveDate;
-use rusqlite::{ToSql, params, params_from_iter};
+use rusqlite::{OptionalExtension, ToSql, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -102,7 +102,7 @@ impl DateWindow<'_> {
 }
 
 /// An `EXISTS` test that holds when the transaction in `transaction_id` is the
-/// correction of an active move and its original matches `predicate`.
+/// correction of an active move and an ancestor transaction matches `predicate`.
 ///
 /// The predicate refers to the original transaction as `original`. The caller
 /// binds the company slug as `?1` and any placeholders the predicate uses.
@@ -112,19 +112,26 @@ pub(super) fn correction_of_original_matching(
     predicate: &str,
 ) -> String {
     format!(
-        "EXISTS (SELECT 1 FROM ({}) moved
-                 JOIN transactions original ON original.id = moved.original_id
-                 WHERE moved.correction_id = {transaction_id} AND ({predicate}))",
+        "EXISTS (
+             WITH RECURSIVE moves AS NOT MATERIALIZED ({}),
+             ancestors(id) AS (
+                 SELECT original_id FROM moves WHERE correction_id = {transaction_id}
+                 UNION
+                 SELECT moves.original_id FROM moves JOIN ancestors ON moves.correction_id = ancestors.id
+             )
+             SELECT 1 FROM ancestors JOIN transactions original ON original.id = ancestors.id
+             WHERE original.company_slug = ?1 AND ({predicate})
+         )",
         active_moves(reader)
     )
 }
 
-/// Recategorizations whose correction has not been reversed by an undo.
+/// Recategorizations recorded in the audit history.
 ///
 /// Columns: `entry_id`, `original_id`, `correction_id`, `from_account`, the
 /// moved line's `direction` and `amount`, `receipt_id`, and `movement`, the
 /// receipt's movement JSON. The caller binds the company slug as `?1`.
-fn active_moves(reader: ReadConn<'_>) -> String {
+fn recorded_moves(reader: ReadConn<'_>) -> String {
     format!(
         "SELECT CAST(json_extract(event.after, '$.movement.entry_id') AS INTEGER) AS entry_id,
                 CAST(event.entity_id AS INTEGER) AS original_id,
@@ -136,11 +143,18 @@ fn active_moves(reader: ReadConn<'_>) -> String {
                 json_extract(event.after, '$.movement') AS movement
          FROM {audit} event
          WHERE event.company_slug = ?1 AND event.entity = 'transaction'
-           AND event.action = 'recategorize' AND event.related_posting IS NOT NULL
-           AND CAST(event.related_posting AS TEXT) NOT IN (
-               SELECT original_id FROM posting_reversals WHERE company_slug = ?1
-           )",
+           AND event.action = 'recategorize' AND event.related_posting IS NOT NULL",
         audit = reader.bookkeeping_audit()
+    )
+}
+
+/// Recategorizations whose correction has not been reversed by an undo.
+fn active_moves(reader: ReadConn<'_>) -> String {
+    format!(
+        "{} AND CAST(event.related_posting AS TEXT) NOT IN (
+             SELECT original_id FROM posting_reversals WHERE company_slug = ?1
+         )",
+        recorded_moves(reader)
     )
 }
 
@@ -153,7 +167,10 @@ fn active_moves(reader: ReadConn<'_>) -> String {
 /// stay out of the pair. Columns: `entry_id` and `pair`. The caller binds the
 /// company slug as `?1`.
 fn move_pair_lines(reader: ReadConn<'_>, window: DateWindow<'_>) -> String {
-    let moves = active_moves(reader);
+    pair_lines(&active_moves(reader), window)
+}
+
+fn pair_lines(moves: &str, window: DateWindow<'_>) -> String {
     let moves = format!(
         "({moves}) moved
          JOIN transactions original ON original.id = moved.original_id
@@ -166,15 +183,78 @@ fn move_pair_lines(reader: ReadConn<'_>, window: DateWindow<'_>) -> String {
          UNION ALL
          SELECT line.id, 'move:' || moved.receipt_id
          FROM {moves}
-         JOIN entries line ON line.id = (
-             SELECT MIN(offset_line.id) FROM entries offset_line
-             WHERE offset_line.transaction_id = moved.correction_id
-               AND offset_line.account_code = moved.from_account
-               AND offset_line.direction <> moved.direction
-               AND offset_line.amount = moved.amount
-         )
+         JOIN entries line ON line.id = ({OFFSET_ENTRY_ID})
          WHERE 1 {inside}"
     )
+}
+
+/// Exclude recategorization and reversal pairs that had both posted by ?3.
+pub(crate) fn exclude_resolved_as_of(sql: &mut String, reader: ReadConn<'_>) {
+    let at = "?3";
+    let effective = format!(
+        "SELECT moves.* FROM ({}) moves
+         WHERE NOT EXISTS (
+             SELECT 1 FROM posting_reversals r
+             JOIN transactions undo ON undo.id = r.reversal_id
+             WHERE r.company_slug = ?1 AND r.original_id = CAST(moves.correction_id AS TEXT)
+               AND undo.date <= {at}
+         )",
+        recorded_moves(reader)
+    );
+    let pairs = pair_lines(
+        &effective,
+        DateWindow {
+            from: None,
+            to: Some(at),
+        },
+    );
+    let _ = write!(
+        sql,
+        " AND e.id NOT IN (SELECT entry_id FROM ({pairs}))
+          AND t.id NOT IN (
+             SELECT CAST(r.original_id AS INTEGER) FROM posting_reversals r
+             JOIN transactions undo ON undo.id = r.reversal_id
+             WHERE r.company_slug = ?1 AND undo.date <= {at}
+             UNION ALL
+             SELECT r.reversal_id FROM posting_reversals r
+             WHERE r.company_slug = ?1 AND r.reversal_id IS NOT NULL
+          )",
+    );
+}
+
+/// The offset line for the recategorization named by the SQL alias `moved`.
+/// Seek by transaction so common amounts cannot turn this into a ledger scan.
+const OFFSET_ENTRY_ID: &str = "SELECT MIN(offset_line.id)
+     FROM entries offset_line INDEXED BY idx_entries_transaction_id
+     WHERE offset_line.transaction_id = moved.correction_id
+       AND offset_line.account_code = moved.from_account
+       AND offset_line.direction <> moved.direction
+       AND offset_line.amount = moved.amount";
+
+/// The line that offsets the source of a correction. It cannot be
+/// recategorized because it must continue cancelling the earlier source line.
+pub(super) fn recategorization_offset(
+    company: &Company<'_>,
+    correction: TransactionId,
+) -> Result<Option<EntryId>, CliError> {
+    let reader = company.read();
+    let offset = reader
+        .query_row(
+            &format!(
+                "SELECT ({OFFSET_ENTRY_ID}) FROM ({}) moved WHERE moved.correction_id = ?2",
+                recorded_moves(reader)
+            ),
+            params![company.slug(), correction],
+            |row| row.get::<_, Option<EntryId>>(0),
+        )
+        .optional()?;
+    match offset {
+        None => Ok(None),
+        Some(Some(entry)) => Ok(Some(entry)),
+        Some(None) => Err(CliError::Database(format!(
+            "recategorization posting #{correction} lacks its offset entry"
+        ))),
+    }
 }
 
 /// Entry IDs superseded by an active move, whatever their dates: each moved
@@ -371,9 +451,9 @@ pub struct MovedLine {
     pub entry_id: EntryId,
     /// The account the line was posted to.
     pub from_account: String,
-    /// The accounts that hold the line now, in request order without repeats.
-    /// A split lists every destination, including the source account when it
-    /// keeps part of the amount.
+    /// The immediate destination accounts, in request order without repeats.
+    /// Inspect the correction for any follow-up moves. A split lists every
+    /// destination, including the source account when it keeps part of the amount.
     pub to_accounts: Vec<String>,
     /// Whether the move split the line across several destination lines.
     pub split: bool,

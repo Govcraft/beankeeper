@@ -491,7 +491,8 @@ fn plan_feed_review(
     let amount =
         beankeeper::types::Money::from_minor(i128::from(item.amount.get()).abs(), feed.currency);
     let line =
-        super::rules::LineFacts::bank_line(&item.description, direction(item.amount), amount);
+        super::rules::LineFacts::bank_line(&item.description, direction(item.amount), amount)
+            .with_bank_account(&feed.account);
     let firing = rules.fire(&line);
     let mut notices = super::rules::InactiveRuleNotices::default();
     notices.note(&firing);

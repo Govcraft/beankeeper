@@ -6,6 +6,15 @@ releases use `beankeeper-cli-vX.Y.Z`; library releases have independent versions
 
 ## [Unreleased]
 
+- Look up a transaction by exact company-scoped reference in `txn show` and MCP `txn_show`. The MCP contract now accepts either `id` or `reference`.
+- Entry-filtered transaction lists identify the posting lines that match all filters. Reference, description and metadata searches follow recategorizations through multiple steps.
+- Financial summaries identify unresolved suspense and uncategorized entries as of the report date, with entry IDs, directions, amounts and references.
+- Recategorize the live destination of an earlier correction and keep both audit receipts. Undo the latest move first.
+- Post reciprocal intercompany journals with one atomic CLI or MCP call. Exact retries return the existing pair.
+- Chart spending and refunds for one expense account with `report trend --account` or MCP `report`.
+- Scope categorization rules by source bank or card account and description regex, with the existing exact and ranged amount conditions. Explicit leading account tags route statement rows to validated accounts. Invalid tags identify the row and stop the import.
+- Ledger schema v60 stores the new rule conditions and preserves existing rule history. MCP discovery adds the paired-posting tool and the new rule, trend, and transaction lookup inputs.
+
 ## [0.46.0] - 2026-12-04
 
 This release advances the ledger schema to v59. Period closes now save a balance

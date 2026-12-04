@@ -50,7 +50,7 @@ pub enum RecategorizeBlock {
     AmbiguousEntry,
     /// Any line or partial clearing on the transaction is reconciled.
     Reconciled,
-    /// The transaction was reversed or was created to correct another one.
+    /// The transaction was reversed, is a reversal, or the selected line is an offset.
     ReversedOrCorrection,
     /// Pending holds and settlements carry separate lifecycle links.
     HoldOrSettlement,
@@ -95,14 +95,14 @@ impl fmt::Display for RecategorizeBlock {
             Self::EntryMissing => f.write_str("source entry not found on the selected transaction and account"),
             Self::AmbiguousEntry => f.write_str("could not identify one source entry. Specify its entry ID, or an account with exactly one line on the transaction"),
             Self::Reconciled => f.write_str("the source transaction has a reconciled entry or clearing"),
-            Self::ReversedOrCorrection => f.write_str("the source transaction is reversed or is itself a correction"),
+            Self::ReversedOrCorrection => f.write_str("a reversed transaction, reversal, or recategorization offset cannot be moved. Choose a live destination entry instead"),
             Self::HoldOrSettlement => f.write_str("pending holds and hold settlements cannot be recategorized"),
             Self::InvestmentTrade => f.write_str("investment trades require a lot-aware correction"),
             Self::SameAccount => f.write_str("source and destination accounts must differ"),
             Self::DestinationMissing(code) => write!(f, "destination account '{code}' not found in this company"),
             Self::DestinationArchived(code) => write!(f, "destination account '{code}' is archived"),
             Self::BeforeOriginal(date) => write!(f, "recategorization date must be on or after the original date {date}"),
-            Self::AlreadyMoved => f.write_str("this entry has an active recategorization. Undo its receipt before moving it again"),
+            Self::AlreadyMoved => f.write_str("this entry has an active recategorization. Move the correction's live destination entry, or undo its receipt before moving this entry again"),
             Self::BeforePriorUndo(date) => write!(f, "this entry was recategorized before. Choose a date on or after its last undo on {date}"),
             Self::ReferenceConflict => f.write_str("recategorization reference is already in use. For an exact retry, use the same request and conflict strategy 'skip'"),
             Self::DestinationSelector => f.write_str("provide exactly one of to_account or split"),
@@ -528,12 +528,17 @@ impl SourceLine {
         request: &Details,
     ) -> Result<Self, CliError> {
         let explicit = request.from_account.is_some() || request.entry_id.is_some();
+        let offset = crate::db::recategorized::recategorization_offset(company, original)?;
+        if offset.is_some() && request.entry_id == offset {
+            return Err(RecategorizeBlock::ReversedOrCorrection.into());
+        }
         let mut statement = company.read().prepare(
             "SELECT e.id, a.code, a.name, a.type, e.direction, e.amount, e.memo, e.tax_category
              FROM entries e JOIN accounts a ON a.company_slug = e.company_slug AND a.code = e.account_code
              WHERE e.company_slug = ?1 AND e.transaction_id = ?2
                AND (?3 IS NULL OR e.id = ?3) AND (?4 IS NULL OR a.code = ?4)
                AND (?5 OR (a.type NOT IN ('asset', 'liability') AND (?6 IS NULL OR a.code <> ?6)))
+               AND (?7 IS NULL OR e.id <> ?7)
              ORDER BY e.id LIMIT 2",
         )?;
         let mut rows = statement.query(params![
@@ -543,6 +548,7 @@ impl SourceLine {
             request.from_account,
             explicit,
             request.destination.account(),
+            offset,
         ])?;
         let Some(row) = rows.next()? else {
             return Err(if explicit {
@@ -1046,18 +1052,13 @@ fn check_original(
     if has_reconciled_entries(tx.connection(), id)? {
         return Err(RecategorizeBlock::Reconciled.into());
     }
-    let corrected: bool = company.read().query_row(
-        &format!(
-            "SELECT EXISTS(SELECT 1 FROM posting_reversals
-         WHERE company_slug = ?1 AND (original_id = CAST(?2 AS TEXT) OR reversal_id = ?2))
-         OR EXISTS(SELECT 1 FROM {audit} WHERE company_slug = ?1 AND action = 'recategorize'
-                   AND related_posting = ?2)",
-            audit = company.read().bookkeeping_audit()
-        ),
+    let reversed: bool = company.read().query_row(
+        "SELECT EXISTS(SELECT 1 FROM posting_reversals
+         WHERE company_slug = ?1 AND (original_id = CAST(?2 AS TEXT) OR reversal_id = ?2))",
         params![company.slug(), id],
         |row| row.get(0),
     )?;
-    if corrected {
+    if reversed {
         return Err(RecategorizeBlock::ReversedOrCorrection.into());
     }
     Ok(())

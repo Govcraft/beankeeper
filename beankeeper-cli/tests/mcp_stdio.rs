@@ -60,6 +60,9 @@ mod schema_compat;
 #[path = "mcp_stdio/statement_files.rs"]
 mod statement_files;
 
+#[path = "mcp_stdio/intercompany.rs"]
+mod intercompany;
+
 #[path = "mcp_stdio/txn_links.rs"]
 mod txn_links;
 
@@ -891,6 +894,7 @@ const LEDGER_TOOLS: &[&str] = &[
     "bank_feed_post",
     "bank_feed_link",
     "txn_post",
+    "txn_intercompany",
     "txn_import",
     "txn_propose",
     "txn_proposals",
@@ -3984,11 +3988,15 @@ fn seed_chart_roles(path: &Path) -> TestResult {
     Ok(())
 }
 
-fn chart_report_cases() -> [(Value, Vec<&'static str>); 9] {
+fn chart_report_cases() -> [(Value, Vec<&'static str>); 10] {
     [
         (
             json!({"kind":"trend", "metric":"spending"}),
             vec!["trend", "--metric", "spending"],
+        ),
+        (
+            json!({"kind":"trend", "metric":"spending", "account":"5000"}),
+            vec!["trend", "--metric", "spending", "--account", "5000"],
         ),
         (
             json!({"kind":"trend", "metric":"net-worth"}),
@@ -4512,7 +4520,10 @@ fn statement_rule(local: &mut Client) -> Result<Value, Box<dyn Error>> {
         .clone();
     Ok(local.success(
         "rule_create",
-        &json!({"company":"home","contains":"import","account":"4000","set_counterparty":party}),
+        &json!({
+            "company":"home","description_regex":"^import$","bank_account":"1010",
+            "amount_eq":"12.34","currency":"CAD","account":"4000","set_counterparty":party
+        }),
     )?[0]["id"]
         .clone())
 }

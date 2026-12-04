@@ -986,6 +986,8 @@ pub fn render_import_result(
         settlement: Option<super::ImportSettlement>,
         #[serde(skip_serializing_if = "Option::is_none")]
         rule: Option<crate::db::rules::RuleId>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        contra_account: Option<&'a str>,
         #[serde(flatten)]
         rule_effects: Option<&'a crate::db::audit::rule_actions::RuleEffects>,
     }
@@ -1013,6 +1015,7 @@ pub fn render_import_result(
                 })
             }),
             rule: t.rule.clone(),
+            contra_account: t.contra_account.as_deref(),
             rule_effects: Some(&t.rule_effects),
         });
     }
@@ -1027,6 +1030,7 @@ pub fn render_import_result(
             reason: Some("duplicate".to_string()),
             settlement: None,
             rule: None,
+            contra_account: None,
             rule_effects: None,
         });
     }
@@ -1041,6 +1045,7 @@ pub fn render_import_result(
             reason: Some(t.error.clone()),
             settlement: None,
             rule: None,
+            contra_account: None,
             rule_effects: None,
         });
     }

@@ -2740,8 +2740,13 @@ pub fn delete_account(
             )));
         }
 
+        let rule_account = if super::rules::stores_statement_conditions(&scope)? {
+            "(account_code = ?2 OR bank_account = ?2)"
+        } else {
+            "account_code = ?2"
+        };
         let rules: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM categorization_rules WHERE company_slug = ?1 AND account_code = ?2",
+            &format!("SELECT COUNT(*) FROM categorization_rules WHERE company_slug = ?1 AND {rule_account}"),
             params![company_slug, code],
             |row| row.get(0),
         )?;
@@ -3010,27 +3015,47 @@ fn insert_rule(
         return Ok(());
     }
     let [gt, lt, eq] = columns.bounds;
+    let statement_conditions = super::rules::stores_statement_conditions(scope)?;
+    if !statement_conditions
+        && (columns.bank_account.is_some() || columns.description_regex.is_some())
+    {
+        return Err(CliError::Validation(
+            "this ledger does not store rule bank_account or description_regex conditions".into(),
+        ));
+    }
+    let (extra_columns, extra_values) = if statement_conditions {
+        (", bank_account, description_regex", ", ?15, ?16")
+    } else {
+        ("", "")
+    };
+    let prior = rule.supersedes().map(ToString::to_string);
+    let values: [&dyn rusqlite::ToSql; 16] = [
+        &columns.id,
+        scope.slug(),
+        &columns.contains,
+        &columns.account,
+        &columns.priority,
+        &prior,
+        &columns.direction,
+        &columns.currency,
+        &gt,
+        &lt,
+        &eq,
+        &columns.counterparty,
+        &columns.set_counterparty,
+        &columns.set_project,
+        &columns.bank_account,
+        &columns.description_regex,
+    ];
+    let count = if statement_conditions { 16 } else { 14 };
     conn.execute(
-        "INSERT INTO categorization_rules (id, company_slug, contains, account_code, priority,
-             supersedes, direction, amount_currency, amount_gt, amount_lt, amount_eq,
-             counterparty_id, set_counterparty, set_project)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-        params![
-            columns.id,
-            scope.slug(),
-            columns.contains,
-            columns.account,
-            columns.priority,
-            rule.supersedes().map(ToString::to_string),
-            columns.direction,
-            columns.currency,
-            gt,
-            lt,
-            eq,
-            columns.counterparty,
-            columns.set_counterparty,
-            columns.set_project,
-        ],
+        &format!(
+            "INSERT INTO categorization_rules (id, company_slug, contains, account_code, priority,
+                 supersedes, direction, amount_currency, amount_gt, amount_lt, amount_eq,
+                 counterparty_id, set_counterparty, set_project{extra_columns})
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14{extra_values})"
+        ),
+        &values[..count],
     )?;
     Ok(())
 }

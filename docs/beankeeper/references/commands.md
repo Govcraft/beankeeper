@@ -312,6 +312,7 @@ rejected. See the [HTTP client example](../../../README.md#streamable-http) and
 | `txn_link` | `company`, `source_id`, `target_id`, `kind`. For kind `payment`, `source_id` is the payment and `target_id` the charge it paid (CLI: `txn link PAYMENT CHARGE --kind payment`); a link the wrong way round is refused, and one whose direction cannot be told is recorded with `warnings`. Use it for journal-only charges; use `document_allocate` for typed invoices and bills |
 | `txn_import` | Import balanced JSON journals into one company. Pass `transactions` and optionally `currency`, `on_conflict`, or `dry_run`. An entry may set `project` (and `billable`) to split its full amount in the same batch. Results list each new transaction's entry IDs. A skipped duplicate records no split and returns `existing_id`, its `entries`, and `project_attribution` with each requested line's `state` and `entry`. Requires Direct posting authority. |
 | `txn_post` | `company`, `description`, `debits`, `credits`; optional `status`, `date`, `currency`, `reference`, `on_conflict`, `metadata`, `meta`, `tax`, `correlate`. Posted results include `entries` with each line's `id`, `account_code` and `direction` |
+| `txn_intercompany` | `company`, `other_company`, `debit`, `credit`, `other_debit`, `other_credit`, decimal `amount`, `currency`, `date`, `description`, and `reference`. Returns two correlated transaction and receipt IDs. |
 | `txn_settle_hold` | `company`, `hold` as `{"id":42}` or `{"reference":"hold-1"}`, positive decimal `amount`, posting `date`, posted `reference` |
 | `txn_propose` | Same posting arguments as `txn_post`; requires a verified proposer, reserves the reference and waits for approval without posting |
 | `txn_proposals` | `company`, optional `include_rejected` (includes all resolved statuses); visibility follows identity and grants |
@@ -714,7 +715,7 @@ Read-only mode removes `contractor_tax_review`, `contractor_tax_w9`, `contractor
 `document_draft`, `document_amend`, `document_issue`, `document_allocate`, `document_credit`, `document_revoke`, `document_approve`, `document_reject`,
 `project_create`, `project_archive`, `project_record`, `project_approve`, `project_split`, `project_budget`, `project_draft_invoice`, `project_cancel_invoice`,
 `counterparty_create`, `counterparty_amend`, `counterparty_archive`, `counterparty_associate`,
-`account_create`, `account_rename`, `account_classify`, `txn_post`, `txn_import`, `txn_propose`, `txn_approve`,
+`account_create`, `account_rename`, `account_classify`, `txn_post`, `txn_intercompany`, `txn_import`, `txn_propose`, `txn_approve`,
 `fx_post`, `fx_revalue`, `txn_reject`, `txn_reverse`, `txn_recategorize`, `txn_bulk_recategorize`, `txn_bulk_associate`, `txn_bulk_attribute`, `txn_link`, `txn_settle_hold`,
 `txn_meta_set`, `txn_meta_unset`, `txn_clear`,
 `security_create`, `security_price`, `investment_buy`,
@@ -993,6 +994,28 @@ to the partner's (via the audited `correlate` action). A transaction counts as
 correlated only if its metadata is a JSON object with a non-null `correlate`
 key; plain text that mentions "correlate" never does.
 
+### `bk txn intercompany`
+
+Record both journals for a same-currency movement between two companies in one
+ledger. Choose the debit and credit account in each book. Each journal uses the
+same positive decimal amount, date, currency, description and reference.
+
+```bash
+bk --company operating txn intercompany --other-company holding \
+  --debit 6000 --credit 2100 --other-debit 1200 --other-credit 1000 \
+  --amount 809.54 --currency USD --date 2026-01-05 \
+  --description "Expenses paid by Holding" --reference SHARED-2026-01-05
+```
+
+MCP `txn_intercompany` accepts the same names with underscores in place of
+hyphens and a decimal string in `amount`. This operation requires direct
+`ledger/post` access. If either book rejects its posting, neither book changes.
+The two journals are correlated and the response includes each transaction and
+creation receipt ID. Reuse the same reference and terms to return the existing
+pair. A reference already used for a different posting or only in one book
+stops the operation. Each receipt undoes its own journal. To undo the full
+movement, reverse the journals in both books and confirm both results.
+
 ### `bk txn propose`, `proposals`, `approve`, `reject`
 
 ```sh
@@ -1047,8 +1070,8 @@ bk --company acme txn list --count   # Count only, no rows
 - `--account CODE`: Filter by account
 - `--from DATE`, `--to DATE`: Date range (inclusive)
 - `-d, --description TEXT`: Substring search (case-insensitive)
-- `--amount-gt`, `--amount-lt`, `--amount-eq`: Amount filters (major units)
-- `--currency CODE`: Filter by currency. Required with amount filters if the company uses multiple transaction currencies. Otherwise the sole transaction currency is inferred, with USD used for an empty company. MCP `txn_list` applies the same rule to `currency`.
+- `--amount-gt`, `--amount-lt`, `--amount-eq`: Match the unsigned amount on one entry, expressed in major units. Combine with `--account` and `--direction` to match the amount on that same account and side. JSON identifies the entries that matched in `matching_entry_ids`.
+- `--currency CODE`: Filter by currency. With amount filters and no explicit currency, use the book's functional currency, its sole transaction currency, or USD for an empty book. A legacy book with multiple currencies and no functional currency requires an explicit code. Pass the code when looking for a foreign-currency entry. MCP `txn_list` applies the same rule.
 - `--reference KEY`: Filter by idempotency key
 - `--metadata TEXT`: Substring search over the raw metadata JSON text
 - `--filter-metadata KEY=VALUE` (alias `--meta`; repeatable, AND-ed): Exact match on a top-level metadata key. JSON strings match exactly (case-sensitive; `KEY=` matches an empty string); numbers and booleans match by their JSON text as stored (`qty=3` matches `{"qty":3}` but not `{"qty":3.0}`; `paid=true` matches `{"paid":true}`); `null`, arrays, objects, missing keys and non-JSON metadata never match. Free text from `-m` is matched with `--filter-metadata memo=TEXT`. This is the same rule as on `report ledger`, `report reconciliation` and `report aging`.
@@ -1056,7 +1079,7 @@ bk --company acme txn list --count   # Count only, no rows
 - `--direction {debit|credit}`: Filter entry direction
 - `--limit N` (default: 50), `--offset N` (default: 0): Pagination. JSON includes `meta.pagination` with filtered totals and `has_more`; table output signals truncation on stderr unless quiet.
 - `--include-reversed`: Include both sides of reversed pairs in matching rows, counts, and pagination totals. MCP uses `"include_reversed": true`. Both sides are hidden by default.
-- `--include-recategorized`: Let `--account`, `--tax-category`, `--direction` and amount filters match lines that an active recategorization moved away, and the correction's offsetting lines. By default, whenever one of those entry filters is given, those lines are hidden, so an account listing shows only what the account holds now and a fully drained account lists nothing. Without an entry filter nothing is hidden. A split line kept on the source account is not hidden. While lines are hidden, a correction also matches `--description`, `--reference`, `--metadata` and `--filter-metadata` through the transaction it corrects. With `--from` or `--to`, a move is hidden only when the original and the correction both fall in the window; a move that crosses the window lists both lines as stored, matching `report balance` for the same dates. Counts and pagination totals follow the same rule. MCP uses `"include_recategorized": true`.
+- `--include-recategorized`: Let `--account`, `--tax-category`, `--direction` and amount filters match lines that an active recategorization moved away, and the correction's offsetting lines. By default, whenever one of those entry filters is given, those lines are hidden, so an account listing shows only what the account holds now and a fully drained account lists nothing. Without an entry filter nothing is hidden. A split line kept on the source account is not hidden. While lines are hidden, a correction also matches `--description`, `--reference`, `--metadata` and `--filter-metadata` through the chain of transactions it corrects. With `--from` or `--to`, a move is hidden only when the original and the correction both fall in the window; a move that crosses the window lists both lines as stored, matching `report balance` for the same dates. Counts and pagination totals follow the same rule. MCP uses `"include_recategorized": true`.
 - A recategorization correction in the results carries `recategorizes` with the ID of the transaction it corrects, and the table prints a "Transaction N recategorizes transaction M." line below the rows.
 - `--count`: Return count only
 
@@ -1100,9 +1123,11 @@ the transaction `id`, stored JSON text (or `null`) in `metadata`, and a
 detail view. For a no-op, both fields are `null`. Table mode prints the
 transaction ID, resulting metadata, and any new receipt ID.
 
-### `bk txn show ID`
+### `bk txn show ID` or `bk txn show --reference REF`
 
-Display a single transaction with all its entries. Under each entry, the table
+Display a single transaction with all its entries. Reference lookup is exact
+within the selected company. For MCP `txn_show`, supply exactly one of `id`
+or `reference`. Under each entry, the table
 shows the entry id, its cleared and remaining amounts, and one line per
 clearing (id, amount, status, cleared date, reconciled date, statement). JSON
 adds `id`, `cleared_amount`, `remaining_amount` and `clearings` to each entry
@@ -1141,8 +1166,14 @@ whose account is neither an asset nor a liability. Specify `--entry-id`
 to distinguish multiple lines on the same account. The posting reverses the
 selected line's amount on its source account and applies the same amount on
 the destination. Use `--tax-category` to override the destination tax
-category. The date defaults to the original transaction date. To correct a
+category. The date defaults to the source transaction date. To correct a
 line again after an undo, choose an open date on or after that undo.
+
+To move a line again while the first correction stands, pass that correction's
+transaction ID or reference. Select the destination line that still holds the
+amount. The correction's offset line stays paired with the source. The new
+move has its own receipt, and undoing it restores the previous destination.
+To undo the first move too, undo its follow-up moves first.
 
 To divide one line across several accounts, repeat
 `--split ACCOUNT:AMOUNT[:MEMO]` instead of `--to-account`, and set tax
@@ -1181,9 +1212,10 @@ the source account, they hide the original while the move stands, along with
 the adjustment's offsetting line; filtered by the destination, they show the
 adjustment. Use `--include-recategorized` or MCP `"include_recategorized": true`
 to list every stored line. `txn show` on the original lists each active move
-in `recategorized` with `entry_id`, `from_account`, `to_accounts` (every
-destination account, including the source account when a split keeps part
-of the line there), `split`, `correction_id`, `receipt_id` and `date`. After undo, lists hide the
+in `recategorized` with `entry_id`, `from_account`, `to_accounts` (the move's
+immediate destinations, including the source account when a split keeps part
+of the line there), `split`, `correction_id`, `receipt_id` and `date`. Inspect
+the correction for any follow-up moves. After undo, lists hide the
 adjustment and its mirror by default and show the original under its source
 account again. Use `--include-reversed` or MCP `"include_reversed": true` to
 see the undone pair.
@@ -1323,7 +1355,7 @@ CSV example (`--account 1000 --suspense 9000`):
 ```csv
 date,description,amount,reference
 2026-03-15,"Coffee, shop",-12.34,bank-1001
-2026-03-16,Deposit,100.00,bank-1002
+2026-03-16,[4000] Deposit,100.00,bank-1002
 ```
 
 Positive inflows debit the bank and credit suspense; negative amounts reverse
@@ -1331,6 +1363,17 @@ the pair. `--positive-amount outflow` reverses the sign convention. CSV amounts
 are exact major units without currency symbols or thousands separators.
 Descriptions support CSV quoting. Invalid dates, zero amounts, excess
 currency precision, missing accounts, and missing/duplicate headers fail validation.
+
+In CSV, OFX/QFX and setup statement imports, start a description with an
+account code in brackets, such as `[4000] Deposit`, to choose the contra
+account explicitly. The account must be active in this book and differ from
+the source account. An unknown, archived or conflicting tag is reported
+during validation, including in a dry run, and the import is rolled back.
+A tag must agree with any pending hold the statement row settles. For new
+statement postings, JSON includes `contra_account` in previews and results.
+The tag stays in the original description. Numbers in brackets
+elsewhere in a description stay ordinary text. Untagged rows use the
+applicable rule or the suspense account.
 
 JSON input is a bulk journal array, independent of the full-database export:
 
@@ -1748,6 +1791,7 @@ Historical trends with one column per calendar period.
 
 ```bash
 bk --company acme report trend --metric spending --from 2026-01-01 --to 2026-12-31
+bk --company acme report trend --metric spending --account 5000 --from 2026-01-01 --to 2026-12-31
 bk --company acme report trend --metric net-worth --period quarter --to 2026-12-31
 ```
 
@@ -1769,6 +1813,8 @@ bk --company acme report trend --metric net-worth --period quarter --to 2026-12-
   `series` (`code`, `name`, `amounts`, `amounts_display`). Summary series have
   `code: null`; arrays align with columns. CSV uses `code,name,<period labels>`
   with integer minor-unit amounts, blank summary codes, and proper CSV quoting.
+- Use `--account CODE` with `--metric spending` for a single expense account.
+  Results and charts contain that account only, including zero-activity periods.
 - MCP `report` accepts `kind: "trend"`, `metric`, and the same optional fields.
 
 ### `bk report tax-summary`
@@ -2186,6 +2232,8 @@ bk --company acme rule list --format csv
 bk --company acme rule match --description 'Starbucks 102' --json
 bk --company acme rule amend "$RULE_ID" --contains Starbucks --account 5100 --priority 10
 bk --company acme rule create --contains 'ACME STORE' --direction inflow --account 4900
+bk --company acme rule create --description-regex '^stripe[ -]payout' \
+  --bank-account 1010 --amount-eq 291.00 --currency USD --account 4900
 bk --company acme rule create --direction outflow --amount-gt 500 --account 1500 --priority 5
 bk --company acme rule apply --account 9000 --from 2026-01-01 --dry-run
 bk --company acme rule delete "$RULE_ID" --force
@@ -2195,6 +2243,14 @@ bk --company acme rule delete "$RULE_ID" --force
   rule with a `rule_...` TypeID. Give at least one condition:
   - `--contains TEXT`: the pattern is trimmed, must be nonempty, and is
     normalized using Unicode lowercase.
+  - `--description-regex PATTERN`: a case-insensitive Rust regular
+    expression searched within the description. Use anchors for an exact
+    start or end. The pattern must be nonblank and at most 512 bytes.
+  - `--bank-account CODE`: match only activity from this source bank or
+    card account. The code must name an active asset or liability account in
+    this book, different from the destination. For existing postings,
+    the source must be the single asset or liability entry on the opposite
+    side of the categorized line.
   - `--direction inflow|outflow`: inflow when money arrived in the bank
     account, outflow when it left.
   - `--amount-eq`, `--amount-gt`, `--amount-lt AMOUNT`: the positive line
@@ -2217,14 +2273,16 @@ bk --company acme rule delete "$RULE_ID" --force
   and `--set-project ID` attributes the categorized line, which must be on an
   income or expense account in the project's currency. The destination
   account must exist in this company. Priority defaults to `0`; negative
-  values are supported. JSON rules add `direction`, `currency`, `amount_eq`,
+  values are supported. JSON rules add `bank_account`, `description_regex`,
+  `direction`, `currency`, `amount_eq`,
   `amount_gt`, `amount_lt` (minor units with `_display` companions),
   `counterparty`, `set_counterparty` and `set_project` only when set.
 - `list`: returns rules in evaluation order, highest priority first, then
   ascending rule ID. JSON `data` is an array of `{id, company_slug, contains,
   account_code, priority}` objects. A rule that cannot fire because its
-  account, counterparty or project is archived adds `inactive`, a list of
-  `{target, id}` with `target` `account`, `set_counterparty` or `set_project`.
+  account, source bank account, counterparty or project is archived adds
+  `inactive`, a list of `{target, id}` with `target` `account`, `bank_account`,
+  `set_counterparty` or `set_project`.
   Table and CSV output has the columns `id`, `contains`, `account_code`,
   `priority`, `conditions` (every condition in plain words, so a rule without
   `contains` still shows what it matches), `actions` and `inactive`. `create`

@@ -150,6 +150,8 @@ pub(crate) struct BankLine<'a> {
     pub(crate) date: NaiveDate,
     pub(crate) currency: Currency,
     pub(crate) bank: &'a str,
+    /// Explicit statement categorization that a matching hold must agree with.
+    pub(crate) tagged_account: Option<&'a str>,
     pub(crate) direction: DebitOrCredit,
     pub(crate) amount: PositiveMinorUnits,
     pub(crate) metadata: Option<&'a str>,
@@ -271,6 +273,16 @@ fn apply<T>(
         return Ok(None);
     };
     let (row, entries) = transactions::get_transaction(&scope, id)?;
+    if let Some(tag) = line.tagged_account
+        && !entries
+            .iter()
+            .any(|entry| entry.account_code == tag && entry.direction == line.direction.opposite())
+    {
+        return Err(CliError::Validation(format!(
+            "Bank line '{}' has account tag [{tag}]. Matched hold #{id} uses another contra account. Correct the tag or settle the hold before retrying.",
+            line.reference
+        )));
+    }
     let hold = OpenHold::load(tx, row, &entries, line.date)?;
     let result = finish(
         hold,
@@ -308,6 +320,11 @@ fn prior_proposal(
     if proposal.payload.currency == line.currency
         && proposal.payload.date == line.date
         && proposal.payload.description == line.description
+        && line.tagged_account.is_none_or(|tag| {
+            proposal.payload.entries.iter().any(|entry| {
+                entry.account_code == tag && entry.direction == line.direction.opposite()
+            })
+        })
         && proposal.payload.entries.iter().any(|entry| {
             entry.account_code == line.bank
                 && entry.direction == line.direction
@@ -344,6 +361,11 @@ fn posted_reference(scope: &Company<'_>, line: &BankLine<'_>) -> Result<PostedRe
     };
     if posted.currency != line.currency
         || posted.date != line.date
+        || line.tagged_account.is_some_and(|tag| {
+            !entries.iter().any(|entry| {
+                entry.account_code == tag && entry.direction == line.direction.opposite()
+            })
+        })
         || !entries.iter().any(|entry| {
             entry.account_code == line.bank
                 && entry.direction == line.direction

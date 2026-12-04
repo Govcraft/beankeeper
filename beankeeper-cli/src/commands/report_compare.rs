@@ -336,7 +336,8 @@ pub(crate) struct ComparisonReport {
     metric: Option<super::report_trend::TrendMetric>,
     movers: Vec<Mover>,
     summary: String,
-    desktop_view: DesktopView,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    desktop_view: Option<DesktopView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     explanation: Option<Explanation>,
 }
@@ -451,7 +452,7 @@ pub(super) enum Kind<'a> {
     TrialBalance(Option<AccountType>),
     Balance(&'a str),
     BalanceSheet,
-    Trend(PeriodArg, TrendMetric),
+    Trend(PeriodArg, TrendMetric, Option<&'a str>),
     CashFlow(&'a [AccountSelector]),
 }
 
@@ -476,6 +477,7 @@ impl<'a> Kind<'a> {
     const fn account(self) -> Option<&'a str> {
         match self {
             Self::Balance(account) => Some(account),
+            Self::Trend(_, _, account) => account,
             _ => None,
         }
     }
@@ -497,7 +499,7 @@ pub(super) struct ComparisonResponse {
 enum ComparisonLayout {
     IncomeStatement,
     TrialBalance,
-    Trend(PeriodArg, TrendMetric),
+    Trend(PeriodArg, TrendMetric, Option<String>),
     CashFlow,
     Standard,
 }
@@ -573,7 +575,7 @@ pub(super) fn compute<'a>(
 ) -> Result<ComparisonResponse, CliError> {
     let cumulative = match kind {
         Kind::Balance(_) => scope.dates.from().is_none(),
-        Kind::BalanceSheet | Kind::Trend(_, TrendMetric::NetWorth) => true,
+        Kind::BalanceSheet | Kind::Trend(_, TrendMetric::NetWorth, _) => true,
         _ => false,
     };
     let req = Request {
@@ -587,7 +589,11 @@ pub(super) fn compute<'a>(
     let slug = company.slug().as_str();
     let currency = super::report_currency::resolve_report_currency(reader, slug, scope.currency)?;
     if let Some(account) = kind.account() {
-        db::accounts::get_account(company, account)?;
+        if matches!(kind, Kind::Trend(..)) {
+            super::report_trend::expense_account(company, account)?;
+        } else {
+            db::accounts::get_account(company, account)?;
+        }
     }
     let context = Context {
         reader,
@@ -602,7 +608,10 @@ pub(super) fn compute<'a>(
         .explain
         .or(req.kind.account())
         .or_else(|| data.movers.first().map(|row| row.line.code.as_str()));
-    data.desktop_view = desktop_view(slug, code, &windows, currency);
+    let invalid_trend_account = matches!(kind, Kind::Trend(_, _, Some(account))
+        if account.parse::<beankeeper::types::AccountCode>().is_err());
+    data.desktop_view =
+        (!invalid_trend_account).then(|| desktop_view(slug, code, &windows, currency));
     if let Some(code) = req.explain {
         let account = data
             .accounts
@@ -616,7 +625,9 @@ pub(super) fn compute<'a>(
     let layout = match kind {
         Kind::IncomeStatement => ComparisonLayout::IncomeStatement,
         Kind::TrialBalance(_) => ComparisonLayout::TrialBalance,
-        Kind::Trend(period, metric) => ComparisonLayout::Trend(period, metric),
+        Kind::Trend(period, metric, account) => {
+            ComparisonLayout::Trend(period, metric, account.map(str::to_owned))
+        }
         Kind::CashFlow(_) => ComparisonLayout::CashFlow,
         Kind::Balance(_) | Kind::BalanceSheet => ComparisonLayout::Standard,
     };
@@ -707,14 +718,14 @@ fn comparison_data(
         accounts,
         totals: Totals(totals),
         cash_accounts: (!legacy).then_some(current.cash_accounts),
-        metric: if let Kind::Trend(_, metric) = req.kind {
+        metric: if let Kind::Trend(_, metric, _) = req.kind {
             Some(metric)
         } else {
             None
         },
         movers: Vec::new(),
         summary: String::new(),
-        desktop_view: desktop_view(context.company, None, windows, context.currency),
+        desktop_view: None,
         explanation: None,
     })
 }
@@ -753,7 +764,7 @@ fn snapshot(
     let mut accounts = BTreeMap::new();
     let mut totals = BTreeMap::new();
     let zero = ReportMoney::from_minor(0, currency);
-    let spending = matches!(req.kind, Kind::Trend(_, TrendMetric::Spending));
+    let spending = matches!(req.kind, Kind::Trend(_, TrendMetric::Spending, _));
     let mut earnings = zero;
     for row in rows {
         let code = LedgerAccountCode::from_balance(&row);
@@ -824,7 +835,7 @@ fn finish_snapshot_totals(
                 .add(earnings)?,
         );
     }
-    if matches!(kind, Kind::Trend(_, TrendMetric::NetWorth)) {
+    if matches!(kind, Kind::Trend(_, TrendMetric::NetWorth, _)) {
         totals.insert(
             TotalKey::NetWorth,
             category_total(totals, TotalKey::TotalAssets, zero).subtract(category_total(
@@ -1221,8 +1232,8 @@ pub(super) fn render(
                 let view = match layout {
                     ComparisonLayout::IncomeStatement => ComparisonView::IncomeStatement,
                     ComparisonLayout::TrialBalance => ComparisonView::TrialBalance,
-                    ComparisonLayout::Trend(period, metric) => {
-                        ComparisonView::Trend(*period, *metric)
+                    ComparisonLayout::Trend(period, metric, account) => {
+                        ComparisonView::Trend(*period, *metric, account.as_deref())
                     }
                     ComparisonLayout::CashFlow => ComparisonView::CashFlow(
                         data.cash_accounts.as_deref().ok_or_else(|| {
@@ -1259,11 +1270,13 @@ pub(super) fn render(
                     comparison_table(data)
                 )?;
             }
-            writeln!(
-                output.writer,
-                "Details in Desktop: {} (comparison: {})",
-                data.desktop_view.url, data.desktop_view.comparison_url
-            )?;
+            if let Some(view) = &data.desktop_view {
+                writeln!(
+                    output.writer,
+                    "Details in Desktop: {} (comparison: {})",
+                    view.url, view.comparison_url
+                )?;
+            }
             if let Some(explanation) = &data.explanation {
                 writeln!(output.writer, "{}", explanation_table(explanation))?;
             }
@@ -1472,12 +1485,17 @@ fn render_csv(data: &ComparisonReport, output: &mut ReportOutput<'_>) -> Result<
             csv_line(&mut writer, "payee", "", &row.payee, None, Some(row.change))?;
         }
     }
-    for (kind, name) in [
-        ("summary", &data.summary),
-        ("desktop_current", &data.desktop_view.url),
-        ("desktop_prior", &data.desktop_view.comparison_url),
-    ] {
-        csv_line(&mut writer, kind, "", name, None, None)?;
+    csv_line(&mut writer, "summary", "", &data.summary, None, None)?;
+    if let Some(view) = &data.desktop_view {
+        csv_line(&mut writer, "desktop_current", "", &view.url, None, None)?;
+        csv_line(
+            &mut writer,
+            "desktop_prior",
+            "",
+            &view.comparison_url,
+            None,
+            None,
+        )?;
     }
     writer.flush()?;
     Ok(())

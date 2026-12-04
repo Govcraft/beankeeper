@@ -10,7 +10,8 @@ use crate::error::CliError;
 const INITIAL_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(1);
 const RESTORE_VERSION_NUMBER: i64 = 38;
 const STATEMENT_CORRECTIONS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(53);
-const LATEST_VERSION: i64 = 59;
+const LATEST_VERSION: i64 = 60;
+const RULE_STATEMENT_CONDITIONS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(60);
 pub(super) const PERIOD_CERTIFICATE_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(59);
 const MAINTENANCE_PROPOSALS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(55);
 /// Split recategorization receipts and proposals that older readers cannot decode.
@@ -357,6 +358,13 @@ fn ensure_schema_at(conn: &Connection, version: SchemaVersion) -> Result<(), Cli
 
     apply_subledger_migrations(conn, version)?;
     apply_period_certificate_migration(conn, version)?;
+    if version < RULE_STATEMENT_CONDITIONS_SCHEMA_VERSION {
+        migrate_with_writer(
+            conn,
+            RULE_STATEMENT_CONDITIONS_SCHEMA_VERSION,
+            apply_rule_statement_conditions_schema,
+        )?;
+    }
 
     debug_assert_eq!(
         stored_schema(ReadConn::physical(conn)).ok(),
@@ -547,7 +555,7 @@ fn apply_bulk_corrections_schema(conn: &Connection) -> Result<(), CliError> {
 fn apply_rule_conditions_schema(conn: &Connection) -> Result<(), CliError> {
     super::audit::atomically(conn, || {
         if !rules_store_conditions(conn)? {
-            rebuild_rules_with_conditions(conn)?;
+            rebuild_categorization_rules(conn, include_str!("schema/rule_conditions.sql"))?;
         }
         conn.execute(
             "INSERT INTO schema_version (version) VALUES (?1)",
@@ -571,8 +579,33 @@ pub(super) fn rules_store_conditions(conn: &Connection) -> Result<bool, CliError
     )?)
 }
 
-/// Copy the legacy rules into the new shape, keeping every trigger that names the table.
-fn rebuild_rules_with_conditions(conn: &Connection) -> Result<(), CliError> {
+fn apply_rule_statement_conditions_schema(conn: &Connection) -> Result<(), CliError> {
+    super::audit::atomically(conn, || {
+        if !rules_store_statement_conditions(conn)? {
+            rebuild_categorization_rules(
+                conn,
+                include_str!("schema/rule_statement_conditions.sql"),
+            )?;
+        }
+        conn.execute(
+            "INSERT INTO schema_version (version) VALUES (?1)",
+            [RULE_STATEMENT_CONDITIONS_SCHEMA_VERSION],
+        )?;
+        Ok(())
+    })
+}
+
+pub(super) fn rules_store_statement_conditions(conn: &Connection) -> Result<bool, CliError> {
+    Ok(conn.query_row(
+        "SELECT COUNT(*) = 2 FROM pragma_table_info('categorization_rules')
+         WHERE name IN ('bank_account', 'description_regex')",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+/// Rebuild rules, keeping every trigger that names the table.
+fn rebuild_categorization_rules(conn: &Connection, sql: &str) -> Result<(), CliError> {
     {
         // Triggers that name the table are restored verbatim after the rebuild.
         let mut statement = conn.prepare(
@@ -589,7 +622,7 @@ fn rebuild_rules_with_conditions(conn: &Connection) -> Result<(), CliError> {
             conn.execute_batch(&format!("DROP TRIGGER \"{}\";", name.replace('"', "\"\"")))?;
         }
         conn.pragma_update(None, "defer_foreign_keys", true)?;
-        conn.execute_batch(include_str!("schema/rule_conditions.sql"))?;
+        conn.execute_batch(sql)?;
         for (_, sql) in &dependents {
             conn.execute_batch(sql)?;
         }
@@ -3117,7 +3150,7 @@ mod tests {
             "DROP TRIGGER require_period_close_certificate; DROP TABLE period_certificate_epoch;",
         )?;
         conn.execute(
-            "DELETE FROM schema_version WHERE version = ?1",
+            "DELETE FROM schema_version WHERE version >= ?1",
             [PERIOD_CERTIFICATE_SCHEMA_VERSION],
         )?;
         let close = |date: &str| {
@@ -3162,7 +3195,7 @@ mod tests {
 
         assert_eq!(i64::from(BULK_CORRECTIONS_SCHEMA_VERSION), 57);
         assert_eq!(i64::from(RULE_CONDITIONS_SCHEMA_VERSION), 58);
-        assert_eq!(CURRENT_VERSION, PERIOD_CERTIFICATE_SCHEMA_VERSION);
+        assert_eq!(i64::from(PERIOD_CERTIFICATE_SCHEMA_VERSION), 59);
         for from in [
             MAINTENANCE_PROPOSALS_SCHEMA_VERSION,
             SPLIT_RECATEGORIZATION_SCHEMA_VERSION,
@@ -3194,6 +3227,7 @@ mod tests {
                 BULK_CORRECTIONS_SCHEMA_VERSION,
                 RULE_CONDITIONS_SCHEMA_VERSION,
                 PERIOD_CERTIFICATE_SCHEMA_VERSION,
+                RULE_STATEMENT_CONDITIONS_SCHEMA_VERSION,
             ]
             .into_iter()
             .filter(|version| *version > from)
@@ -4043,6 +4077,56 @@ mod tests {
     }
 
     #[test]
+    fn v60_keeps_rule_conditions_and_foreign_keys_when_upgrading_v59() -> Result<(), CliError> {
+        use crate::db::{
+            Actor, Db, SnapshotOverwrite, companies::Company, rules, snapshot::VerifiedSnapshot,
+        };
+        use crate::identity::Post;
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("books.db");
+        let key = secrecy::SecretString::from("statement-rule-upgrade-test");
+        let db = Db::open(&path, Some(&key))?;
+        let [active, _, amended, _] = seed_rule_history(&db)?;
+        let triggers = rule_triggers(db.conn())?;
+        legacy_rules_table(db.conn())?;
+        rebuild_categorization_rules(db.conn(), include_str!("schema/rule_conditions.sql"))?;
+        let company = "acme".parse()?;
+        let conditioned =
+            Granted::<Post>::with_db(&db, &Actor::new("fixture".parse()?), |grant| {
+                rules::create_rule(
+                    grant,
+                    &company,
+                    rules::RuleTerms::new(
+                        rules::RuleConditions::new(None, Some(rules::Flow::Inflow), None, None)?,
+                        rules::RuleActions::new(code("4000")?, None, None),
+                        None,
+                    ),
+                )
+            })?;
+        db.conn().execute(
+            "DELETE FROM schema_version WHERE version > ?1",
+            [PERIOD_CERTIFICATE_SCHEMA_VERSION],
+        )?;
+        assert!(!rules_store_statement_conditions(db.conn())?);
+        drop(db);
+        let proof = VerifiedSnapshot::create(
+            &path,
+            Some(&key),
+            &path.with_extension("bk-backup"),
+            SnapshotOverwrite::Refuse,
+        )?;
+        let upgraded = Db::open_after_snapshot(proof, Some(&key))?;
+        let scope = Company::bind(upgraded.read(), company)?;
+        let rows = rules::list_rules(&scope)?;
+        assert!(rows.contains(&active) && rows.contains(&amended) && rows.contains(&conditioned));
+        assert_eq!(rule_triggers(upgraded.conn())?, triggers);
+        assert!(rules_store_statement_conditions(upgraded.conn())?);
+        super::super::verification::verify_foreign_keys(upgraded.read())?;
+        Ok(())
+    }
+
+    #[test]
     fn v58_rebuild_rolls_back_on_failure_and_never_reruns_on_the_new_shape() -> Result<(), CliError>
     {
         use crate::db::{Actor, CreateAccountParams, Db, accounts, create_company, rules};
@@ -4280,6 +4364,7 @@ mod tests {
                 BULK_CORRECTIONS_SCHEMA_VERSION,
                 RULE_CONDITIONS_SCHEMA_VERSION,
                 PERIOD_CERTIFICATE_SCHEMA_VERSION,
+                RULE_STATEMENT_CONDITIONS_SCHEMA_VERSION,
             ]
             .map(i64::from)
         );

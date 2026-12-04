@@ -734,7 +734,7 @@ EXAMPLES:\n  \
     Budget(BudgetArgs),
 
     /// Manage automatic bank import categorization.
-    Rule(RuleArgs),
+    Rule(Box<RuleArgs>),
 
     /// Manage customer and vendor records.
     Counterparty(crate::commands::counterparty::CounterpartyArgs),
@@ -1223,6 +1223,9 @@ pub enum RuleCommand {
         /// Candidate transaction's description.
         #[arg(long)]
         description: String,
+        /// Code of the bank or card account of the candidate line, when known.
+        #[arg(long)]
+        bank_account: Option<AccountCode>,
         /// Whether the money arrived (inflow) or left (outflow) the bank account.
         #[arg(long, value_enum)]
         direction: Option<crate::db::rules::Flow>,
@@ -1262,6 +1265,12 @@ pub struct RuleTermsArgs {
     /// Condition: nonempty literal substring to find in the description.
     #[arg(long)]
     pub(crate) contains: Option<DescriptionPattern>,
+    /// Condition: case-insensitive Rust regex to match against the description.
+    #[arg(long)]
+    pub(crate) description_regex: Option<crate::db::rules::DescriptionRegex>,
+    /// Condition: code of the bank or card account the line came from.
+    #[arg(long)]
+    pub(crate) bank_account: Option<AccountCode>,
     /// Condition: money arrived (inflow) or left (outflow) the bank account.
     #[arg(long, value_enum)]
     pub(crate) direction: Option<crate::db::rules::Flow>,
@@ -2006,6 +2015,9 @@ EXAMPLES:\n  \
 ")]
     Post(PostingArgs),
 
+    /// Record both sides of an intercompany movement in one operation.
+    Intercompany(crate::commands::txn::IntercompanyArgs),
+
     /// Manage postings awaiting approval.
     #[command(flatten)]
     Proposal(TxnProposalCommand),
@@ -2049,8 +2061,12 @@ EXAMPLES:\n  \
     $ bk --company acme --json txn show 42\
 ")]
     Show {
-        /// Transaction ID.
-        id: TransactionId,
+        /// Transaction ID. Omit when using --reference.
+        #[arg(required_unless_present = "reference", conflicts_with = "reference")]
+        id: Option<TransactionId>,
+        /// Exact reference within the selected company.
+        #[arg(long)]
+        reference: Option<String>,
     },
 
     /// Link two transactions in the same book and return an undo receipt.
@@ -2267,7 +2283,7 @@ pub struct TxnListArgs {
     #[arg(long)]
     pub amount_eq: Option<String>,
 
-    /// Filter by currency code. Required for amount filters when the company has multiple currencies.
+    /// Filter by currency code. Amount filters default to the book's functional or sole posting currency. Specify the currency for foreign postings.
     #[arg(long)]
     pub currency: Option<Currency>,
 
@@ -2387,7 +2403,7 @@ pub struct TxnRecategorizeArgs {
     /// Source transaction ID. Supply exactly one of --id or --reference.
     #[arg(long)]
     pub id: Option<TransactionId>,
-    /// Reference of the original transaction.
+    /// Reference of the source transaction, including an earlier recategorization.
     #[arg(long)]
     pub reference: Option<crate::commands::reference::TransactionReference>,
     /// Account to receive the selected line. Supply exactly one of --to-account or --split.
@@ -2413,7 +2429,7 @@ pub struct TxnRecategorizeArgs {
     /// Source account. If it occurs more than once, supply --entry-id too.
     #[arg(long)]
     pub from_account: Option<AccountCode>,
-    /// ID of the original entry to move.
+    /// ID of the source entry to move. For an earlier recategorization, select a destination line.
     #[arg(long)]
     pub entry_id: Option<EntryId>,
     /// Posting date (YYYY-MM-DD). Defaults to the source transaction date.
