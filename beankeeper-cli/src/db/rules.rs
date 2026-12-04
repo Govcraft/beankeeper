@@ -1254,7 +1254,7 @@ impl StatementAccountTags {
         };
         let error = |reason: &str| {
             CliError::Validation(format!(
-                "statement account tag [{tag}] {reason}; correct the tag or remove it to apply rules"
+                "Statement account tag [{tag}] {reason}. Correct the tag or remove it to apply rules."
             ))
         };
         if leading_account_tag(rest).is_some() {

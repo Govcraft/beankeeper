@@ -279,7 +279,7 @@ fn apply<T>(
             .any(|entry| entry.account_code == tag && entry.direction == line.direction.opposite())
     {
         return Err(CliError::Validation(format!(
-            "bank line '{}' has account tag [{tag}] but matched hold #{id} uses another contra account; correct the tag or settle the hold before retrying",
+            "Bank line '{}' has account tag [{tag}]. Matched hold #{id} uses another contra account. Correct the tag or settle the hold before retrying.",
             line.reference
         )));
     }
