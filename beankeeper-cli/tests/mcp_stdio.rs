@@ -60,6 +60,9 @@ mod schema_compat;
 #[path = "mcp_stdio/statement_files.rs"]
 mod statement_files;
 
+#[path = "mcp_stdio/intercompany.rs"]
+mod intercompany;
+
 #[path = "mcp_stdio/txn_links.rs"]
 mod txn_links;
 
@@ -891,6 +894,7 @@ const LEDGER_TOOLS: &[&str] = &[
     "bank_feed_post",
     "bank_feed_link",
     "txn_post",
+    "txn_intercompany",
     "txn_import",
     "txn_propose",
     "txn_proposals",

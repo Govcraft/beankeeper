@@ -28,7 +28,7 @@ use crate::db::{
     ids::{EntryId, TransactionId},
     proposals::{Proposal, ProposalCreation},
     recategorized::MovedLine,
-    transactions::PostResult,
+    transactions::{PostResult, intercompany::IntercompanyResult},
 };
 use crate::error::CliError;
 use crate::operation::Operation;
@@ -117,6 +117,7 @@ pub(super) enum TxnData {
         settlement_link: Option<LinkNote>,
         entries: Vec<PostedEntry>,
     },
+    Intercompany(IntercompanyResult),
     Settled(SettlementOutcome),
     Proposed {
         result: ProposalCreation,
@@ -360,6 +361,7 @@ impl Serialize for TxnResponse {
                 entries,
                 serializer,
             ),
+            TxnData::Intercompany(result) => result.serialize(serializer),
             TxnData::Reversed { result, .. } => {
                 #[derive(Serialize)]
                 struct ReversalJson<T> {
@@ -568,6 +570,7 @@ impl TxnResponse {
                     )?;
                 }
             }
+            TxnData::Intercompany(result) => write_intercompany(result, format, out)?,
             TxnData::Linked(link) => {
                 writeln!(
                     out,
@@ -676,6 +679,35 @@ impl TxnResponse {
             _ => {}
         }
     }
+}
+
+fn write_intercompany(
+    result: &IntercompanyResult,
+    format: OutputFormat,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let status = if result.skipped {
+        "Already recorded"
+    } else {
+        "Posted"
+    };
+    if format == OutputFormat::Csv {
+        writeln!(out, "company,transaction_id,receipt_id")?;
+    }
+    for side in &result.transactions {
+        let company = &side.company;
+        let transaction_id = side.transaction_id;
+        let receipt_id = side.receipt_id;
+        if format == OutputFormat::Csv {
+            writeln!(out, "{company},{transaction_id},{receipt_id}")?;
+        } else {
+            writeln!(
+                out,
+                "{status} in {company}: transaction #{transaction_id}, receipt #{receipt_id}."
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// Print what a written settlement link resolves to, one line per target and warning.

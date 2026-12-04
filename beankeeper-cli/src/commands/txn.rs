@@ -1,4 +1,7 @@
 mod bulk;
+mod intercompany;
+
+pub use intercompany::IntercompanyArgs;
 mod mcp;
 mod request;
 mod response;

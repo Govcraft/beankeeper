@@ -265,6 +265,7 @@ try_convert! {
         ).try_into()?,
     }),
     txn_post(TxnPost) => Transaction(input => input.try_into()?),
+    txn_intercompany(TxnIntercompany) => Transaction(input => input.try_into()?),
     txn_import(TxnImport) => JournalImport(input => JournalImportRequest::new(
         input.company.into_inner(),
         input.transactions,

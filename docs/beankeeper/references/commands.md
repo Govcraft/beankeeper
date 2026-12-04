@@ -312,6 +312,7 @@ rejected. See the [HTTP client example](../../../README.md#streamable-http) and
 | `txn_link` | `company`, `source_id`, `target_id`, `kind`. For kind `payment`, `source_id` is the payment and `target_id` the charge it paid (CLI: `txn link PAYMENT CHARGE --kind payment`); a link the wrong way round is refused, and one whose direction cannot be told is recorded with `warnings`. Use it for journal-only charges; use `document_allocate` for typed invoices and bills |
 | `txn_import` | Import balanced JSON journals into one company. Pass `transactions` and optionally `currency`, `on_conflict`, or `dry_run`. An entry may set `project` (and `billable`) to split its full amount in the same batch. Results list each new transaction's entry IDs. A skipped duplicate records no split and returns `existing_id`, its `entries`, and `project_attribution` with each requested line's `state` and `entry`. Requires Direct posting authority. |
 | `txn_post` | `company`, `description`, `debits`, `credits`; optional `status`, `date`, `currency`, `reference`, `on_conflict`, `metadata`, `meta`, `tax`, `correlate`. Posted results include `entries` with each line's `id`, `account_code` and `direction` |
+| `txn_intercompany` | `company`, `other_company`, `debit`, `credit`, `other_debit`, `other_credit`, decimal `amount`, `currency`, `date`, `description`, and `reference`. Returns two correlated transaction and receipt IDs. |
 | `txn_settle_hold` | `company`, `hold` as `{"id":42}` or `{"reference":"hold-1"}`, positive decimal `amount`, posting `date`, posted `reference` |
 | `txn_propose` | Same posting arguments as `txn_post`; requires a verified proposer, reserves the reference and waits for approval without posting |
 | `txn_proposals` | `company`, optional `include_rejected` (includes all resolved statuses); visibility follows identity and grants |
@@ -714,7 +715,7 @@ Read-only mode removes `contractor_tax_review`, `contractor_tax_w9`, `contractor
 `document_draft`, `document_amend`, `document_issue`, `document_allocate`, `document_credit`, `document_revoke`, `document_approve`, `document_reject`,
 `project_create`, `project_archive`, `project_record`, `project_approve`, `project_split`, `project_budget`, `project_draft_invoice`, `project_cancel_invoice`,
 `counterparty_create`, `counterparty_amend`, `counterparty_archive`, `counterparty_associate`,
-`account_create`, `account_rename`, `account_classify`, `txn_post`, `txn_import`, `txn_propose`, `txn_approve`,
+`account_create`, `account_rename`, `account_classify`, `txn_post`, `txn_intercompany`, `txn_import`, `txn_propose`, `txn_approve`,
 `fx_post`, `fx_revalue`, `txn_reject`, `txn_reverse`, `txn_recategorize`, `txn_bulk_recategorize`, `txn_bulk_associate`, `txn_bulk_attribute`, `txn_link`, `txn_settle_hold`,
 `txn_meta_set`, `txn_meta_unset`, `txn_clear`,
 `security_create`, `security_price`, `investment_buy`,
@@ -992,6 +993,28 @@ text) is a `VALIDATION` error. `correlate` is reserved for `--correlate`.
 to the partner's (via the audited `correlate` action). A transaction counts as
 correlated only if its metadata is a JSON object with a non-null `correlate`
 key; plain text that mentions "correlate" never does.
+
+### `bk txn intercompany`
+
+Record both journals for a same-currency movement between two companies in one
+ledger. Choose the debit and credit account in each book. Each journal uses the
+same positive decimal amount, date, currency, description and reference.
+
+```bash
+bk --company operating txn intercompany --other-company holding \
+  --debit 6000 --credit 2100 --other-debit 1200 --other-credit 1000 \
+  --amount 809.54 --currency USD --date 2026-01-05 \
+  --description "Expenses paid by Holding" --reference SHARED-2026-01-05
+```
+
+MCP `txn_intercompany` accepts the same names with underscores in place of
+hyphens and a decimal string in `amount`. This operation requires direct
+`ledger/post` access. If either book rejects its posting, neither book changes.
+The two journals are correlated and the response includes each transaction and
+creation receipt ID. Reuse the same reference and terms to return the existing
+pair. A reference already used for a different posting or only in one book
+stops the operation. Each receipt undoes its own journal. To undo the full
+movement, reverse the journals in both books and confirm both results.
 
 ### `bk txn propose`, `proposals`, `approve`, `reject`
 

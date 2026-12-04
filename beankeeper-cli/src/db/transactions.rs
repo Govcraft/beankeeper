@@ -22,6 +22,7 @@ use crate::error::CliError;
 use crate::identity::{Granted, Post};
 
 mod fingerprint;
+pub(crate) mod intercompany;
 
 /// Check source identity before applying mutable import categorization rules.
 pub(crate) fn reference_exists(

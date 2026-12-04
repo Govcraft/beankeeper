@@ -63,6 +63,8 @@ pub(super) fn posted_entries(
 pub enum TxnRequest {
     /// Post a balanced transaction using the actor's signed write mode.
     Post(CompanySlug, PostingRequest),
+    /// Post a linked pair of journals in two books atomically.
+    Intercompany(crate::db::transactions::intercompany::IntercompanyPosting),
     /// Explicitly create a pending proposal.
     Propose(CompanySlug, PostingRequest),
     /// List pending proposals, optionally including resolved proposals.
@@ -115,6 +117,7 @@ impl TxnRequest {
     pub fn operation(&self) -> Operation {
         match self {
             Self::Post(..) => Operation::TxnPost,
+            Self::Intercompany(_) => Operation::TxnIntercompany,
             Self::Propose(..) => Operation::TxnPropose,
             Self::Proposals(..) => Operation::TxnProposals,
             Self::Approve(..) => Operation::TxnApprove,
@@ -149,6 +152,7 @@ impl TxnRequest {
             | Self::Link(company, _)
             | Self::Meta(company, _)
             | Self::Clear(company, _) => Some(company),
+            Self::Intercompany(request) => Some(request.company()),
             Self::Reconcile => None,
         }
     }
@@ -164,6 +168,14 @@ impl TxnRequest {
         let data = match self {
             Self::Post(company, request) => {
                 super::execute_linked_posting(db, &company, &request, actor)?
+            }
+            Self::Intercompany(request) => {
+                TxnData::Intercompany(PostingGrant::with_db(db, actor, |grant| match grant {
+                    PostingGrant::Direct(grant) => request.post(grant),
+                    PostingGrant::Proposal(_) => Err(CliError::Forbidden(
+                        "intercompany posting requires direct ledger/post access".into(),
+                    )),
+                })?)
             }
             Self::Propose(company, request) => {
                 super::execute_linked_proposal(db, &company, &request, actor)?
@@ -325,6 +337,7 @@ impl TryFrom<(Option<&CompanySlug>, &TxnCommand)> for TxnRequest {
             .ok_or_else(|| CliError::Usage("--company is required".into()))?;
         match command {
             TxnCommand::Post(args) => Ok(Self::Post(company, args.try_into()?)),
+            TxnCommand::Intercompany(args) => Ok(Self::Intercompany((company, args).try_into()?)),
             TxnCommand::Proposal(command) => match command {
                 TxnProposalCommand::Propose(args) => Ok(Self::Propose(company, args.try_into()?)),
                 TxnProposalCommand::Proposals { include_rejected } => {

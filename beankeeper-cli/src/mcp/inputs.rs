@@ -1187,6 +1187,32 @@ pub(crate) struct TxnPost {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct TxnIntercompany {
+    pub company: Company,
+    /// Slug of the second book, different from company.
+    pub other_company: Company,
+    /// Debit account code in company.
+    pub debit: Account,
+    /// Credit account code in company.
+    pub credit: Account,
+    /// Debit account code in other_company.
+    pub other_debit: Account,
+    /// Credit account code in other_company.
+    pub other_credit: Account,
+    /// Positive decimal amount in major units, used for both journals.
+    pub amount: Amount,
+    /// ISO 4217 currency of both journals.
+    pub currency: Text<Currency>,
+    /// Posting date of both journals, as YYYY-MM-DD.
+    pub date: Date,
+    /// Description recorded in both books.
+    pub description: String,
+    /// Stable reference for both journals. Retry with identical terms to return the original IDs.
+    pub reference: Reference,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct TxnImport {
     pub company: Company,
     /// Balanced journals to post, 1 to 500, each an object with `date`, `description`, `entries` and optional `reference`, `currency` and `metadata`.

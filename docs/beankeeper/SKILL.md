@@ -166,7 +166,9 @@ Use the `links` array from either transaction in `txn_show` or `txn_list`.
 Lists hide links to either side of a reversed pair unless you pass
 `"include_reversed": true` (`--include-reversed` on the CLI). To inspect all
 active links for a transaction by ID, use `txn_show`.
-For transactions in different books, use `txn_post` with `correlate`.
+For a new intercompany movement in two books, use `txn_intercompany` to record
+both journals together. When the other journal already exists, use `txn_post`
+with `correlate`.
 
 Tell the owner which transactions you linked and why. Offer the result's
 `desktop_path` for optional detail and use its `receipt` with `audit_undo`
@@ -597,7 +599,7 @@ validated names and paths supplied through `--ledger`.
 - Use `budget_list`, `budget_set`, `budget_delete`, and `txn_clear` for their CLI equivalents. Budget deletion is confirmed by calling the tool. `txn_clear.batch` accepts an in-memory array of `{reference, amount?}` rows with an `account`; it never reads a file or stdin.
 - Pass `with_balances: true` to `account_list` (`bk account list --with-balances`) for debit, credit, and balance totals. Choose a currency when a company uses more than one.
 - Use `as_of` or `to` for `report` kinds `trial-balance`, `balance`, `balance-sheet`, and `reconciliation` (CLI: `--as-of` or `--to`). Aging uses `as_of`. For date-range reports such as `income-statement`, use `from` and `to`.
-- Use `txn_reverse` (`bk txn reverse`) to correct a mistaken posting. Use `txn_link` (`bk txn link`) to record a relationship within one book. Use `correlate` when creating an intercompany posting.
+- Use `txn_reverse` (`bk txn reverse`) to correct a mistaken posting. Use `txn_link` (`bk txn link`) to record a relationship within one book. Use `txn_intercompany` to record both journals of a new intercompany movement.
 - `txn_reconcile` checks for orphaned intercompany links without changing data. `verify` checks accounting and audit integrity. `audit_log` accepts `actor` for the exact recorded label, `agent` for the verified URI, and `action: "create"` for postings. Audit rows include `prev_hash` and `row_hash`. MCP uses a sanitized `mcp:<client>` label when neither a configured label nor a verified agent is available, with `mcp:unknown` as the final fallback. The verified URI and token ID are recorded even when a configured label supplies the actor.
 
 Successful results contain the CLI JSON **data payload**, without its envelope.
@@ -703,6 +705,7 @@ is healthy. The next close records a certificate.
 | `bk expense-claim receipt-intake/receipt-show/create/amend/submit/approve/reject/record-payment/void/show/list` | Process receipt evidence and reviewed expense claims |
 | `bk fx post/revalue` | Record native movements and audited carrying-value adjustments |
 | `bk txn post` | Record a balanced journal entry |
+| `bk txn intercompany` | Record one linked, balanced journal per book in a single write |
 | `bk txn meta set/unset` | Annotate posted transactions by ID or reference without changing financial fields |
 | `bk txn propose` | Submit a balanced posting for approval without posting it |
 | `bk txn proposals` | List visible pending requests, optionally including resolved proposals |

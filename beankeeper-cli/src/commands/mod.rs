@@ -149,6 +149,7 @@ pub fn operation(cmd: &Command) -> Operation {
         Command::Txn(args) => match args.command.as_ref() {
             TxnCommand::Meta(sub) => sub.operation(),
             TxnCommand::Post(_) => Operation::TxnPost,
+            TxnCommand::Intercompany(_) => Operation::TxnIntercompany,
             TxnCommand::Proposal(command) => match command {
                 crate::cli::TxnProposalCommand::Propose(_) => Operation::TxnPropose,
                 crate::cli::TxnProposalCommand::Proposals { .. } => Operation::TxnProposals,

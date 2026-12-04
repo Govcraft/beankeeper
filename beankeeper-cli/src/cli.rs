@@ -2006,6 +2006,9 @@ EXAMPLES:\n  \
 ")]
     Post(PostingArgs),
 
+    /// Record both sides of an intercompany movement in one operation.
+    Intercompany(crate::commands::txn::IntercompanyArgs),
+
     /// Manage postings awaiting approval.
     #[command(flatten)]
     Proposal(TxnProposalCommand),
