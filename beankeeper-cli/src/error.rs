@@ -137,6 +137,8 @@ pub enum CliError {
     },
     /// Validation error (unbalanced transaction, invalid account). Exit code 3.
     Validation(String),
+    /// The reference already identifies a different posting.
+    ReferenceConflict(String),
     /// Foreign-currency configuration or posting error. Exit code 3.
     Fx(FxError),
     /// A requested account label is already in use in the book.
@@ -203,6 +205,8 @@ pub enum ErrorCode {
     Validation,
     /// The requested posting cutoff is after today.
     FuturePeriodCutoff,
+    /// A posting retry reused a reference with a different journal.
+    ReferenceConflict,
     /// Foreign-currency posting or account configuration error.
     FxInvalid,
     /// No recorded rate exists for the requested pair.
@@ -254,6 +258,7 @@ impl ErrorCode {
             Self::LedgerWriteDenied => "LEDGER_WRITE_DENIED",
             Self::Validation => "VALIDATION",
             Self::FuturePeriodCutoff => "FUTURE_PERIOD_CUTOFF",
+            Self::ReferenceConflict => "REFERENCE_CONFLICT",
             Self::FxInvalid => "FX_INVALID",
             Self::FxRateMissing => "FX_RATE_MISSING",
             Self::DuplicateAccountName => "DUPLICATE_ACCOUNT_NAME",
@@ -281,6 +286,7 @@ impl ErrorCode {
             Self::Usage | Self::Unimplemented => 2,
             Self::Validation
             | Self::FuturePeriodCutoff
+            | Self::ReferenceConflict
             | Self::FxInvalid
             | Self::FxRateMissing
             | Self::DuplicateAccountName
@@ -328,6 +334,7 @@ impl CliError {
             Self::Fx(FxError::MissingRate { .. }) => ErrorCode::FxRateMissing,
             Self::Fx(_) => ErrorCode::FxInvalid,
             Self::FuturePeriodCutoff(_) => ErrorCode::FuturePeriodCutoff,
+            Self::ReferenceConflict(_) => ErrorCode::ReferenceConflict,
             Self::Validation(_)
             | Self::Bean(_)
             | Self::PeriodLocked(_)
@@ -408,6 +415,7 @@ impl fmt::Display for CliError {
             | Self::Unauthorized(msg)
             | Self::Forbidden(msg)
             | Self::Validation(msg)
+            | Self::ReferenceConflict(msg)
             | Self::Database(msg)
             | Self::NotFound(msg)
             | Self::General(msg)
@@ -465,6 +473,7 @@ impl std::error::Error for CliError {
             | Self::Unauthorized(_)
             | Self::Forbidden(_)
             | Self::Validation(_)
+            | Self::ReferenceConflict(_)
             | Self::Database(_)
             | Self::SchemaMismatch { .. }
             | Self::NotFound(_)

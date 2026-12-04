@@ -49,7 +49,7 @@ Balance and closed-period failures return `VALIDATION` (exit code 3).
 
 ### Retries are safe
 
-Agents retry. Import scripts fail mid-batch. `--reference` takes a non-empty string (a bank reference number, a statement row hash, whatever), trims surrounding whitespace, and stores it verbatim as a key unique per company. Subsequent posts with the same reference in that company are rejected with the existing transaction ID, or skipped with `--on-conflict skip`. Retrying a referenced post does not create duplicates.
+Agents retry. Import scripts fail mid-batch. `--reference` takes a non-empty string (a bank reference number, a statement row hash, whatever), trims surrounding whitespace, and stores it verbatim as a key unique per company. By default, subsequent posts with that reference are rejected with the existing transaction ID. With `--on-conflict skip`, an exact journal retry returns the existing transaction and a changed journal returns `REFERENCE_CONFLICT`.
 
 ### The agent gets structured feedback, not text to parse
 
@@ -1150,12 +1150,17 @@ bk --company personal txn post -d "AWS March" \
   --debit 5200:49.95 --credit 1000:49.95
 # -> error: transaction with reference 'chase-2026-03-15-001' already exists (id: 1)
 
-# Use --on-conflict skip to succeed silently
+# Use --on-conflict skip to retry the same journal
 bk --company personal txn post -d "AWS March" \
   --reference "chase-2026-03-15-001" \
   --debit 5200:49.95 --credit 1000:49.95 --on-conflict skip
 # -> [skipped] duplicate reference; transaction already exists (id: 1)
 ```
+
+The retry must use the same date, currency, description and lines. Line order can
+change. Each line's account, debit or credit direction and amount must match,
+including repeated lines. If you are correcting a posting, reverse it and post
+the corrected journal with a new reference.
 
 In JSON mode, `txn post` returns a `data` object indicating the result:
 
