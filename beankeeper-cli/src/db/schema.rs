@@ -3195,7 +3195,7 @@ mod tests {
 
         assert_eq!(i64::from(BULK_CORRECTIONS_SCHEMA_VERSION), 57);
         assert_eq!(i64::from(RULE_CONDITIONS_SCHEMA_VERSION), 58);
-        assert_eq!(CURRENT_VERSION, PERIOD_CERTIFICATE_SCHEMA_VERSION);
+        assert_eq!(i64::from(PERIOD_CERTIFICATE_SCHEMA_VERSION), 59);
         for from in [
             MAINTENANCE_PROPOSALS_SCHEMA_VERSION,
             SPLIT_RECATEGORIZATION_SCHEMA_VERSION,
@@ -3227,6 +3227,7 @@ mod tests {
                 BULK_CORRECTIONS_SCHEMA_VERSION,
                 RULE_CONDITIONS_SCHEMA_VERSION,
                 PERIOD_CERTIFICATE_SCHEMA_VERSION,
+                RULE_STATEMENT_CONDITIONS_SCHEMA_VERSION,
             ]
             .into_iter()
             .filter(|version| *version > from)
@@ -4363,6 +4364,7 @@ mod tests {
                 BULK_CORRECTIONS_SCHEMA_VERSION,
                 RULE_CONDITIONS_SCHEMA_VERSION,
                 PERIOD_CERTIFICATE_SCHEMA_VERSION,
+                RULE_STATEMENT_CONDITIONS_SCHEMA_VERSION,
             ]
             .map(i64::from)
         );
