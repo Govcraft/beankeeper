@@ -6,35 +6,38 @@ releases use `beankeeper-cli-vX.Y.Z`; library releases have independent versions
 
 ## [Unreleased]
 
-- Look up a transaction by exact company-scoped reference in `txn show` and MCP `txn_show`. The MCP contract now accepts either `id` or `reference`.
-- Entry-filtered transaction lists identify the posting lines that match all filters. Reference, description and metadata searches follow recategorizations through multiple steps.
-- Financial summaries identify unresolved suspense and uncategorized entries as of the report date, with entry IDs, directions, amounts and references.
-- Recategorize the live destination of an earlier correction and keep both audit receipts. Undo the latest move first.
-- Post reciprocal intercompany journals with one atomic CLI or MCP call. Exact retries return the existing pair.
-- Chart spending and refunds for one expense account with `report trend --account` or MCP `report`.
-- Scope categorization rules by source bank or card account and description regex, with the existing exact and ranged amount conditions. Explicit leading account tags route statement rows to validated accounts. Invalid tags identify the row and stop the import.
-- Ledger schema v60 stores the new rule conditions and preserves existing rule history. MCP discovery adds the paired-posting tool and the new rule, trend, and transaction lookup inputs.
-
 ## [0.46.0] - 2026-12-04
 
-This release advances the ledger schema to v59. Period closes now save a balance
-certificate that `bk verify` checks, and a posting retry that reuses a reference
-with a different journal is refused instead of silently skipped. Closes made
-before v59 still verify and are reported as closed before certificates existed.
-Make and verify a backup before upgrading. Restore a pre-upgrade backup before
-opening the ledger with an older binary.
+This release advances the ledger schema to v60. Period closes save a balance
+certificate that `bk verify` checks, a posting retry that reuses a reference
+with a different journal returns `REFERENCE_CONFLICT`, and agents can look up
+transactions by reference, post intercompany pairs in one call, chart one
+expense account and scope categorization rules to a source account. Schema v59
+adds the close certificates; closes made before it still verify and are
+reported as closed before certificates existed. Schema v60 stores the new rule
+conditions and preserves existing rule history. Make and verify a backup before
+upgrading. Restore a pre-upgrade backup before opening the ledger with an older
+binary.
 
 ### Added
 
 - Each period close (`bk period close`, MCP `period_close`, and the close made when a statement reconciliation completes) saves a certificate in its audit record: the cutoff, every account's balance per currency from postings dated on or before the cutoff, per-currency trial totals and the audit head. While the period is closed, `bk verify` recomputes the certificate and reports any difference as ledger corruption, naming the account, currency and both figures. Closes made before schema v59 still pass and are listed in `uncertified_period_closes`. ([#406](https://github.com/Govcraft/beankeeper/issues/406))
 - Closing again after a reopen keeps the earlier certificate and returns `close_diff`, with a plain-language summary and, for each changed account and currency, the before, after and change figures and a link to the matching Desktop register. Table output prints the summary, and CSV output adds a `close_diff` column when there is one. ([#406](https://github.com/Govcraft/beankeeper/issues/406))
+- Look up a transaction by exact company-scoped reference in `txn show` and MCP `txn_show`. The MCP tool accepts either `id` or `reference`. ([#415](https://github.com/Govcraft/beankeeper/pull/415))
+- Post reciprocal intercompany journals with one atomic CLI or MCP call. Exact retries return the existing pair. ([#415](https://github.com/Govcraft/beankeeper/pull/415))
+- Chart spending and refunds for one expense account with `report trend --account` or MCP `report`. ([#415](https://github.com/Govcraft/beankeeper/pull/415))
+- Scope categorization rules by source bank or card account and description regex, with the existing exact and ranged amount conditions. Explicit leading account tags route statement rows to validated accounts. Invalid tags identify the row and stop the import. ([#415](https://github.com/Govcraft/beankeeper/pull/415))
+- Recategorize the live destination of an earlier correction and keep both audit receipts. Undo the latest move first. ([#415](https://github.com/Govcraft/beankeeper/pull/415))
 - `docs/mcp/tools.v1.json` pins every MCP tool name, input schema and named error code. A test fails on drift until the snapshot is regenerated on purpose. ([#409](https://github.com/Govcraft/beankeeper/issues/409))
 - A replayable seeded test runs generated sequences of bookkeeping operations and checks ledger integrity after each one. This is test-only; no tool or ledger behavior changes. ([#408](https://github.com/Govcraft/beankeeper/issues/408))
 
 ### Changed
 
 - Period close refuses a cutoff after today, in local time, with the named error `FUTURE_PERIOD_CUTOFF`. ([#406](https://github.com/Govcraft/beankeeper/issues/406))
-- The MCP contract snapshot adds the named error codes `FUTURE_PERIOD_CUTOFF` and `REFERENCE_CONFLICT`. No existing tool name or input schema changed.
+- Entry-filtered transaction lists identify the posting lines that match all filters. Reference, description and metadata searches follow recategorizations through multiple steps. ([#415](https://github.com/Govcraft/beankeeper/pull/415))
+- Financial summaries identify unresolved suspense and uncategorized entries as of the report date, with entry IDs, directions, amounts and references. ([#415](https://github.com/Govcraft/beankeeper/pull/415))
+- Ledger schema v60 stores the new rule conditions and preserves existing rule history. ([#415](https://github.com/Govcraft/beankeeper/pull/415))
+- The MCP contract snapshot adds the named error codes `FUTURE_PERIOD_CUTOFF` and `REFERENCE_CONFLICT`, the paired-posting tool, and the new rule, trend and transaction lookup inputs. These additions leave existing tool names and inputs as they were.
 
 ### Fixed
 
