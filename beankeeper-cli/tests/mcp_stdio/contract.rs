@@ -119,6 +119,7 @@ fn named_error_codes() -> Vec<ErrorCode> {
         LedgerWriteDenied,
         Validation,
         FuturePeriodCutoff,
+        ReferenceConflict,
         FxInvalid,
         FxRateMissing,
         DuplicateAccountName,
