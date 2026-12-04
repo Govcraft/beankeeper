@@ -1780,12 +1780,12 @@ fn posting_a_link_reports_what_it_resolves_to() {
     let out = post("PAY-4", "txn:01");
     assert!(out.ok, "{}", out.stderr);
     assert!(out.stderr.contains("is invalid"), "{}", out.stderr);
-    // The write is never rejected, and a duplicate skip writes nothing.
+    // Retrying the same journal writes nothing and omits settlement advice.
     let skipped = l.json(&[
         "txn",
         "post",
         "-d",
-        "dup",
+        "PAY-1",
         "-r",
         "PAY-1",
         "--on-conflict",
