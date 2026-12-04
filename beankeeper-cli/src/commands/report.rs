@@ -622,19 +622,24 @@ impl ReportReader<'_> {
                 "account requires the spending trend metric".into(),
             ));
         }
-        self.compare_or(Kind::Trend(period, metric, account), scope, window, || {
-            report_trend::compute_trend_on(
-                self.company,
-                report_trend::TrendRequest {
-                    dates: scope.dates.try_into()?,
-                    currency: self.currency(scope.currency)?,
-                    metric,
-                    period,
-                },
-                account,
-            )
-            .map(ReportData::Trend)
-        })
+        self.compare_or(
+            report_compare::Kind::Trend(period, metric, account),
+            scope,
+            window,
+            || {
+                report_trend::compute_trend_on(
+                    self.company,
+                    report_trend::TrendRequest {
+                        dates: scope.dates.try_into()?,
+                        currency: self.currency(scope.currency)?,
+                        metric,
+                        period,
+                    },
+                    account,
+                )
+                .map(ReportData::Trend)
+            },
+        )
     }
 
     fn cash_flow(
