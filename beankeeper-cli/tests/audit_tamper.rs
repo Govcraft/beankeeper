@@ -586,6 +586,12 @@ fn verify_uses_wide_totals_for_large_balanced_postings() -> TestResult {
             |grant| db::post_transaction(grant, &params),
         )
     }?;
+    success(
+        &ledger
+            .command()?
+            .args(["period", "close", "--through", "2026-01-31"])
+            .output()?,
+    )?;
     let data = success(&ledger.verify()?)?;
     let total = (i128::from(i64::MAX) * 2).to_string();
     let usd = &data["data"]["companies"][0]["currencies"][0];
@@ -599,6 +605,7 @@ const VERIFICATION_CHECKS: &[&str] = &[
     "audit_hash_chain",
     "ledger_policy",
     "period_locks",
+    "period_certificates",
     "proposal_resolutions",
     "spend_limits",
     "accounting",

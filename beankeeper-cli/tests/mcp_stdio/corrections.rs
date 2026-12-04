@@ -429,14 +429,12 @@ fn agent_undo_reports_closed_and_reconciled_postings_without_changing_them() -> 
     let id = receipt(&mut agent, "closed-correction")?;
     let undo = json!({"company":"acme","receipt":id});
 
-    owner.success(
-        "period_close",
-        &json!({"company":"acme","through":"2099-12-31"}),
-    )?;
+    let today = chrono::Local::now().date_naive().to_string();
+    owner.success("period_close", &json!({"company":"acme","through":today}))?;
     let locked = payload(&agent.call("audit_undo", &undo)?)?;
     assert_eq!(locked["code"], "UNDO_INELIGIBLE");
     let message = locked["message"].as_str().ok_or("missing message")?;
-    assert!(message.contains("2099-12-31"));
+    assert!(message.contains(&today));
     assert!(message.contains("reopen the period"));
     assert!(!message.contains("period_reopen"));
     owner.success(

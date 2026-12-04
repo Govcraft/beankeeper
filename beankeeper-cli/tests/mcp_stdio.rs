@@ -3707,6 +3707,30 @@ fn period_close_and_reopen_apply_to_mcp_postings_and_live_cli_changes() -> TestR
         "2026-03-31"
     );
     client.success("verify", &json!({}))?;
+    let future = payload(&client.call(
+        "period_close",
+        &json!({"company":"acme", "through":"9999-12-31"}),
+    )?)?;
+    assert_eq!(future["code"], "FUTURE_PERIOD_CUTOFF");
+    client.success(
+        "period_reopen",
+        &json!({"company":"acme", "reason":"Add one more receipt"}),
+    )?;
+    client.success("txn_post", &posting("added-after-reopen"))?;
+    let close = client.success(
+        "period_close",
+        &json!({"company":"acme", "through":"2026-03-31"}),
+    )?;
+    assert_eq!(close[0]["close_diff"]["comparison_through"], "2026-03-31");
+    assert_eq!(
+        close[0]["close_diff"]["changes"][0]["change_display"],
+        "12.50"
+    );
+    assert!(
+        close[0]["close_diff"]["changes"][0]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("Reopening changed account"))
+    );
     Ok(())
 }
 

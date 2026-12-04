@@ -101,6 +101,7 @@ table_set!(RestorableTable {
 #[cfg(test)]
 table_set!(PreservedTable {
     SchemaVersion => "schema_version",
+    PeriodCertificateEpoch => "period_certificate_epoch",
     Sequences => "sqlite_sequence",
     AuditLog => "audit_log",
     IdentityRoot => "identity_root",

@@ -10,7 +10,8 @@ use crate::error::CliError;
 const INITIAL_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(1);
 const RESTORE_VERSION_NUMBER: i64 = 38;
 const STATEMENT_CORRECTIONS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(53);
-const LATEST_VERSION: i64 = 58;
+const LATEST_VERSION: i64 = 59;
+pub(super) const PERIOD_CERTIFICATE_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(59);
 const MAINTENANCE_PROPOSALS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(55);
 /// Split recategorization receipts and proposals that older readers cannot decode.
 const SPLIT_RECATEGORIZATION_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(56);
@@ -355,6 +356,7 @@ fn ensure_schema_at(conn: &Connection, version: SchemaVersion) -> Result<(), Cli
     }
 
     apply_subledger_migrations(conn, version)?;
+    apply_period_certificate_migration(conn, version)?;
 
     debug_assert_eq!(
         stored_schema(ReadConn::physical(conn)).ok(),
@@ -490,6 +492,23 @@ fn apply_subledger_migrations(conn: &Connection, version: SchemaVersion) -> Resu
             RULE_CONDITIONS_SCHEMA_VERSION,
             apply_rule_conditions_schema,
         )?;
+    }
+    Ok(())
+}
+
+fn apply_period_certificate_migration(
+    conn: &Connection,
+    version: SchemaVersion,
+) -> Result<(), CliError> {
+    if version < PERIOD_CERTIFICATE_SCHEMA_VERSION {
+        migrate_with_writer(conn, PERIOD_CERTIFICATE_SCHEMA_VERSION, |conn| {
+            conn.execute_batch(include_str!("schema/period_certificates.sql"))?;
+            conn.execute(
+                "INSERT INTO schema_version (version) VALUES (?1)",
+                [PERIOD_CERTIFICATE_SCHEMA_VERSION],
+            )?;
+            Ok(())
+        })?;
     }
     Ok(())
 }
@@ -3083,12 +3102,67 @@ mod tests {
     }
 
     #[test]
+    fn period_certificate_migration_preserves_legacy_closes() -> Result<(), CliError> {
+        use crate::db::{Actor, Db, audit, create_company, periods, verification::VerifiedLedger};
+
+        let directory = tempfile::tempdir()?;
+        let db = Db::open(&directory.path().join("legacy-close.db"), None)?;
+        let owner = Actor::new("owner".parse()?);
+        let company = "acme".parse()?;
+        Granted::<Admin>::with_db(&db, &owner, |grant| {
+            create_company(grant, &company, &"Acme".parse()?, None)
+        })?;
+        let conn = db.conn();
+        conn.execute_batch(
+            "DROP TRIGGER require_period_close_certificate; DROP TABLE period_certificate_epoch;",
+        )?;
+        conn.execute(
+            "DELETE FROM schema_version WHERE version = ?1",
+            [PERIOD_CERTIFICATE_SCHEMA_VERSION],
+        )?;
+        let close = |date: &str| {
+            with_admin_fixture(conn, &owner, |grant| {
+                audit::change_period(grant, &company, periods::PeriodChange::Close(date.parse()?))
+            })
+        };
+        close("2026-01-31")?;
+        let original = VerifiedLedger::read(&db)?;
+        let original_head = original.audit_head();
+        ensure_schema(conn)?;
+        let migrated = VerifiedLedger::read(&db)?;
+        assert_eq!(original_head, migrated.audit_head());
+        let report =
+            serde_json::to_value(migrated).map_err(|error| CliError::General(error.to_string()))?;
+        assert_eq!(
+            report["uncertified_period_closes"],
+            serde_json::json!([{"company":"acme","cutoff":"2026-01-31"}]),
+        );
+        assert!(
+            conn.execute("DELETE FROM period_certificate_epoch", [])
+                .is_err()
+        );
+
+        close("2026-02-28")?;
+        let report = serde_json::to_value(VerifiedLedger::read(&db)?)
+            .map_err(|error| CliError::General(error.to_string()))?;
+        assert!(report.get("uncertified_period_closes").is_none());
+        let rows: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM audit_log WHERE action = 'period_close'
+             AND json_type(after, '$.close_certificate') = 'object'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(rows, 1);
+        Ok(())
+    }
+
+    #[test]
     fn bulk_corrections_gate_upgrades_v55_and_v56_books() -> Result<(), CliError> {
         use crate::db::{Actor, Db, create_company};
 
         assert_eq!(i64::from(BULK_CORRECTIONS_SCHEMA_VERSION), 57);
         assert_eq!(i64::from(RULE_CONDITIONS_SCHEMA_VERSION), 58);
-        assert_eq!(CURRENT_VERSION, RULE_CONDITIONS_SCHEMA_VERSION);
+        assert_eq!(CURRENT_VERSION, PERIOD_CERTIFICATE_SCHEMA_VERSION);
         for from in [
             MAINTENANCE_PROPOSALS_SCHEMA_VERSION,
             SPLIT_RECATEGORIZATION_SCHEMA_VERSION,
@@ -3099,6 +3173,9 @@ mod tests {
             Granted::<Admin>::with_db(&db, &Actor::new("fixture".parse()?), |grant| {
                 create_company(grant, &"acme".parse()?, &"Acme".parse()?, None)
             })?;
+            db.conn().execute_batch(
+                "DROP TRIGGER require_period_close_certificate; DROP TABLE period_certificate_epoch;",
+            )?;
             db.conn()
                 .execute("DELETE FROM schema_version WHERE version > ?1", [from])?;
             assert_eq!(stored_schema(db.read())?, from);
@@ -3116,6 +3193,7 @@ mod tests {
                 SPLIT_RECATEGORIZATION_SCHEMA_VERSION,
                 BULK_CORRECTIONS_SCHEMA_VERSION,
                 RULE_CONDITIONS_SCHEMA_VERSION,
+                PERIOD_CERTIFICATE_SCHEMA_VERSION,
             ]
             .into_iter()
             .filter(|version| *version > from)
@@ -3914,6 +3992,9 @@ mod tests {
             let triggers_before = rule_triggers(db.conn())?;
             assert!(triggers_before.contains(&"protect_rule_deactivation".to_owned()));
             legacy_rules_table(db.conn())?;
+            db.conn().execute_batch(
+                "DROP TRIGGER require_period_close_certificate; DROP TABLE period_certificate_epoch;",
+            )?;
             db.conn()
                 .execute("DELETE FROM schema_version WHERE version > ?1", [from])?;
             assert!(!rules_store_conditions(db.conn())?);
@@ -4198,6 +4279,7 @@ mod tests {
                 SPLIT_RECATEGORIZATION_SCHEMA_VERSION,
                 BULK_CORRECTIONS_SCHEMA_VERSION,
                 RULE_CONDITIONS_SCHEMA_VERSION,
+                PERIOD_CERTIFICATE_SCHEMA_VERSION,
             ]
             .map(i64::from)
         );

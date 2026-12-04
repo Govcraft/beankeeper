@@ -285,16 +285,8 @@ impl<'a> StatementBalanceProof<'a> {
             let previous = before
                 .as_ref()
                 .and_then(periods::PeriodLock::closed_through);
-            let (state, action) =
-                resolve_period_change(PeriodChange::Close(self.month.into()), previous)?;
-            store_period_state(
-                tx,
-                actor,
-                self.company.slug(),
-                before.as_ref(),
-                state,
-                action,
-            )?;
+            let state = resolve_period_change(PeriodChange::Close(self.month.into()), previous)?;
+            store_period_state(tx, actor, company, before.as_ref(), state)?;
             Ok(PeriodClose {
                 previous_cutoff: previous.map(PeriodDate::date),
                 previous_event,
@@ -827,20 +819,14 @@ fn restore_period(
                 "posting cutoff conflicts with its statement receipt".into(),
             ));
         }
-        let (state, action) = match close.previous_cutoff {
-            Some(date) => (
-                periods::PeriodState::ClosedThrough {
-                    cutoff: date.try_into()?,
-                    legacy_reason: None,
-                },
-                AuditAction::PeriodClose,
-            ),
-            None => (
-                periods::PeriodState::Open("undid statement reconciliation".parse()?),
-                AuditAction::PeriodReopen,
-            ),
+        let state = match close.previous_cutoff {
+            Some(date) => periods::PeriodState::ClosedThrough {
+                cutoff: date.try_into()?,
+                legacy_reason: None,
+            },
+            None => periods::PeriodState::Open("undid statement reconciliation".parse()?),
         };
-        store_period_state(tx, actor, company, before.as_ref(), state, action)?;
+        store_period_state(tx, actor, company, before.as_ref(), state)?;
         Ok(Some(PeriodRestore {
             event: latest_period_event(tx.read(), company)?,
             restored_event: close.previous_event,

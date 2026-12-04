@@ -29,6 +29,8 @@ pub struct VerifiedLedger {
     audit_chain: Option<VerifiedAuditChain>,
     row_counts: RowCounts,
     checks: Vec<CheckResult>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    uncertified_period_closes: Vec<audit::period_certificate::LegacyClose>,
     desktop_view: DesktopView,
 }
 
@@ -64,6 +66,7 @@ enum Check {
     AuditHashChain,
     LedgerPolicy,
     PeriodLocks,
+    PeriodCertificates,
     ProposalResolutions,
     SpendLimits,
     Accounting,
@@ -100,6 +103,7 @@ impl Check {
             Self::AuditHashChain => "audit_hash_chain",
             Self::LedgerPolicy => "ledger_policy",
             Self::PeriodLocks => "period_locks",
+            Self::PeriodCertificates => "period_certificates",
             Self::ProposalResolutions => "proposal_resolutions",
             Self::SpendLimits => "spend_limits",
             Self::Accounting => "accounting",
@@ -274,6 +278,13 @@ impl VerifiedLedger {
             &mut checks,
             || periods::verify(reader),
         )?;
+        let uncertified_period_closes = if version >= schema::PERIOD_CERTIFICATE_SCHEMA_VERSION {
+            Check::PeriodCertificates
+                .record(audit::period_certificate::verify(reader), &mut checks)?
+        } else {
+            Check::PeriodCertificates.skip(&mut checks);
+            Vec::new()
+        };
         let has_proposals = version >= schema::PROPOSAL_SCHEMA_VERSION;
         Check::ProposalResolutions.when(has_proposals, &mut checks, || {
             proposals::verify_resolutions(reader)
@@ -339,6 +350,7 @@ impl VerifiedLedger {
             audit_chain,
             row_counts,
             checks,
+            uncertified_period_closes,
             desktop_view: DesktopView {
                 link: DesktopLink::Review,
             },
@@ -367,6 +379,9 @@ impl VerifiedLedger {
             counts.entries,
         )?;
         self.companies.write_summary(output)?;
+        for close in &self.uncertified_period_closes {
+            writeln!(output, "{close}")?;
+        }
         if let Some(audit_chain) = &self.audit_chain {
             audit_chain.write_summary(output)?;
         }

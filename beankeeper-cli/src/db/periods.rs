@@ -62,6 +62,57 @@ fn noncanonical_date() -> CliError {
     CliError::Validation("period date must use YYYY-MM-DD".into())
 }
 
+/// A cutoff rejected because the requested date is after the local day.
+#[derive(Debug)]
+pub struct FuturePeriodCutoff {
+    requested: PeriodDate,
+    today: NaiveDate,
+}
+
+impl fmt::Display for FuturePeriodCutoff {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "The books can only close through today ({}). Choose that date or an earlier date instead of {}.",
+            self.today, self.requested,
+        )
+    }
+}
+
+impl std::error::Error for FuturePeriodCutoff {}
+
+/// A requested cutoff that can advance the current lock as of the local day.
+pub(super) struct CloseCutoff(PeriodDate);
+
+impl TryFrom<(PeriodDate, Option<PeriodDate>)> for CloseCutoff {
+    type Error = CliError;
+
+    fn try_from((requested, previous): (PeriodDate, Option<PeriodDate>)) -> Result<Self, CliError> {
+        let today = crate::request::LocalDate::default().into();
+        if requested.date() > today {
+            return Err(CliError::FuturePeriodCutoff(FuturePeriodCutoff {
+                requested,
+                today,
+            }));
+        }
+        if previous.is_some_and(|old| requested <= old) {
+            return Err(CliError::Validation(
+                "close must advance the cutoff; use period reopen to unlock it".into(),
+            ));
+        }
+        Ok(Self(requested))
+    }
+}
+
+impl From<CloseCutoff> for PeriodState {
+    fn from(cutoff: CloseCutoff) -> Self {
+        Self::ClosedThrough {
+            cutoff: cutoff.0,
+            legacy_reason: None,
+        }
+    }
+}
+
 /// A nonempty explanation for reopening a company's posting period.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReopenReason(Box<str>);
@@ -249,7 +300,8 @@ pub fn get(scope: &super::companies::Company<'_>) -> Result<Option<PeriodLock>, 
     let latest: Option<Option<String>> = conn
         .query_row(
             &format!(
-                "SELECT after FROM {audit} WHERE entity = 'period' AND company_slug = ?1
+                "SELECT json_remove(after, '$.close_certificate') FROM {audit}
+         WHERE entity = 'period' AND company_slug = ?1
          AND entity_id = ?1 ORDER BY id DESC LIMIT 1",
                 audit = conn.bookkeeping_audit()
             ),

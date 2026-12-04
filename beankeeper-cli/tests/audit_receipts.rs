@@ -520,7 +520,8 @@ fn owner_undo_respects_period_locks_and_reconciled_clearings() -> TestResult {
             change_period(grant, &books.company, change)
         })
     };
-    invoke_period(PeriodChange::Close("2099-12-31".parse()?))?;
+    let today = chrono::Local::now().date_naive();
+    invoke_period(PeriodChange::Close(today.try_into()?))?;
     let locked = books.receipts()?.through();
     assert!(matches!(
         books.undo(&owner, &books.company, find("CLOSED")?),
