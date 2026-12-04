@@ -1047,8 +1047,8 @@ bk --company acme txn list --count   # Count only, no rows
 - `--account CODE`: Filter by account
 - `--from DATE`, `--to DATE`: Date range (inclusive)
 - `-d, --description TEXT`: Substring search (case-insensitive)
-- `--amount-gt`, `--amount-lt`, `--amount-eq`: Amount filters (major units)
-- `--currency CODE`: Filter by currency. Required with amount filters if the company uses multiple transaction currencies. Otherwise the sole transaction currency is inferred, with USD used for an empty company. MCP `txn_list` applies the same rule to `currency`.
+- `--amount-gt`, `--amount-lt`, `--amount-eq`: Match the unsigned amount on one entry, expressed in major units. Combine with `--account` and `--direction` to match the amount on that same account and side. JSON identifies the entries that matched in `matching_entry_ids`.
+- `--currency CODE`: Filter by currency. With amount filters and no explicit currency, use the book's functional currency, its sole transaction currency, or USD for an empty book. A legacy book with multiple currencies and no functional currency requires an explicit code. Pass the code when looking for a foreign-currency entry. MCP `txn_list` applies the same rule.
 - `--reference KEY`: Filter by idempotency key
 - `--metadata TEXT`: Substring search over the raw metadata JSON text
 - `--filter-metadata KEY=VALUE` (alias `--meta`; repeatable, AND-ed): Exact match on a top-level metadata key. JSON strings match exactly (case-sensitive; `KEY=` matches an empty string); numbers and booleans match by their JSON text as stored (`qty=3` matches `{"qty":3}` but not `{"qty":3.0}`; `paid=true` matches `{"paid":true}`); `null`, arrays, objects, missing keys and non-JSON metadata never match. Free text from `-m` is matched with `--filter-metadata memo=TEXT`. This is the same rule as on `report ledger`, `report reconciliation` and `report aging`.
@@ -1056,7 +1056,7 @@ bk --company acme txn list --count   # Count only, no rows
 - `--direction {debit|credit}`: Filter entry direction
 - `--limit N` (default: 50), `--offset N` (default: 0): Pagination. JSON includes `meta.pagination` with filtered totals and `has_more`; table output signals truncation on stderr unless quiet.
 - `--include-reversed`: Include both sides of reversed pairs in matching rows, counts, and pagination totals. MCP uses `"include_reversed": true`. Both sides are hidden by default.
-- `--include-recategorized`: Let `--account`, `--tax-category`, `--direction` and amount filters match lines that an active recategorization moved away, and the correction's offsetting lines. By default, whenever one of those entry filters is given, those lines are hidden, so an account listing shows only what the account holds now and a fully drained account lists nothing. Without an entry filter nothing is hidden. A split line kept on the source account is not hidden. While lines are hidden, a correction also matches `--description`, `--reference`, `--metadata` and `--filter-metadata` through the transaction it corrects. With `--from` or `--to`, a move is hidden only when the original and the correction both fall in the window; a move that crosses the window lists both lines as stored, matching `report balance` for the same dates. Counts and pagination totals follow the same rule. MCP uses `"include_recategorized": true`.
+- `--include-recategorized`: Let `--account`, `--tax-category`, `--direction` and amount filters match lines that an active recategorization moved away, and the correction's offsetting lines. By default, whenever one of those entry filters is given, those lines are hidden, so an account listing shows only what the account holds now and a fully drained account lists nothing. Without an entry filter nothing is hidden. A split line kept on the source account is not hidden. While lines are hidden, a correction also matches `--description`, `--reference`, `--metadata` and `--filter-metadata` through the chain of transactions it corrects. With `--from` or `--to`, a move is hidden only when the original and the correction both fall in the window; a move that crosses the window lists both lines as stored, matching `report balance` for the same dates. Counts and pagination totals follow the same rule. MCP uses `"include_recategorized": true`.
 - A recategorization correction in the results carries `recategorizes` with the ID of the transaction it corrects, and the table prints a "Transaction N recategorizes transaction M." line below the rows.
 - `--count`: Return count only
 
@@ -1100,9 +1100,11 @@ the transaction `id`, stored JSON text (or `null`) in `metadata`, and a
 detail view. For a no-op, both fields are `null`. Table mode prints the
 transaction ID, resulting metadata, and any new receipt ID.
 
-### `bk txn show ID`
+### `bk txn show ID` or `bk txn show --reference REF`
 
-Display a single transaction with all its entries. Under each entry, the table
+Display a single transaction with all its entries. Reference lookup is exact
+within the selected company. For MCP `txn_show`, supply exactly one of `id`
+or `reference`. Under each entry, the table
 shows the entry id, its cleared and remaining amounts, and one line per
 clearing (id, amount, status, cleared date, reconciled date, statement). JSON
 adds `id`, `cleared_amount`, `remaining_amount` and `clearings` to each entry

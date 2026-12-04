@@ -44,6 +44,7 @@ pub(super) struct ListPage {
     pub links: HashMap<TransactionId, Vec<TxnLink>>,
     /// The original transaction each recategorization correction on the page corrects.
     pub recategorizes: HashMap<TransactionId, TransactionId>,
+    pub matching_entry_ids: HashMap<TransactionId, Vec<EntryId>>,
     pub pagination: Pagination,
 }
 
@@ -201,10 +202,12 @@ struct ListRowJson<'a, T> {
     /// The original transaction, when this row is a recategorization correction.
     #[serde(skip_serializing_if = "Option::is_none")]
     recategorizes: Option<TransactionId>,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    matching_entry_ids: &'a [EntryId],
 }
 
 impl ListPage {
-    /// The rows as a table, then one line per correction naming its original.
+    /// Render the journals and identify the entries that matched the filters.
     fn write_table(&self, use_color: bool, out: &mut dyn Write) -> Result<(), CliError> {
         writeln!(
             out,
@@ -212,6 +215,29 @@ impl ListPage {
             table::render_transaction_list(&self.rows, use_color)
         )?;
         for row in &self.rows {
+            if let (Some(ids), Some(entries)) = (
+                self.matching_entry_ids.get(&row.id),
+                self.entries.get(&row.id),
+            ) {
+                for entry in entries
+                    .iter()
+                    .filter(|entry| ids.binary_search(&entry.id).is_ok())
+                {
+                    let amount = beankeeper::types::Money::from_minor(
+                        i128::from(entry.amount.minor_units()),
+                        row.currency,
+                    );
+                    writeln!(
+                        out,
+                        "Transaction {} matched entry {}: {} {} {}.",
+                        row.id,
+                        entry.id,
+                        entry.account_code,
+                        entry.direction.code(),
+                        output::amounts::format_money_grouped(amount),
+                    )?;
+                }
+            }
             if let Some(original) = self.recategorizes.get(&row.id) {
                 writeln!(
                     out,
@@ -255,6 +281,10 @@ impl Serialize for ListPage {
                     links: self.links.get(&row.id).map_or(&[], Vec::as_slice),
                 },
                 recategorizes: self.recategorizes.get(&row.id).copied(),
+                matching_entry_ids: self
+                    .matching_entry_ids
+                    .get(&row.id)
+                    .map_or(&[], Vec::as_slice),
             })
             .collect::<Vec<_>>()
             .serialize(serializer)

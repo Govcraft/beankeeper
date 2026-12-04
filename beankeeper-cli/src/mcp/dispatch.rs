@@ -145,7 +145,6 @@ convert! {
     txn_proposals(TxnProposals) => Transaction(input => input.into()),
     txn_approve(TxnApprove) => Transaction(input => input.into()),
     txn_reject(TxnReject) => Transaction(input => input.into()),
-    txn_show(TxnShow) => Transaction(input => input.into()),
     txn_reconcile(Empty) => Transaction(_input => TxnRequest::Reconcile),
     budget_list(BudgetList) => Budget(input => BudgetRequest::List {
         company: input.company.into_inner(), year: input.year,
@@ -232,6 +231,7 @@ convert! {
 }
 
 try_convert! {
+    txn_show(TxnShow) => Transaction(input => input.try_into()?),
     fixed_asset_register(FixedAssetRegister) => FixedAsset(input => input.try_into()?),
     expense_claim_receipt_intake(ExpenseIntakeInput) => Expense(input => input.try_into()?),
     payroll_preview(PayrollPreview) => Payroll(input => input.try_into()?),

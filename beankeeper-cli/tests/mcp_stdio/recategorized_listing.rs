@@ -801,3 +801,112 @@ fn a_split_off_the_source_account_drains_it() -> TestResult {
     assert_account(agent, &json!({"account":"4100"}), &[ma, mb])?;
     Ok(())
 }
+
+#[test]
+fn reference_lookup_matches_id_lookup_on_both_transports() -> TestResult {
+    let mut books = Books::new()?;
+    let expected = show(&mut books.agent, books.sales[0])?;
+    let reference = json!({"company":"acme", "reference":"sale-a"});
+    assert_eq!(books.agent.success("txn_show", &reference)?, expected);
+    assert_eq!(
+        books.cli(&["txn", "show", "--reference", "sale-a"])?,
+        expected
+    );
+
+    let missing = books.agent.call(
+        "txn_show",
+        &json!({"company":"acme", "reference":"sale-unknown"}),
+    )?;
+    assert_eq!(payload(&missing)?["code"], "NOT_FOUND");
+    for selector in [
+        json!({"company":"acme"}),
+        json!({"company":"acme", "id":books.sales[0], "reference":"sale-a"}),
+    ] {
+        let invalid = books.agent.call("txn_show", &selector)?;
+        assert_eq!(payload(&invalid)?["code"], "VALIDATION");
+    }
+    Ok(())
+}
+
+#[test]
+fn filtered_account_rows_identify_the_effective_line_in_major_units() -> TestResult {
+    let mut books = Books::new()?;
+    let [a, _, _] = books.sales;
+    let moved = recategorize(&mut books.agent, &json!({"id":a,"to_account":"4100"}))?;
+    let filters = json!({
+        "company":"acme","account":"4100","reference":"sale-a",
+        "amount_eq":"12.50","direction":"credit","currency":"USD"
+    });
+    let rows = books.agent.success("txn_list", &filters)?;
+    let row = &rows[0];
+    assert_eq!(row["id"], moved["id"]);
+    assert_eq!(row["recategorizes"], a);
+    let journal = row["entries"].as_array().ok_or("missing journal")?;
+    assert_eq!(journal.len(), 2);
+    let line = journal
+        .iter()
+        .find(|line| line["account_code"] == "4100")
+        .ok_or("missing line")?;
+    assert_eq!(line["amount_display"], "12.50");
+    assert_eq!(row["matching_entry_ids"], json!([line["id"]]));
+    assert_eq!(
+        books.cli(&[
+            "txn",
+            "list",
+            "--account",
+            "4100",
+            "--reference",
+            "sale-a",
+            "--amount-eq",
+            "12.50",
+            "--direction",
+            "credit",
+            "--currency",
+            "USD",
+        ])?,
+        rows
+    );
+    let mut wrong_side = filters;
+    wrong_side["direction"] = json!("debit");
+    assert_eq!(books.agent.success("txn_list", &wrong_side)?, json!([]));
+    Ok(())
+}
+
+#[test]
+fn summary_identifies_suspense_lines_as_of_the_selected_date() -> TestResult {
+    let mut books = Books::new()?;
+    let mut owner = books.fixture.client(&books.fixture.owner)?;
+    owner.success(
+        "account_create",
+        &json!({"company":"acme","code":"4300","name":"Sales Suspense","account_type":"revenue"}),
+    )?;
+    let mut sale = posting("awaiting-classification");
+    sale["credits"][0]["account"] = json!("4300");
+    let original = books.agent.success("txn_post", &sale)?;
+    let move_result = recategorize(
+        &mut books.agent,
+        &json!({"id":original["id"],"to_account":"4100","date":"2026-03-02"}),
+    )?;
+    books.agent.success(
+        "txn_reverse",
+        &json!({"company":"acme","id":move_result["id"],"date":"2026-03-04"}),
+    )?;
+
+    for (date, expected) in [("2026-03-01", 1), ("2026-03-03", 0), ("2026-03-04", 1)] {
+        let summary = books.agent.success(
+            "financial_summary",
+            &json!({"company":"acme","currency":"USD","to":date}),
+        )?;
+        let item = &summary["data"]["needs_attention"]["items"]["uncategorized"];
+        assert_eq!(item["count"], expected, "{date}: {item}");
+        assert_eq!(item["entry_count"], expected);
+        assert_eq!(item["entries_truncated"], false);
+        assert_eq!(item["entries"].as_array().map(Vec::len), Some(expected));
+        if expected == 1 {
+            assert_eq!(item["entries"][0]["transaction_id"], original["id"]);
+            assert_eq!(item["entries"][0]["account"], "4300");
+            assert_eq!(item["entries"][0]["amount_display"], "12.50");
+        }
+    }
+    Ok(())
+}

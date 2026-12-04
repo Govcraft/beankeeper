@@ -1100,12 +1100,48 @@ pub fn list_transactions(
     company: &Company<'_>,
     params: &ListTransactionParams<'_>,
 ) -> Result<Vec<TransactionRow>, CliError> {
-    let (where_clause, mut param_values, mut param_idx) = build_list_query(company, params);
+    query_list(company, params, false, decode_transaction)
+}
 
+pub(crate) fn list_with_matches(
+    company: &Company<'_>,
+    params: &ListTransactionParams<'_>,
+) -> Result<Vec<(TransactionRow, Vec<super::ids::EntryId>)>, CliError> {
+    let matching = params.needs_entries_join();
+    query_list(company, params, matching, |row| {
+        let mut ids = if matching {
+            let data: String = row.get(14)?;
+            serde_json::from_str::<Vec<super::ids::EntryId>>(&data).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    14,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })?
+        } else {
+            Vec::new()
+        };
+        ids.sort_unstable();
+        Ok((decode_transaction(row)?, ids))
+    })
+}
+
+fn query_list<T>(
+    company: &Company<'_>,
+    params: &ListTransactionParams<'_>,
+    include_matching_ids: bool,
+    decode: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Vec<T>, CliError> {
+    let (where_clause, mut param_values, mut param_idx) = build_list_query(company, params);
+    let (distinct, projection, group) = if include_matching_ids {
+        ("", ", json_group_array(e.id)", " GROUP BY t.id")
+    } else {
+        (" DISTINCT", "", "")
+    };
     let mut sql = format!(
-        "SELECT DISTINCT t.id, t.company_slug, t.description, \
+        "SELECT{distinct} t.id, t.company_slug, t.description, \
          t.metadata, t.currency, t.date, t.posted_at, t.reference, t.posted_by, t.agent_uri, t.token_jti, \
-         t.posting_status, t.settles_hold, t.amount_delta {where_clause}"
+         t.posting_status, t.settles_hold, t.amount_delta{projection} {where_clause}{group}"
     );
 
     sql.push_str(" ORDER BY t.date, t.id");
@@ -1121,13 +1157,8 @@ pub fn list_transactions(
         param_values.iter().map(AsRef::as_ref).collect();
 
     let mut stmt = company.read().prepare(&sql)?;
-    let rows = stmt.query_map(params_refs.as_slice(), decode_transaction)?;
-
-    let mut transactions = Vec::new();
-    for row in rows {
-        transactions.push(row?);
-    }
-    Ok(transactions)
+    let rows = stmt.query_map(params_refs.as_slice(), decode)?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 /// Count transactions matching the given filters (ignores limit/offset).

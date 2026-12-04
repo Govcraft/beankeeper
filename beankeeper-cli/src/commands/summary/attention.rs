@@ -1,9 +1,9 @@
 //! Read-only attention facts, with explicit limits where the ledger lacks a model.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 use beankeeper::core::{RecurrenceError, occurrence_date};
-use beankeeper::types::{Currency, Money};
+use beankeeper::types::{Currency, DebitOrCredit, Money};
 use chrono::{Days, NaiveDate};
 use rusqlite::params;
 use serde::Serialize;
@@ -11,16 +11,18 @@ use serde::Serialize;
 use crate::commands::report_aging::{self, Movement};
 use crate::db::{
     self,
+    amounts::PositiveMinorUnits,
     companies::{Company, CompanySlug},
     connection::ReadConn,
     holds::{
         StaleHoldAge,
         matching::{StaleHold, stale_holds},
     },
+    ids::{EntryId, TransactionId},
     statement::{UnreconciledMonth, unreconciled_months},
 };
 use crate::error::CliError;
-use crate::output::amounts::OptionalMoneyField;
+use crate::output::amounts::{MoneyField, OptionalMoneyField};
 
 use super::{add, sub};
 
@@ -93,6 +95,11 @@ enum Details {
     },
     Entries {
         entry_count: usize,
+    },
+    Suspense {
+        entry_count: usize,
+        entries: Vec<SuspenseEntry>,
+        entries_truncated: bool,
     },
     Schedules {
         from: NaiveDate,
@@ -180,41 +187,77 @@ fn stale(context: &AttentionContext<'_>) -> Result<AttentionItem, CliError> {
     Ok(item)
 }
 
-fn uncategorized(context: &AttentionContext<'_>) -> Result<AttentionItem, CliError> {
-    let mut statement = context.conn.prepare(
-        "SELECT t.id, e.account_code, SUM(CASE WHEN e.direction = 'debit' THEN e.amount ELSE -e.amount END)
-         FROM posted_transactions t JOIN entries e ON e.transaction_id = t.id AND e.company_slug = t.company_slug
-         JOIN accounts a ON a.code = e.account_code AND a.company_slug = e.company_slug
-         WHERE t.company_slug = ?1 AND t.currency = ?2 AND t.date <= ?3
-           AND (lower(a.name) LIKE '%uncategorized%' OR lower(a.name) LIKE '%suspense%')
-         GROUP BY t.id, e.account_code ORDER BY t.id, e.account_code",
-    )?;
-    let rows = statement.query_map(
-        params![context.company, context.currency.code(), context.as_of],
-        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(2)?)),
-    )?;
-    let mut transactions = BTreeSet::new();
-    let mut total = 0;
-    for row in rows {
-        let (id, amount) = row?;
-        if amount != 0 {
-            transactions.insert(id);
-            total = add(total, absolute(amount)?)?;
-        }
-    }
-    Ok(AttentionItem::available(
-        "uncategorized",
-        transactions.len(),
-        super::money(total, context.currency),
-        "activity-on-named-uncategorized-or-suspense-accounts",
-        "Counts transactions touching accounts named Uncategorized or Suspense, including historical corrections. This is activity to review, not a guaranteed count of unresolved transactions.",
-    ))
+#[derive(Serialize)]
+struct SuspenseEntry {
+    transaction_id: TransactionId,
+    entry_id: EntryId,
+    account: String,
+    date: NaiveDate,
+    description: String,
+    reference: Option<String>,
+    direction: DebitOrCredit,
+    #[serde(flatten)]
+    amount: MoneyField,
 }
 
-fn absolute(amount: i64) -> Result<i64, CliError> {
-    amount.checked_abs().ok_or_else(|| {
-        CliError::Validation("summary amount exceeds the supported minor-unit range".into())
-    })
+fn uncategorized(context: &AttentionContext<'_>) -> Result<AttentionItem, CliError> {
+    const DETAIL_LIMIT: usize = 50;
+    let mut sql = String::from(
+        "SELECT t.id, e.id, e.account_code, t.date, t.description, t.reference, e.direction, e.amount
+         FROM posted_transactions t
+         JOIN entries e ON e.transaction_id = t.id AND e.company_slug = t.company_slug
+         JOIN accounts a ON a.code = e.account_code AND a.company_slug = e.company_slug
+         WHERE t.company_slug = ?1 AND t.currency = ?2 AND t.date <= ?3
+           AND (lower(a.name) LIKE '%uncategorized%' OR lower(a.name) LIKE '%suspense%')",
+    );
+    db::recategorized::exclude_resolved_as_of(&mut sql, context.conn);
+    sql.push_str(" ORDER BY t.id, e.id");
+    let mut statement = context.conn.prepare(&sql)?;
+    let mut rows = statement.query(params![
+        context.company,
+        context.currency.code(),
+        context.as_of
+    ])?;
+    let mut previous = None;
+    let mut transaction_count = 0;
+    let mut entry_count = 0;
+    let mut total = 0;
+    let mut entries = Vec::new();
+    while let Some(row) = rows.next()? {
+        let transaction_id = row.get(0)?;
+        let amount: PositiveMinorUnits = row.get(7)?;
+        if previous != Some(transaction_id) {
+            transaction_count += 1;
+            previous = Some(transaction_id);
+        }
+        entry_count += 1;
+        total = add(total, amount.minor_units())?;
+        if entries.len() < DETAIL_LIMIT {
+            entries.push(SuspenseEntry {
+                transaction_id,
+                entry_id: row.get(1)?,
+                account: row.get(2)?,
+                date: db::calendar_date::read(row, 3)?,
+                description: row.get(4)?,
+                reference: row.get(5)?,
+                direction: row.get(6)?,
+                amount: MoneyField::from_minor("amount", amount, context.currency),
+            });
+        }
+    }
+    let mut item = AttentionItem::available(
+        "uncategorized",
+        transaction_count,
+        super::money(total, context.currency),
+        "outstanding-lines-on-named-uncategorized-or-suspense-accounts",
+        "These posted lines remain on accounts named Uncategorized or Suspense on the report date. Review the listed entries to decide how to categorize them.",
+    );
+    item.details = Some(Details::Suspense {
+        entry_count,
+        entries,
+        entries_truncated: entry_count > DETAIL_LIMIT,
+    });
+    Ok(item)
 }
 
 fn unreconciled(context: &AttentionContext<'_>) -> Result<AttentionItem, CliError> {
@@ -892,7 +935,7 @@ mod tests {
         assert_eq!(facts["uncategorized"]["total"], 300);
         assert_eq!(
             facts["uncategorized"]["basis"],
-            "activity-on-named-uncategorized-or-suspense-accounts"
+            "outstanding-lines-on-named-uncategorized-or-suspense-accounts"
         );
         Ok(())
     }

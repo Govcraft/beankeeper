@@ -179,9 +179,15 @@ impl From<inputs::TxnSettleHold> for TxnRequest {
     }
 }
 
-impl From<inputs::TxnShow> for TxnRequest {
-    fn from(input: inputs::TxnShow) -> Self {
-        Self::Show(input.company.into_inner(), input.id)
+impl TryFrom<inputs::TxnShow> for TxnRequest {
+    type Error = CliError;
+
+    fn try_from(input: inputs::TxnShow) -> Result<Self, Self::Error> {
+        Self::show(
+            input.company.into_inner(),
+            input.id,
+            input.reference.map(Text::into_inner),
+        )
     }
 }
 

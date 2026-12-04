@@ -102,7 +102,7 @@ impl DateWindow<'_> {
 }
 
 /// An `EXISTS` test that holds when the transaction in `transaction_id` is the
-/// correction of an active move and its original matches `predicate`.
+/// correction of an active move and an ancestor transaction matches `predicate`.
 ///
 /// The predicate refers to the original transaction as `original`. The caller
 /// binds the company slug as `?1` and any placeholders the predicate uses.
@@ -112,9 +112,16 @@ pub(super) fn correction_of_original_matching(
     predicate: &str,
 ) -> String {
     format!(
-        "EXISTS (SELECT 1 FROM ({}) moved
-                 JOIN transactions original ON original.id = moved.original_id
-                 WHERE moved.correction_id = {transaction_id} AND ({predicate}))",
+        "EXISTS (
+             WITH RECURSIVE moves AS NOT MATERIALIZED ({}),
+             ancestors(id) AS (
+                 SELECT original_id FROM moves WHERE correction_id = {transaction_id}
+                 UNION
+                 SELECT moves.original_id FROM moves JOIN ancestors ON moves.correction_id = ancestors.id
+             )
+             SELECT 1 FROM ancestors JOIN transactions original ON original.id = ancestors.id
+             WHERE original.company_slug = ?1 AND ({predicate})
+         )",
         active_moves(reader)
     )
 }
@@ -126,6 +133,15 @@ pub(super) fn correction_of_original_matching(
 /// receipt's movement JSON. The caller binds the company slug as `?1`.
 fn active_moves(reader: ReadConn<'_>) -> String {
     format!(
+        "SELECT moves.* FROM ({}) moves WHERE CAST(moves.correction_id AS TEXT) NOT IN (
+            SELECT original_id FROM posting_reversals WHERE company_slug = ?1
+        )",
+        recorded_moves(reader)
+    )
+}
+
+fn recorded_moves(reader: ReadConn<'_>) -> String {
+    format!(
         "SELECT CAST(json_extract(event.after, '$.movement.entry_id') AS INTEGER) AS entry_id,
                 CAST(event.entity_id AS INTEGER) AS original_id,
                 event.related_posting AS correction_id,
@@ -136,10 +152,7 @@ fn active_moves(reader: ReadConn<'_>) -> String {
                 json_extract(event.after, '$.movement') AS movement
          FROM {audit} event
          WHERE event.company_slug = ?1 AND event.entity = 'transaction'
-           AND event.action = 'recategorize' AND event.related_posting IS NOT NULL
-           AND CAST(event.related_posting AS TEXT) NOT IN (
-               SELECT original_id FROM posting_reversals WHERE company_slug = ?1
-           )",
+           AND event.action = 'recategorize' AND event.related_posting IS NOT NULL",
         audit = reader.bookkeeping_audit()
     )
 }
@@ -153,7 +166,10 @@ fn active_moves(reader: ReadConn<'_>) -> String {
 /// stay out of the pair. Columns: `entry_id` and `pair`. The caller binds the
 /// company slug as `?1`.
 fn move_pair_lines(reader: ReadConn<'_>, window: DateWindow<'_>) -> String {
-    let moves = active_moves(reader);
+    pair_lines(&active_moves(reader), window)
+}
+
+fn pair_lines(moves: &str, window: DateWindow<'_>) -> String {
     let moves = format!(
         "({moves}) moved
          JOIN transactions original ON original.id = moved.original_id
@@ -175,6 +191,40 @@ fn move_pair_lines(reader: ReadConn<'_>, window: DateWindow<'_>) -> String {
          )
          WHERE 1 {inside}"
     )
+}
+
+/// Exclude recategorization and reversal pairs that had both posted by ?3.
+pub(crate) fn exclude_resolved_as_of(sql: &mut String, reader: ReadConn<'_>) {
+    let at = "?3";
+    let effective = format!(
+        "SELECT moves.* FROM ({}) moves
+         WHERE NOT EXISTS (
+             SELECT 1 FROM posting_reversals r
+             JOIN transactions undo ON undo.id = r.reversal_id
+             WHERE r.company_slug = ?1 AND r.original_id = CAST(moves.correction_id AS TEXT)
+               AND undo.date <= {at}
+         )",
+        recorded_moves(reader)
+    );
+    let pairs = pair_lines(
+        &effective,
+        DateWindow {
+            from: None,
+            to: Some(at),
+        },
+    );
+    let _ = write!(
+        sql,
+        " AND e.id NOT IN (SELECT entry_id FROM ({pairs}))
+          AND t.id NOT IN (
+             SELECT CAST(r.original_id AS INTEGER) FROM posting_reversals r
+             JOIN transactions undo ON undo.id = r.reversal_id
+             WHERE r.company_slug = ?1 AND undo.date <= {at}
+             UNION ALL
+             SELECT r.reversal_id FROM posting_reversals r
+             WHERE r.company_slug = ?1 AND r.reversal_id IS NOT NULL
+          )",
+    );
 }
 
 /// Entry IDs superseded by an active move, whatever their dates: each moved

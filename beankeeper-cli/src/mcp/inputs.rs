@@ -319,7 +319,7 @@ pub(crate) struct TxnList {
     pub amount_lt: Option<Amount>,
     /// Only match entries with exactly this amount, as a decimal in major units, such as 125.50. Omit for no exact-amount filter.
     pub amount_eq: Option<Amount>,
-    /// ISO 4217 currency of the amount filters. Required with an amount filter when the company uses several currencies.
+    /// Only list postings in this ISO 4217 currency. With amount filters, defaults to the book's functional currency or its sole posting currency. Specify the currency for foreign postings.
     #[serde(default, deserialize_with = "deserialize_optional_currency")]
     #[schemars(with = "Option<Text<Currency>>")]
     pub currency: Option<Currency>,
@@ -696,10 +696,16 @@ pub(crate) struct TxnMetaUnset {
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(extend("oneOf" = [
+    {"type":"object","required":["id"],"properties":{"id":{"type":"integer"}}},
+    {"type":"object","required":["reference"],"properties":{"reference":{"type":"string"}}}
+]))]
 pub(crate) struct TxnShow {
     pub company: Company,
-    /// ID of the transaction to show, as returned by `txn_post` or listed by `txn_list`.
-    pub id: TransactionId,
+    /// ID of the transaction to show, as returned by `txn_post` or listed by `txn_list`. Provide exactly one of id or reference.
+    pub id: Option<TransactionId>,
+    /// Exact reference within the selected company. Provide exactly one of id or reference.
+    pub reference: Option<Reference>,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]

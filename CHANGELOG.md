@@ -6,6 +6,10 @@ releases use `beankeeper-cli-vX.Y.Z`; library releases have independent versions
 
 ## [Unreleased]
 
+- Look up a transaction by exact company-scoped reference in `txn show` and MCP `txn_show`. The MCP contract now accepts either `id` or `reference`.
+- Entry-filtered transaction lists identify the posting lines that match all filters. Reference, description and metadata searches follow recategorizations through multiple steps.
+- Financial summaries identify unresolved suspense and uncategorized entries as of the report date, with entry IDs, directions, amounts and references.
+
 - Added a compatibility test that flags changes to MCP tool names, input schemas, and named error codes before they reach agents.
 - Period closes record verified balance certificates, report what changed after reopening, and reject future cutoffs.
 - New named error code `FUTURE_PERIOD_CUTOFF` for a close dated after today; the MCP contract snapshot (`docs/mcp/tools.v1.json`) lists it. No existing tool name or input schema changed.

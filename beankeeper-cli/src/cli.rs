@@ -2049,8 +2049,12 @@ EXAMPLES:\n  \
     $ bk --company acme --json txn show 42\
 ")]
     Show {
-        /// Transaction ID.
-        id: TransactionId,
+        /// Transaction ID. Omit when using --reference.
+        #[arg(required_unless_present = "reference", conflicts_with = "reference")]
+        id: Option<TransactionId>,
+        /// Exact reference within the selected company.
+        #[arg(long)]
+        reference: Option<String>,
     },
 
     /// Link two transactions in the same book and return an undo receipt.
@@ -2267,7 +2271,7 @@ pub struct TxnListArgs {
     #[arg(long)]
     pub amount_eq: Option<String>,
 
-    /// Filter by currency code. Required for amount filters when the company has multiple currencies.
+    /// Filter by currency code. Amount filters default to the book's functional or sole posting currency. Specify the currency for foreign postings.
     #[arg(long)]
     pub currency: Option<Currency>,
 

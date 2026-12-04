@@ -1,5 +1,7 @@
 //! Typed transaction operations accepted by the ledger.
 
+use std::collections::HashMap;
+
 use beankeeper::types::{AccountCode, Currency, DebitOrCredit, Money};
 use chrono::NaiveDate;
 
@@ -81,6 +83,8 @@ pub enum TxnRequest {
     List(CompanySlug, ListRequest),
     /// Read one transaction with entries, clearings and attachments.
     Show(CompanySlug, TransactionId),
+    /// Read the transaction posted with this exact company-scoped reference.
+    ShowByReference(CompanySlug, TransactionReference),
     /// Relate two transactions in the same book.
     Link(CompanySlug, LinkSpec),
     /// Set or remove transaction annotations.
@@ -92,6 +96,20 @@ pub enum TxnRequest {
 }
 
 impl TxnRequest {
+    pub(super) fn show(
+        company: CompanySlug,
+        id: Option<TransactionId>,
+        reference: Option<TransactionReference>,
+    ) -> Result<Self, CliError> {
+        match (id, reference) {
+            (Some(id), None) => Ok(Self::Show(company, id)),
+            (None, Some(reference)) => Ok(Self::ShowByReference(company, reference)),
+            _ => Err(CliError::Validation(
+                "provide exactly one of id or reference".into(),
+            )),
+        }
+    }
+
     /// Identify the operation used for authorization and response metadata.
     #[must_use]
     pub fn operation(&self) -> Operation {
@@ -106,7 +124,7 @@ impl TxnRequest {
             Self::Bulk(_, request) => request.operation(),
             Self::SettleHold(..) => Operation::TxnSettleHold,
             Self::List(..) => Operation::TxnList,
-            Self::Show(..) => Operation::TxnShow,
+            Self::Show(..) | Self::ShowByReference(..) => Operation::TxnShow,
             Self::Link(..) => Operation::TxnLink,
             Self::Meta(_, request) => request.operation(),
             Self::Clear(..) => Operation::TxnClear,
@@ -127,6 +145,7 @@ impl TxnRequest {
             | Self::SettleHold(company, _)
             | Self::List(company, _)
             | Self::Show(company, _)
+            | Self::ShowByReference(company, _)
             | Self::Link(company, _)
             | Self::Meta(company, _)
             | Self::Clear(company, _) => Some(company),
@@ -207,7 +226,19 @@ impl TxnRequest {
                 })?)
             }
             Self::List(company, request) => request.execute(db, &company)?,
-            Self::Show(company, id) => show_transaction(db, company, id)?,
+            Self::Show(company, id) => show_transaction(db, company, |_, _| Ok(id))?,
+            Self::ShowByReference(company, reference) => {
+                show_transaction(db, company, |reader, scope| {
+                    transactions::find_reference(reader, scope.slug(), reference.as_str())?
+                        .ok_or_else(|| {
+                            CliError::NotFound(format!(
+                                "transaction reference '{}' not found in company '{}'",
+                                reference.as_str(),
+                                scope.slug()
+                            ))
+                        })
+                })?
+            }
             Self::Link(company, spec) => {
                 TxnData::Linked(Granted::<Post>::with_db(db, actor, |grant| {
                     txn_links::create(grant, company, spec)
@@ -247,9 +278,17 @@ impl TxnRequest {
     }
 }
 
-fn show_transaction(db: &Db, company: CompanySlug, id: TransactionId) -> Result<TxnData, CliError> {
+fn show_transaction(
+    db: &Db,
+    company: CompanySlug,
+    select: impl FnOnce(
+        crate::db::connection::ReadConn<'_>,
+        &Company<'_>,
+    ) -> Result<TransactionId, CliError>,
+) -> Result<TxnData, CliError> {
     db.read_snapshot(|reader| {
         let scope = Company::bind(reader, company)?;
+        let id = select(reader, &scope)?;
         let (row, entries) = transactions::get_transaction(&scope, id)?;
         let attachments = attachments::list_attachments(&scope, id)?;
         let links = txn_links::for_transaction(&scope, id, ReversalVisibility::Include)?;
@@ -301,7 +340,11 @@ impl TryFrom<(Option<&CompanySlug>, &TxnCommand)> for TxnRequest {
             TxnCommand::Bulk(command) => Ok(Self::Bulk(company, command.try_into()?)),
             TxnCommand::SettleHold(args) => Ok(Self::SettleHold(company, args.try_into()?)),
             TxnCommand::List(args) => Ok(Self::List(company, args.try_into()?)),
-            TxnCommand::Show { id } => Ok(Self::Show(company, *id)),
+            TxnCommand::Show { id, reference } => Self::show(
+                company,
+                *id,
+                reference.as_deref().map(str::parse).transpose()?,
+            ),
             TxnCommand::Link {
                 source_id,
                 target_id,
@@ -495,7 +538,15 @@ impl ListRequest {
             if self.count {
                 return transactions::count_transactions(&scope, &params).map(TxnData::Count);
             }
-            let rows = transactions::list_transactions(&scope, &params)?;
+            let page = transactions::list_with_matches(&scope, &params)?;
+            let mut rows = Vec::with_capacity(page.len());
+            let mut matching_entry_ids = HashMap::new();
+            for (row, matching) in page {
+                if !matching.is_empty() {
+                    matching_entry_ids.insert(row.id, matching);
+                }
+                rows.push(row);
+            }
             let total = transactions::count_transactions(&scope, &params)?;
             let entries = rows
                 .iter()
@@ -519,6 +570,7 @@ impl ListRequest {
                 entries,
                 links,
                 recategorizes,
+                matching_entry_ids,
                 pagination,
             }))
         })
