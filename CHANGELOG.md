@@ -7,6 +7,7 @@ releases use `beankeeper-cli-vX.Y.Z`; library releases have independent versions
 ## [Unreleased]
 
 - Added a compatibility test that flags changes to MCP tool names, input schemas, and named error codes before they reach agents.
+- Period closes record verified balance certificates, report what changed after reopening, and reject future cutoffs.
 
 ## [0.45.1] - 2026-11-30
 
