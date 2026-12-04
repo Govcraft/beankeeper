@@ -227,6 +227,12 @@ amount and account codes, offer the optional `desktop_path`, and offer
 one-step undo with `audit_undo` and the returned `receipt_id`. For exact
 retries, reuse `posting_reference` and set `on_conflict` to `skip`.
 
+To change an earlier recategorization, target its correction posting and
+choose the live destination line you want to move again. Use `txn_list`
+with its current account to find the posting and `txn_show` for the entry
+ID if it has several lines. The follow-up move has its own receipt. Undo
+the latest move first to put the line back in its previous account.
+
 When one bank line combines several things, such as a processor payout that
 nets sales, fees, and chargebacks, split it in the same call: pass `split`
 lines (`account`, decimal `amount`, optional `tax_category` and `memo`)

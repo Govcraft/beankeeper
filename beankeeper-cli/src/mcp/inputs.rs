@@ -389,9 +389,9 @@ pub(crate) struct TxnRecategorize {
     pub split: Vec<RecategorizeSplitLine>,
     /// Code of the account the selected line is on now. If the transaction has more than one line on it, also give `entry_id`.
     pub from_account: Option<Account>,
-    /// ID of the original entry to move, as shown by `txn_show`. Needed when `from_account` alone does not pick one line.
+    /// ID of the source entry to move, as shown by `txn_show`. For an earlier recategorization, select a live destination entry. Needed when `from_account` alone does not pick one line.
     pub entry_id: Option<EntryId>,
-    /// Posting date of the correction as YYYY-MM-DD, on or after the original transaction date. Defaults to the original date.
+    /// Posting date of the correction as YYYY-MM-DD, on or after the source transaction date. Defaults to the source date.
     pub date: Option<Date>,
     /// Tax category for the `to_account` line. Defaults to the source line's category.
     pub tax_category: Option<String>,

@@ -1143,8 +1143,14 @@ whose account is neither an asset nor a liability. Specify `--entry-id`
 to distinguish multiple lines on the same account. The posting reverses the
 selected line's amount on its source account and applies the same amount on
 the destination. Use `--tax-category` to override the destination tax
-category. The date defaults to the original transaction date. To correct a
+category. The date defaults to the source transaction date. To correct a
 line again after an undo, choose an open date on or after that undo.
+
+To move a line again while the first correction stands, pass that correction's
+transaction ID or reference. Select the destination line that still holds the
+amount. The correction's offset line stays paired with the source. The new
+move has its own receipt, and undoing it restores the previous destination.
+To undo the first move too, undo its follow-up moves first.
 
 To divide one line across several accounts, repeat
 `--split ACCOUNT:AMOUNT[:MEMO]` instead of `--to-account`, and set tax
@@ -1183,9 +1189,10 @@ the source account, they hide the original while the move stands, along with
 the adjustment's offsetting line; filtered by the destination, they show the
 adjustment. Use `--include-recategorized` or MCP `"include_recategorized": true`
 to list every stored line. `txn show` on the original lists each active move
-in `recategorized` with `entry_id`, `from_account`, `to_accounts` (every
-destination account, including the source account when a split keeps part
-of the line there), `split`, `correction_id`, `receipt_id` and `date`. After undo, lists hide the
+in `recategorized` with `entry_id`, `from_account`, `to_accounts` (the move's
+immediate destinations, including the source account when a split keeps part
+of the line there), `split`, `correction_id`, `receipt_id` and `date`. Inspect
+the correction for any follow-up moves. After undo, lists hide the
 adjustment and its mirror by default and show the original under its source
 account again. Use `--include-reversed` or MCP `"include_reversed": true` to
 see the undone pair.

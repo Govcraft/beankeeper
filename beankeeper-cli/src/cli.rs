@@ -2391,7 +2391,7 @@ pub struct TxnRecategorizeArgs {
     /// Source transaction ID. Supply exactly one of --id or --reference.
     #[arg(long)]
     pub id: Option<TransactionId>,
-    /// Reference of the original transaction.
+    /// Reference of the source transaction, including an earlier recategorization.
     #[arg(long)]
     pub reference: Option<crate::commands::reference::TransactionReference>,
     /// Account to receive the selected line. Supply exactly one of --to-account or --split.
@@ -2417,7 +2417,7 @@ pub struct TxnRecategorizeArgs {
     /// Source account. If it occurs more than once, supply --entry-id too.
     #[arg(long)]
     pub from_account: Option<AccountCode>,
-    /// ID of the original entry to move.
+    /// ID of the source entry to move. For an earlier recategorization, select a destination line.
     #[arg(long)]
     pub entry_id: Option<EntryId>,
     /// Posting date (YYYY-MM-DD). Defaults to the source transaction date.

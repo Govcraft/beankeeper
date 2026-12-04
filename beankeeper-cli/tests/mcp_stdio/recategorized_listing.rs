@@ -260,6 +260,89 @@ fn undo_then_move_again(books: &mut Books, before: &Value, moves: [&Value; 3]) -
 }
 
 #[test]
+fn follow_up_recategorization_moves_only_the_destination_and_undoes_in_order() -> TestResult {
+    let mut books = Books::new()?;
+    let [a, b, c] = books.sales;
+    let first = recategorize(&mut books.agent, &json!({"id":a,"to_account":"4100"}))?;
+    let first_id = id(&first["id"])?;
+    let earlier = show(&mut books.agent, first_id)?;
+    let offset = earlier[0]["entries"]
+        .as_array()
+        .ok_or("missing correction entries")?
+        .iter()
+        .find(|entry| entry["account_code"] == "4000")
+        .ok_or("missing offset entry")?;
+    let blocked = payload(&books.agent.call(
+        "txn_recategorize",
+        &json!({"company":"acme","id":first_id,"entry_id":offset["id"],"to_account":"4200"}),
+    )?)?;
+    assert_eq!(blocked["code"], "RECATEGORIZE_BLOCKED");
+    assert!(
+        blocked["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("offset"))
+    );
+
+    let later = books.cli(&[
+        "txn",
+        "recategorize",
+        "--id",
+        &first_id.to_string(),
+        "--to-account",
+        "4200",
+        "--date",
+        "2026-03-02",
+        "--posting-reference",
+        "follow-up",
+    ])?;
+    let later_id = id(&later["id"])?;
+    assert_eq!(later["original_id"], first_id);
+    assert_eq!(later["from_account"], "4100");
+    assert_eq!(later["amount"], first["amount"]);
+
+    let agent = &mut books.agent;
+    let retried = recategorize(
+        agent,
+        &json!({
+            "id":first_id,"to_account":"4200","date":"2026-03-02",
+            "posting_reference":"follow-up","on_conflict":"skip"
+        }),
+    )?;
+    assert_eq!(retried["id"], later_id);
+    assert_eq!(retried["skipped"], true);
+    assert_account(agent, &json!({"account":"4000"}), &[b, c])?;
+    assert_account(agent, &json!({"account":"4100"}), &[])?;
+    assert_account(agent, &json!({"account":"4200"}), &[later_id])?;
+    assert_account(
+        agent,
+        &json!({"account":"4100","to":"2026-03-01"}),
+        &[first_id],
+    )?;
+    assert_net_activity(agent, "4100", (0, 0))?;
+    assert_net_activity(agent, "4200", (0, 1250))?;
+    assert_eq!(show(agent, first_id)?[0]["entries"], earlier[0]["entries"]);
+
+    let undo_first = json!({"company":"acme","receipt":first["receipt_id"]});
+    let blocked = payload(&agent.call("audit_undo", &undo_first)?)?;
+    assert!(
+        blocked["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("active recategorization"))
+    );
+    agent.success(
+        "audit_undo",
+        &json!({"company":"acme","receipt":later["receipt_id"]}),
+    )?;
+    assert_account(agent, &json!({"account":"4200"}), &[])?;
+    assert_account(agent, &json!({"account":"4100"}), &[first_id])?;
+    agent.success("audit_undo", &undo_first)?;
+    assert_account(agent, &json!({"account":"4100"}), &[])?;
+    assert_account(agent, &json!({"account":"4000"}), &[a, b, c])?;
+    agent.success("verify", &json!({}))?;
+    Ok(())
+}
+
+#[test]
 fn net_activity_keeps_moves_that_cross_the_report_window() -> TestResult {
     let fixture = Fixture::new(true)?;
     let credential = fixture.issue("window", "ledger/read,ledger/post", &[])?;
