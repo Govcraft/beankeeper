@@ -128,6 +128,50 @@ fn cli_import(
 }
 
 #[test]
+fn setup_statement_routes_leading_account_tags_and_refuses_unknown_codes() -> TestResult {
+    let books = Books::new()?;
+    let token = books.bookkeeper()?;
+    let mut agent = identity_client(&books.path, &books.passfile, Some(&token), false)?;
+    let invalid = JANUARY.replace("Coffee", "[8999] Coffee");
+    let error = payload(&agent.call(
+        "ledger_setup_statement_import",
+        &request("january", &content(&invalid)),
+    )?)?;
+    assert_eq!(error["code"], "VALIDATION");
+    let error = error.to_string();
+    assert!(
+        error.contains("jan-coffee") && error.contains("[8999]"),
+        "{error}"
+    );
+    assert_eq!(
+        agent.success("txn_list", &json!({"company":"acme"}))?,
+        json!([])
+    );
+
+    agent.success(
+        "account_create",
+        &json!({
+            "company":"acme", "code":"5000", "name":"Coffee", "account_type":"expense"
+        }),
+    )?;
+    let valid = JANUARY.replace("Coffee", "[5000] Coffee");
+    let input = request("january", &content(&valid));
+    let result = agent.success("ledger_setup_statement_import", &input)?;
+    assert_eq!(result["created"].as_array().map(Vec::len), Some(2));
+    books.save("tagged.csv", &valid)?;
+    assert_eq!(
+        agent.success(
+            "ledger_setup_statement_import",
+            &request("january", &file("tagged.csv"))
+        )?,
+        result,
+    );
+    let rows = agent.success("txn_list", &json!({"company":"acme", "account":"5000"}))?;
+    assert!(rows.to_string().contains("[5000] Coffee"), "{rows}");
+    Ok(())
+}
+
+#[test]
 fn file_imports_match_inline_content_and_retry_exactly_by_reference() -> TestResult {
     let books = Books::new()?;
     let token = books.bookkeeper()?;

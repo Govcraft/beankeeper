@@ -394,7 +394,7 @@ pub(super) fn refuse_statement_account(
     Ok(())
 }
 
-/// Which way money moved on a transaction, read from its statement-side line.
+/// Source account and flow from the transaction's unambiguous statement side.
 ///
 /// The statement side is the one other line on an asset or liability
 /// account. With none, or more than one, the direction is unknown and a
@@ -404,25 +404,27 @@ pub(super) fn refuse_statement_account(
 ///
 /// # Errors
 /// Returns storage errors.
-pub(super) fn statement_flow(
+pub(super) fn statement_side(
     company: &Company<'_>,
     transaction: TransactionId,
     (entry, side): (EntryId, DebitOrCredit),
-) -> Result<Option<Flow>, CliError> {
+) -> Result<Option<(Flow, String)>, CliError> {
     let reader = company.read();
     let mut statement = reader.prepare(
-        "SELECT e.direction FROM entries e JOIN accounts a
+        "SELECT e.direction, e.account_code FROM entries e JOIN accounts a
            ON a.company_slug = e.company_slug AND a.code = e.account_code
          WHERE e.company_slug = ?1 AND e.transaction_id = ?2 AND e.id <> ?3
            AND a.type IN ('asset', 'liability')",
     )?;
     let sides = statement
         .query_map(params![company.slug(), transaction, entry], |row| {
-            row.get::<_, DebitOrCredit>(0)
+            Ok((row.get::<_, DebitOrCredit>(0)?, row.get::<_, String>(1)?))
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(match sides.as_slice() {
-        [only] if *only != side => Some(Flow::of_bank(*only)),
+    Ok(match <[_; 1]>::try_from(sides) {
+        Ok([(direction, account)]) if direction != side => {
+            Some((Flow::of_bank(direction), account))
+        }
         _ => None,
     })
 }

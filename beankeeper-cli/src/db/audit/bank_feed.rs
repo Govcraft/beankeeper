@@ -471,6 +471,7 @@ fn post_feed_item(
         date: item.date,
         currency: feed.currency,
         bank: &feed.account,
+        tagged_account: None,
         direction: bank_feed::direction(item.amount),
         amount: item.amount_minor.abs().try_into()?,
         metadata: Some(&metadata),

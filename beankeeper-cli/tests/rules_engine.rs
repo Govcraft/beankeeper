@@ -380,6 +380,164 @@ fn csv_references_survive_rule_changes_and_dry_runs_do_not_mutate() -> TestResul
 }
 
 #[test]
+fn leading_account_tags_choose_the_contra_account_and_reject_bad_rows() -> TestResult {
+    let ledger = Ledger::new()?;
+    ledger.create("deposit", "4000", "5")?;
+    let header = "date,description,amount,reference\n";
+    let rows = "2026-03-15,[5000] Deposit,-12.34,tagged\n2026-03-16,Deposit [5000],20,embedded\n";
+    let csv = format!("{header}{rows}");
+    let preview = ["--account", "1000", "--suspense", "9000", "--dry-run"];
+    let dry = data(&ledger.import("acme", "bank.csv", &csv, &preview)?)?;
+    assert_eq!(dry["imported"], 2);
+    assert_eq!(dry["transactions"][0]["contra_account"], "5000");
+    assert_eq!(dry["transactions"][1]["contra_account"], "4000");
+    assert_eq!(ledger.count("transactions")?, 0);
+
+    for (description, message) in [
+        ("[8888] Deposit", "missing in this book"),
+        ("[1000] Deposit", "source bank account"),
+        ("[5000] [4000] Deposit", "second account tag"),
+    ] {
+        let invalid = format!("{csv}2026-03-17,{description},1,invalid\n");
+        for flags in [BANK, &preview[..]] {
+            let output = ledger.import("acme", "bank.csv", &invalid, flags)?;
+            assert_eq!(output.status.code(), Some(3));
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                error.contains("transaction 3") && error.contains(message),
+                "{error}"
+            );
+            assert_eq!(ledger.count("transactions")?, 0);
+        }
+    }
+
+    let posted = data(&ledger.import("acme", "bank.csv", &csv, BANK)?)?;
+    assert_eq!(posted["transactions"][0]["contra_account"], "5000");
+    assert_eq!(posted["transactions"][1]["contra_account"], "4000");
+    assert_eq!(
+        data(&ledger.import("acme", "bank.csv", &csv, BANK)?)?["skipped"],
+        2
+    );
+    Ok(())
+}
+
+#[test]
+fn statement_tag_cannot_silently_change_a_matching_holds_contra_account() -> TestResult {
+    let ledger = Ledger::new()?;
+    data(
+        &ledger
+            .command("acme")?
+            .args([
+                "txn",
+                "post",
+                "--description",
+                "[4000] Card payment",
+                "--debit",
+                "5000:10",
+                "--credit",
+                "1000:10",
+                "--status",
+                "pending",
+                "--date",
+                "2026-03-14",
+            ])
+            .output()?,
+    )?;
+    let csv = "date,description,amount,reference\n2026-03-15,[4000] Card payment,-10,settlement\n";
+    let output = ledger.import("acme", "bank.csv", csv, BANK)?;
+    assert_eq!(output.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("uses another contra account"));
+    assert_eq!(ledger.count("transactions")?, 1);
+    Ok(())
+}
+
+#[test]
+fn csv_rules_combine_description_regex_source_account_and_exact_amount() -> TestResult {
+    let ledger = Ledger::new()?;
+    let scoped = data(
+        &ledger
+            .command("acme")?
+            .args([
+                "rule",
+                "create",
+                "--description-regex",
+                r"^stripe[ -]deposit",
+                "--bank-account",
+                "1000",
+                "--amount-eq",
+                "291.00",
+                "--currency",
+                "USD",
+                "--account",
+                "4000",
+            ])
+            .output()?,
+    )?;
+    assert_eq!(scoped[0]["bank_account"], "1000");
+    assert_eq!(scoped[0]["description_regex"], "^stripe[ -]deposit");
+    let source_only = data(
+        &ledger
+            .command("acme")?
+            .args([
+                "rule",
+                "create",
+                "--bank-account",
+                "1000",
+                "--account",
+                "5000",
+                "--priority",
+                "-1",
+            ])
+            .output()?,
+    )?;
+    assert_eq!(source_only[0]["bank_account"], "1000");
+    let delete = ledger
+        .command("acme")?
+        .args(["account", "delete", "1000", "--force"])
+        .output()?;
+    assert_eq!(delete.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&delete.stderr).contains("retained categorization rules"));
+    let csv = "date,description,amount\n2026-03-15,STRIPE-DEPOSIT,291\n2026-03-16,Stripe Deposit,290\n2026-03-17,Stripe Charge,291\n";
+    let result = data(&ledger.import("acme", "bank.csv", csv, BANK)?)?;
+    let transactions = result["transactions"]
+        .as_array()
+        .ok_or("missing imported rows")?;
+    assert_eq!(transactions[0]["entries"][1]["account_code"], "4000");
+    assert_eq!(transactions[1]["entries"][1]["account_code"], "5000");
+    assert_eq!(transactions[2]["entries"][1]["account_code"], "5000");
+    assert_eq!(
+        data(
+            &ledger
+                .command("acme")?
+                .args([
+                    "rule",
+                    "match",
+                    "--description",
+                    "Stripe Deposit",
+                    "--amount",
+                    "291"
+                ])
+                .output()?
+        )?["outcome"],
+        "no_match"
+    );
+    let invalid = ledger
+        .command("acme")?
+        .args([
+            "rule",
+            "create",
+            "--description-regex",
+            "(",
+            "--account",
+            "4000",
+        ])
+        .output()?;
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("description_regex"));
+    Ok(())
+}
+
+#[test]
 fn self_posting_rules_fail_csv_atomically_and_do_not_rewrite_json() -> TestResult {
     let ledger = Ledger::new()?;
     ledger.create("Coffee", "1000", "0")?;
@@ -458,6 +616,38 @@ fn ofx_matches_name_and_memo_applies_tax_defaults_and_preserves_references() -> 
     );
     audit::verify_hash_chain(db.read())?;
     audit::verify_creations(db.read())?;
+    Ok(())
+}
+
+#[test]
+fn ofx_routes_valid_account_tags_and_rejects_invalid_tags_atomically() -> TestResult {
+    let ledger = Ledger::new()?;
+    let valid = ofx().replace("<NAME>STARBUCKS", "<NAME>[5000] STARBUCKS");
+    let invalid = valid.replace("<NAME>Unmatched", "<NAME>[8888] Unmatched");
+    let preview = ["--account", "1000", "--suspense", "9000", "--dry-run"];
+    for flags in [BANK, &preview[..]] {
+        let output = ledger.import("acme", "bank.ofx", &invalid, flags)?;
+        assert_eq!(output.status.code(), Some(3));
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            error.contains("UNKNOWN") && error.contains("account tag [8888]"),
+            "{error}"
+        );
+        assert_eq!(ledger.count("transactions")?, 0);
+    }
+    let dry = data(&ledger.import("acme", "bank.ofx", &valid, &preview)?)?;
+    assert_eq!(dry["imported"], 3);
+    assert_eq!(dry["transactions"][0]["contra_account"], "5000");
+    assert_eq!(ledger.count("transactions")?, 0);
+    let posted = data(&ledger.import("acme", "bank.ofx", &valid, BANK)?)?;
+    assert_eq!(posted["imported"], 3);
+    let db = Db::open_existing(&ledger.path, None)?;
+    let tagged: i64 = db.read().query_row(
+        "SELECT COUNT(*) FROM entries WHERE company_slug = 'acme' AND account_code = '5000'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(tagged, 1);
     Ok(())
 }
 

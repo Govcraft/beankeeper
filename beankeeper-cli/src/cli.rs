@@ -734,7 +734,7 @@ EXAMPLES:\n  \
     Budget(BudgetArgs),
 
     /// Manage automatic bank import categorization.
-    Rule(RuleArgs),
+    Rule(Box<RuleArgs>),
 
     /// Manage customer and vendor records.
     Counterparty(crate::commands::counterparty::CounterpartyArgs),
@@ -1223,6 +1223,9 @@ pub enum RuleCommand {
         /// Candidate transaction's description.
         #[arg(long)]
         description: String,
+        /// Code of the bank or card account of the candidate line, when known.
+        #[arg(long)]
+        bank_account: Option<AccountCode>,
         /// Whether the money arrived (inflow) or left (outflow) the bank account.
         #[arg(long, value_enum)]
         direction: Option<crate::db::rules::Flow>,
@@ -1262,6 +1265,12 @@ pub struct RuleTermsArgs {
     /// Condition: nonempty literal substring to find in the description.
     #[arg(long)]
     pub(crate) contains: Option<DescriptionPattern>,
+    /// Condition: case-insensitive Rust regex to match against the description.
+    #[arg(long)]
+    pub(crate) description_regex: Option<crate::db::rules::DescriptionRegex>,
+    /// Condition: code of the bank or card account the line came from.
+    #[arg(long)]
+    pub(crate) bank_account: Option<AccountCode>,
     /// Condition: money arrived (inflow) or left (outflow) the bank account.
     #[arg(long, value_enum)]
     pub(crate) direction: Option<crate::db::rules::Flow>,

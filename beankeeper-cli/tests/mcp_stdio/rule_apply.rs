@@ -233,6 +233,64 @@ fn richer_rule_terms_and_matches_agree_across_cli_and_mcp() -> TestResult {
 }
 
 #[test]
+fn source_account_and_regex_are_discoverable_and_match_posted_statement_lines() -> TestResult {
+    let fixture = Fixture::new()?;
+    let credential = fixture.bookkeeper()?;
+    let mut agent = fixture.client(&credential)?;
+    let rule = agent.success(
+        "rule_create",
+        &json!({
+            "company":"acme", "bank_account":"1000", "description_regex":"^mcp [Ss]ale$",
+            "account":"4100"
+        }),
+    )?;
+    assert_eq!(rule[0]["bank_account"], "1000");
+    assert_eq!(rule[0]["description_regex"], "^mcp [Ss]ale$");
+    for (account, expected) in [("1000", "match"), ("1010", "no_match")] {
+        let matched = agent.success(
+            "rule_match",
+            &json!({
+                "company":"acme", "bank_account":account, "description":"MCP sale"
+            }),
+        )?;
+        assert_eq!(matched["outcome"], expected);
+    }
+    let missing_source = agent.success(
+        "rule_match",
+        &json!({
+            "company":"acme", "description":"MCP sale"
+        }),
+    )?;
+    assert_eq!(missing_source["outcome"], "no_match");
+    let tools = agent.request("tools/list", &json!({}))?;
+    let rule_input = tools["result"]["tools"]
+        .as_array()
+        .ok_or("missing tools")?
+        .iter()
+        .find(|tool| tool["name"] == "rule_create")
+        .ok_or("missing rule_create")?;
+    assert!(
+        rule_input["inputSchema"]["properties"]
+            .get("bank_account")
+            .is_some()
+    );
+    assert!(
+        rule_input["inputSchema"]["properties"]
+            .get("description_regex")
+            .is_some()
+    );
+    post_sales(&mut agent, "source-test", 1)?;
+    let preview = agent.success(
+        "rule_apply",
+        &json!({
+            "company":"acme", "account":"4000", "dry_run":true
+        }),
+    )?;
+    assert_eq!(preview["matched"], 1);
+    Ok(())
+}
+
+#[test]
 fn rule_apply_previews_applies_retries_and_undoes_as_one_receipt() -> TestResult {
     let fixture = Fixture::new()?;
     let credential = fixture.bookkeeper()?;

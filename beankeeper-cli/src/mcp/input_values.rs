@@ -22,7 +22,7 @@ use crate::db::{
     ActorLabel,
     investments::LotId,
     proposals::ProposalId,
-    rules::{DescriptionPattern, RuleId},
+    rules::{DescriptionPattern, DescriptionRegex, RuleId},
 };
 use crate::{error::CliError, request::CalendarDateArg};
 
@@ -183,6 +183,14 @@ impl TextValue for CompareArg {
             "pattern": "^(previous|year-ago|prior-period|prior-year|[0-9]{4}-[0-9]{2}-[0-9]{2}\\.\\.[0-9]{4}-[0-9]{2}-[0-9]{2})$",
             "description": "A relative period or inclusive YYYY-MM-DD..YYYY-MM-DD range."
         })
+    }
+}
+
+impl TextValue for DescriptionRegex {
+    const NAME: &'static str = "description regex";
+
+    fn schema() -> Schema {
+        json_schema!({"type": "string", "minLength": 1, "maxLength": 512, "description": "Case-insensitive Rust regular expression searched within the transaction description."})
     }
 }
 

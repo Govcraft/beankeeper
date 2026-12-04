@@ -1355,7 +1355,7 @@ CSV example (`--account 1000 --suspense 9000`):
 ```csv
 date,description,amount,reference
 2026-03-15,"Coffee, shop",-12.34,bank-1001
-2026-03-16,Deposit,100.00,bank-1002
+2026-03-16,[4000] Deposit,100.00,bank-1002
 ```
 
 Positive inflows debit the bank and credit suspense; negative amounts reverse
@@ -1363,6 +1363,17 @@ the pair. `--positive-amount outflow` reverses the sign convention. CSV amounts
 are exact major units without currency symbols or thousands separators.
 Descriptions support CSV quoting. Invalid dates, zero amounts, excess
 currency precision, missing accounts, and missing/duplicate headers fail validation.
+
+In CSV, OFX/QFX and setup statement imports, start a description with an
+account code in brackets, such as `[4000] Deposit`, to choose the contra
+account explicitly. The account must be active in this book and differ from
+the source account. An unknown, archived or conflicting tag is reported
+during validation, including in a dry run, and the import is rolled back.
+A tag must agree with any pending hold the statement row settles. For new
+statement postings, JSON includes `contra_account` in previews and results.
+The tag stays in the original description. Numbers in brackets
+elsewhere in a description stay ordinary text. Untagged rows use the
+applicable rule or the suspense account.
 
 JSON input is a bulk journal array, independent of the full-database export:
 
@@ -2221,6 +2232,8 @@ bk --company acme rule list --format csv
 bk --company acme rule match --description 'Starbucks 102' --json
 bk --company acme rule amend "$RULE_ID" --contains Starbucks --account 5100 --priority 10
 bk --company acme rule create --contains 'ACME STORE' --direction inflow --account 4900
+bk --company acme rule create --description-regex '^stripe[ -]payout' \
+  --bank-account 1010 --amount-eq 291.00 --currency USD --account 4900
 bk --company acme rule create --direction outflow --amount-gt 500 --account 1500 --priority 5
 bk --company acme rule apply --account 9000 --from 2026-01-01 --dry-run
 bk --company acme rule delete "$RULE_ID" --force
@@ -2230,6 +2243,14 @@ bk --company acme rule delete "$RULE_ID" --force
   rule with a `rule_...` TypeID. Give at least one condition:
   - `--contains TEXT`: the pattern is trimmed, must be nonempty, and is
     normalized using Unicode lowercase.
+  - `--description-regex PATTERN`: a case-insensitive Rust regular
+    expression searched within the description. Use anchors for an exact
+    start or end. The pattern must be nonblank and at most 512 bytes.
+  - `--bank-account CODE`: match only activity from this source bank or
+    card account. The code must name an active asset or liability account in
+    this book, different from the destination. For existing postings,
+    the source must be the single asset or liability entry on the opposite
+    side of the categorized line.
   - `--direction inflow|outflow`: inflow when money arrived in the bank
     account, outflow when it left.
   - `--amount-eq`, `--amount-gt`, `--amount-lt AMOUNT`: the positive line
@@ -2252,14 +2273,16 @@ bk --company acme rule delete "$RULE_ID" --force
   and `--set-project ID` attributes the categorized line, which must be on an
   income or expense account in the project's currency. The destination
   account must exist in this company. Priority defaults to `0`; negative
-  values are supported. JSON rules add `direction`, `currency`, `amount_eq`,
+  values are supported. JSON rules add `bank_account`, `description_regex`,
+  `direction`, `currency`, `amount_eq`,
   `amount_gt`, `amount_lt` (minor units with `_display` companions),
   `counterparty`, `set_counterparty` and `set_project` only when set.
 - `list`: returns rules in evaluation order, highest priority first, then
   ascending rule ID. JSON `data` is an array of `{id, company_slug, contains,
   account_code, priority}` objects. A rule that cannot fire because its
-  account, counterparty or project is archived adds `inactive`, a list of
-  `{target, id}` with `target` `account`, `set_counterparty` or `set_project`.
+  account, source bank account, counterparty or project is archived adds
+  `inactive`, a list of `{target, id}` with `target` `account`, `bank_account`,
+  `set_counterparty` or `set_project`.
   Table and CSV output has the columns `id`, `contains`, `account_code`,
   `priority`, `conditions` (every condition in plain words, so a rule without
   `contains` still shows what it matches), `actions` and `inactive`. `create`

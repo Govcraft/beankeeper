@@ -1369,13 +1369,15 @@ fn plan_rule_line(
         return Ok(RulePlanned::NotMatched);
     };
     let linked = rule_actions::linked_counterparty(company, line.transaction_id)?;
+    let statement = plan::statement_side(
+        company,
+        line.transaction_id,
+        (entry.entry_id, entry.direction),
+    )?;
     let facts = LineFacts {
         description: &line.description,
-        direction: plan::statement_flow(
-            company,
-            line.transaction_id,
-            (entry.entry_id, entry.direction),
-        )?,
+        direction: statement.as_ref().map(|(flow, _)| *flow),
+        bank_account: statement.as_ref().map(|(_, account)| account.as_str()),
         amount: Some(line.money()),
         counterparty: linked.as_ref(),
     };

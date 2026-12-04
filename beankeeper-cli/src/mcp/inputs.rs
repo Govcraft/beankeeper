@@ -1735,6 +1735,10 @@ pub(crate) struct CompanyScope {
 pub(crate) struct RuleTermsInput {
     /// Condition: text the description must contain, matched literally and ignoring case. Omit for no description condition.
     pub contains: Option<Text<DescriptionPattern>>,
+    /// Condition: case-insensitive Rust regex searched within the description, up to 512 bytes. Omit for no regex condition.
+    pub description_regex: Option<Text<crate::db::rules::DescriptionRegex>>,
+    /// Condition: code of the bank or card account the line came from. Omit to match any source account.
+    pub bank_account: Option<Account>,
     /// Condition: inflow when money arrived in the bank account, outflow when it left. Omit to match both.
     pub direction: Option<crate::db::rules::Flow>,
     /// Condition: exact line amount as a decimal in major units. Omit for no exact-amount condition.
@@ -1763,6 +1767,8 @@ impl From<RuleTermsInput> for crate::commands::rule::RuleSpec {
     fn from(input: RuleTermsInput) -> Self {
         Self {
             contains: input.contains.map(Text::into_inner),
+            description_regex: input.description_regex.map(Text::into_inner),
+            bank_account: input.bank_account.map(Text::into_inner),
             direction: input.direction,
             amounts: [input.amount_gt, input.amount_lt, input.amount_eq]
                 .map(|amount| amount.map(Text::into_inner)),
@@ -1800,6 +1806,8 @@ pub(crate) struct RuleMatch {
     pub company: Company,
     /// Description text of the candidate bank line to test against the rules.
     pub description: String,
+    /// Code of the candidate line's bank or card account. Omit if unknown.
+    pub bank_account: Option<Account>,
     /// Direction of the candidate line: inflow when money arrived in the bank account, outflow when it left. Omit if unknown.
     pub direction: Option<crate::db::rules::Flow>,
     /// Amount of the candidate line as a positive decimal in major units. Omit if unknown.
@@ -1818,6 +1826,7 @@ impl From<RuleMatch> for crate::commands::rule::RuleRequest {
             input.company.into_inner(),
             crate::commands::rule::RuleProbe {
                 description: input.description,
+                bank_account: input.bank_account.map(Text::into_inner),
                 direction: input.direction,
                 amount: input.amount.map(Text::into_inner),
                 currency: input.currency,

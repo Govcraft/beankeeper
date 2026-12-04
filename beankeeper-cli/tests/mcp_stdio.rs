@@ -4520,7 +4520,10 @@ fn statement_rule(local: &mut Client) -> Result<Value, Box<dyn Error>> {
         .clone();
     Ok(local.success(
         "rule_create",
-        &json!({"company":"home","contains":"import","account":"4000","set_counterparty":party}),
+        &json!({
+            "company":"home","description_regex":"^import$","bank_account":"1010",
+            "amount_eq":"12.34","currency":"CAD","account":"4000","set_counterparty":party
+        }),
     )?[0]["id"]
         .clone())
 }

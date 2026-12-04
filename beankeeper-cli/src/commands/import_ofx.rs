@@ -19,6 +19,7 @@ use rust_decimal::prelude::ToPrimitive;
 
 use super::reference::TransactionReference;
 use crate::cli::{Cli, ImportFormat, TxnImportArgs};
+use crate::db::companies::Company;
 use crate::db::connection::{Db, ReadConn};
 use crate::db::holds::matching::{BankLine, HoldMatchOptions, PayeeKey, match_bank_import};
 use crate::db::{accounts, transactions};
@@ -123,6 +124,8 @@ pub struct ImportedTransaction {
     pub amount: Money,
     pub is_inflow: bool,
     pub(crate) settlement: Option<(crate::db::holds::SettlementLink, NaiveDate)>,
+    /// The chosen contra account for a new posting, including in previews.
+    pub contra_account: Option<String>,
     /// The categorization rule that chose the contra account.
     pub rule: Option<crate::db::rules::RuleId>,
     /// What the rule linked and attributed, and the actions it skipped.
@@ -319,7 +322,11 @@ pub(crate) fn prepare_transaction(
 }
 
 /// Post one prepared transaction, returning the outcome.
-fn post_one(ctx: &StatementContext<'_>, prepared: &PreparedTransaction) -> TransactionOutcome {
+fn post_one(
+    ctx: &StatementContext<'_>,
+    prepared: &PreparedTransaction,
+    tags: &mut crate::db::rules::StatementAccountTags,
+) -> TransactionOutcome {
     let line = BankLine {
         reference: &prepared.reference,
         description: &prepared.description,
@@ -327,6 +334,7 @@ fn post_one(ctx: &StatementContext<'_>, prepared: &PreparedTransaction) -> Trans
         date: prepared.date,
         currency: prepared.currency,
         bank: ctx.account_code,
+        tagged_account: crate::db::rules::statement_tag(&prepared.description),
         direction: if prepared.is_inflow {
             beankeeper::types::DebitOrCredit::Debit
         } else {
@@ -335,7 +343,7 @@ fn post_one(ctx: &StatementContext<'_>, prepared: &PreparedTransaction) -> Trans
         amount: prepared.amount_minor,
         metadata: Some(&prepared.metadata),
     };
-    match match_bank_import(ctx.db, ctx.actor, ctx.company, &line, ctx.matching) {
+    match match_bank_import(ctx.db, ctx.actor, ctx.scope.slug(), &line, ctx.matching) {
         Ok(Some(matched)) => {
             let id = (!ctx.dry_run).then_some(matched.transaction_id);
             return TransactionOutcome::Imported(ImportedTransaction {
@@ -345,20 +353,26 @@ fn post_one(ctx: &StatementContext<'_>, prepared: &PreparedTransaction) -> Trans
                 amount: prepared.amount(),
                 is_inflow: prepared.is_inflow,
                 settlement: Some((matched.settlement, matched.date)),
+                contra_account: None,
                 rule: None,
                 rule_effects: Box::default(),
             });
         }
         Ok(None) => {}
+        Err(error) if line.tagged_account.is_some() => return TransactionOutcome::Fatal(error),
         Err(error) => return failed(prepared, error),
     }
     // Pre-check for duplicates; an early outcome means we must not post.
-    if let Some(outcome) = check_conflict(ctx.reader, ctx.company, prepared, ctx.conflict_strategy)
-    {
+    if let Some(outcome) = check_conflict(
+        ctx.reader,
+        ctx.scope.slug(),
+        prepared,
+        ctx.conflict_strategy,
+    ) {
         return outcome;
     }
 
-    let (entries, rule) = match build_entries(ctx, prepared) {
+    let (entries, rule) = match build_entries(ctx, prepared, tags) {
         Ok(built) => built,
         Err(error) => {
             return TransactionOutcome::Failed(FailedTransaction {
@@ -421,6 +435,7 @@ fn check_conflict(
 fn build_entries<'a>(
     ctx: &StatementContext<'a>,
     prepared: &PreparedTransaction,
+    tags: &mut crate::db::rules::StatementAccountTags,
 ) -> Result<
     (
         Vec<transactions::PostEntryParams>,
@@ -435,11 +450,15 @@ fn build_entries<'a>(
     };
     let line =
         crate::db::rules::LineFacts::bank_line(&prepared.description, bank_side, prepared.amount());
-    let (categorized, firing) =
-        ctx.rules
-            .contra_account(&line, ctx.account_code, ctx.suspense_code)?;
+    let (contra, firing) = ctx.rules.statement_contra_account(
+        ctx.scope,
+        &line,
+        ctx.account_code,
+        ctx.suspense_code,
+        tags,
+    )?;
     ctx.notices.borrow_mut().note(&firing);
-    let contra = categorized.account;
+    let contra = contra.as_str();
     // Preserve the bank side and route the contra side through the selected account.
     let (debit_code, credit_code) = if prepared.is_inflow {
         (ctx.account_code, contra)
@@ -448,24 +467,23 @@ fn build_entries<'a>(
     };
 
     let amount = prepared.amount_minor;
-    let scope = crate::db::companies::Company::bind(ctx.reader, ctx.company.clone())?;
     let entries = vec![
         transactions::PostEntryParams {
             account_code: debit_code.to_string(),
             direction: beankeeper::types::DebitOrCredit::Debit,
             amount,
             memo: None,
-            tax_category: accounts::get_account(&scope, debit_code)?.default_tax_category,
+            tax_category: accounts::get_account(ctx.scope, debit_code)?.default_tax_category,
         },
         transactions::PostEntryParams {
             account_code: credit_code.to_string(),
             direction: beankeeper::types::DebitOrCredit::Credit,
             amount,
             memo: None,
-            tax_category: accounts::get_account(&scope, credit_code)?.default_tax_category,
+            tax_category: accounts::get_account(ctx.scope, credit_code)?.default_tax_category,
         },
     ];
-    Ok((entries, categorized.rule))
+    Ok((entries, firing.rule))
 }
 
 /// Persist the validated bank/contra pair through the audited posting path.
@@ -476,7 +494,7 @@ fn insert_transaction(
     rule: Option<&crate::db::rules::Rule>,
 ) -> TransactionOutcome {
     let params = transactions::PostTransactionParams {
-        company_slug: ctx.company,
+        company_slug: ctx.scope.slug(),
         description: &prepared.description,
         metadata: Some(&prepared.metadata),
         currency: prepared.currency,
@@ -506,6 +524,10 @@ fn insert_transaction(
             amount: prepared.amount(),
             is_inflow: prepared.is_inflow,
             settlement: None,
+            contra_account: entries
+                .iter()
+                .find(|entry| entry.account_code != ctx.account_code)
+                .map(|entry| entry.account_code.clone()),
             rule: rule.map(|rule| rule.id().clone()),
             rule_effects: Box::new(if ctx.dry_run {
                 effects.into_preview()
@@ -532,7 +554,7 @@ fn insert_transaction(
 fn failed(prepared: &PreparedTransaction, error: CliError) -> TransactionOutcome {
     match error {
         error @ (CliError::Forbidden(_) | CliError::Unauthorized(_)) => {
-            TransactionOutcome::Denied(error)
+            TransactionOutcome::Fatal(error)
         }
         other => TransactionOutcome::Failed(FailedTransaction {
             date: prepared.date.to_string(),
@@ -544,7 +566,7 @@ fn failed(prepared: &PreparedTransaction, error: CliError) -> TransactionOutcome
 }
 
 enum TransactionOutcome {
-    Denied(CliError),
+    Fatal(CliError),
     Imported(ImportedTransaction),
     Skipped(SkippedTransaction),
     Failed(FailedTransaction),
@@ -561,7 +583,7 @@ struct StatementContext<'a> {
     notices: &'a std::cell::RefCell<crate::db::rules::InactiveRuleNotices>,
     actor: &'a crate::db::Actor,
     db: &'a Db,
-    company: &'a crate::db::companies::CompanySlug,
+    scope: &'a Company<'a>,
     account_code: &'a str,
     suspense_code: &'a str,
     ofx_account_id: &'a str,
@@ -577,6 +599,7 @@ fn process_transactions(
     ctx: &StatementContext<'_>,
     txn_list: &ofx_rs::aggregates::TransactionList,
     result: &mut ImportResult,
+    tags: &mut crate::db::rules::StatementAccountTags,
 ) -> Result<(), CliError> {
     for txn in txn_list.transactions() {
         let prepared = match prepare_transaction(txn, ctx.ofx_account_id, ctx.currency) {
@@ -602,8 +625,24 @@ fn process_transactions(
             }
         };
 
-        match post_one(ctx, &prepared) {
-            TransactionOutcome::Denied(error) => return Err(error),
+        if crate::db::rules::statement_tag(&prepared.description).is_some()
+            && !transactions::reference_exists(
+                ctx.reader,
+                ctx.scope.slug(),
+                prepared.reference.as_str(),
+            )?
+        {
+            tags.validate(ctx.scope, &prepared.description, ctx.account_code)
+                .map_err(|error| match error {
+                    CliError::Validation(message) => CliError::Validation(format!(
+                        "statement row '{}': {message}",
+                        prepared.reference
+                    )),
+                    other => other,
+                })?;
+        }
+        match post_one(ctx, &prepared, tags) {
+            TransactionOutcome::Fatal(error) => return Err(error),
             TransactionOutcome::Imported(t) => result.imported.push(t),
             TransactionOutcome::Skipped(t) => result.skipped.push(t),
             TransactionOutcome::Failed(t) => result.errors.push(t),
@@ -683,10 +722,6 @@ pub fn run_import_ofx(
     let verbose = cli.verbosity.verbose;
     let dry_run = args.dry_run;
     let actor = cli.principal();
-    let rules = crate::db::rules::RuleBook::load(&crate::db::companies::Company::bind(
-        db_handle.read(),
-        company.parse()?,
-    )?)?;
     let format = crate::cli::resolve_format(None, cli);
 
     let conflict_strategy = match args.on_conflict {
@@ -694,13 +729,15 @@ pub fn run_import_ofx(
         crate::cli::OnConflictArg::Skip => transactions::ConflictStrategy::Skip,
     };
 
-    validate_accounts(db_handle.read(), company, account_code, suspense_code)?;
-
     // Read and parse OFX.
     let content = args.file.read_text()?;
     let doc = parse_document(&content)?;
 
     let import = || {
+        let scope = Company::bind(db_handle.read(), company.parse()?)?;
+        validate_accounts(&scope, account_code, suspense_code)?;
+        let rules = crate::db::rules::RuleBook::load(&scope)?;
+        let mut tags = crate::db::rules::StatementAccountTags::default();
         let mut result = ImportResult {
             imported: Vec::new(),
             skipped: Vec::new(),
@@ -709,7 +746,6 @@ pub fn run_import_ofx(
         };
         let notices = std::cell::RefCell::default();
 
-        let company_slug = company.parse()?;
         for stmt in statements(&doc) {
             let currency = validate_currency(stmt.currency)?;
             let ctx = StatementContext {
@@ -718,7 +754,7 @@ pub fn run_import_ofx(
                 notices: &notices,
                 actor: &actor,
                 db: db_handle,
-                company: &company_slug,
+                scope: &scope,
                 account_code,
                 suspense_code,
                 ofx_account_id: stmt.account_id,
@@ -729,7 +765,7 @@ pub fn run_import_ofx(
                 matching: args.hold_matching,
             };
             if let Some(list) = stmt.transactions {
-                process_transactions(&ctx, list, &mut result)?;
+                process_transactions(&ctx, list, &mut result, &mut tags)?;
             }
         }
         result.inactive_rules = notices.take().finish();
@@ -746,15 +782,9 @@ pub fn run_import_ofx(
     Ok(())
 }
 
-fn validate_accounts(
-    conn: ReadConn<'_>,
-    company: &str,
-    bank: &str,
-    suspense: &str,
-) -> Result<(), CliError> {
-    let scope = crate::db::companies::Company::bind(conn, company.parse()?)?;
+fn validate_accounts(scope: &Company<'_>, bank: &str, suspense: &str) -> Result<(), CliError> {
     for code in [bank, suspense] {
-        accounts::require_active(&scope, code).map_err(|error| match error {
+        accounts::require_active(scope, code).map_err(|error| match error {
             CliError::NotFound(_) => OfxImportError::AccountNotFound {
                 code: code.to_owned(),
             }
