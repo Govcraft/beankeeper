@@ -1195,9 +1195,9 @@ pub(crate) struct TxnIntercompany {
     pub debit: Account,
     /// Credit account code in company.
     pub credit: Account,
-    /// Debit account code in other_company.
+    /// Debit account code in `other_company`.
     pub other_debit: Account,
-    /// Credit account code in other_company.
+    /// Credit account code in `other_company`.
     pub other_credit: Account,
     /// Positive decimal amount in major units, used for both journals.
     pub amount: Amount,
