@@ -797,6 +797,23 @@ See the [MCP command reference](docs/beankeeper/references/commands.md#mcp) for
 tool arguments and the [intentional CLI-only mutations](docs/beankeeper/references/commands.md#intentional-cli-only-mutations)
 for actions that still need a local command.
 
+### MCP contract snapshot
+
+The [MCP contract snapshot](docs/mcp/tools.v1.json) records tool names, input
+schemas and shared named error codes. It records the full local stdio tool list
+under `tools`, keyed by tool name. `inlineOnlyInputSchemas` records any differences
+for connections that accept statement content inline. A schema adds or replaces
+a tool's input schema, and `null` means the tool is absent. Tool and input
+descriptions are excluded.
+
+For an intentional contract change, regenerate the snapshot and review the diff.
+Schema changes break compatibility for agents and must be called out under
+`[Unreleased]` in CHANGELOG.md.
+
+```sh
+BK_UPDATE_MCP_GOLDEN=1 cargo test -p beankeeper-cli --test mcp_stdio mcp_contract
+```
+
 ### Streamable HTTP
 
 Start a shared server over the same ledger tools:

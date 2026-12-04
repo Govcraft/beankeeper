@@ -6,6 +6,8 @@ releases use `beankeeper-cli-vX.Y.Z`; library releases have independent versions
 
 ## [Unreleased]
 
+- Added a compatibility test that flags changes to MCP tool names, input schemas, and named error codes before they reach agents.
+
 ## [0.45.1] - 2026-11-30
 
 This patch changes only what the MCP server publishes about its tools. The
