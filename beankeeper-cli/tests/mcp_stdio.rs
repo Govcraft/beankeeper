@@ -12,6 +12,8 @@ mod bank_feeds;
 mod bulk_corrections;
 #[path = "mcp_stdio/cash_classification.rs"]
 mod cash_classification;
+#[path = "mcp_stdio/contract.rs"]
+mod contract;
 #[path = "mcp_stdio/contractor_tax.rs"]
 mod contractor_tax;
 #[path = "mcp_stdio/corrections.rs"]
