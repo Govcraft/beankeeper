@@ -6,12 +6,30 @@ releases use `beankeeper-cli-vX.Y.Z`; library releases have independent versions
 
 ## [Unreleased]
 
-- Added a compatibility test that flags changes to MCP tool names, input schemas, and named error codes before they reach agents.
-- Period closes record verified balance certificates, report what changed after reopening, and reject future cutoffs.
-- New named error code `FUTURE_PERIOD_CUTOFF` for a close dated after today; the MCP contract snapshot (`docs/mcp/tools.v1.json`) lists it. No existing tool name or input schema changed.
-- Added a replayable seeded test that checks ledger integrity after generated bookkeeping operations. ([#408](https://github.com/Govcraft/beankeeper/issues/408))
-- Journal posting retries skip an existing reference only when the date, currency, description and posting lines match. Changed journals return `REFERENCE_CONFLICT`. ([#407](https://github.com/Govcraft/beankeeper/issues/407))
-- New named error code `REFERENCE_CONFLICT`; the MCP contract snapshot (`docs/mcp/tools.v1.json`) lists it. No existing tool name or input schema changed.
+## [0.46.0] - 2026-12-04
+
+This release advances the ledger schema to v59. Period closes now save a balance
+certificate that `bk verify` checks, and a posting retry that reuses a reference
+with a different journal is refused instead of silently skipped. Closes made
+before v59 still verify and are reported as closed before certificates existed.
+Make and verify a backup before upgrading. Restore a pre-upgrade backup before
+opening the ledger with an older binary.
+
+### Added
+
+- Each period close (`bk period close`, MCP `period_close`, and the close made when a statement reconciliation completes) saves a certificate in its audit record: the cutoff, every account's balance per currency from postings dated on or before the cutoff, per-currency trial totals and the audit head. While the period is closed, `bk verify` recomputes the certificate and reports any difference as ledger corruption, naming the account, currency and both figures. Closes made before schema v59 still pass and are listed in `uncertified_period_closes`. ([#406](https://github.com/Govcraft/beankeeper/issues/406))
+- Closing again after a reopen keeps the earlier certificate and returns `close_diff`, with a plain-language summary and, for each changed account and currency, the before, after and change figures and a link to the matching Desktop register. Table output prints the summary, and CSV output adds a `close_diff` column when there is one. ([#406](https://github.com/Govcraft/beankeeper/issues/406))
+- `docs/mcp/tools.v1.json` pins every MCP tool name, input schema and named error code. A test fails on drift until the snapshot is regenerated on purpose. ([#409](https://github.com/Govcraft/beankeeper/issues/409))
+- A replayable seeded test runs generated sequences of bookkeeping operations and checks ledger integrity after each one. This is test-only; no tool or ledger behavior changes. ([#408](https://github.com/Govcraft/beankeeper/issues/408))
+
+### Changed
+
+- Period close refuses a cutoff after today, in local time, with the named error `FUTURE_PERIOD_CUTOFF`. ([#406](https://github.com/Govcraft/beankeeper/issues/406))
+- The MCP contract snapshot adds the named error codes `FUTURE_PERIOD_CUTOFF` and `REFERENCE_CONFLICT`. No existing tool name or input schema changed.
+
+### Fixed
+
+- With `on_conflict=skip`, `bk txn post`, MCP `txn_post` and JSON journal import return the existing transaction only when the date, currency, description and posting lines match. A changed journal returns `REFERENCE_CONFLICT` before any posting or proposal is written, and an import names the conflicting row and rolls back the batch. Previously a changed retry reported "skipped" and kept the original posting. ([#407](https://github.com/Govcraft/beankeeper/issues/407))
 
 ## [0.45.1] - 2026-11-30
 
