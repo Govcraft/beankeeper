@@ -9,6 +9,7 @@ releases use `beankeeper-cli-vX.Y.Z`; library releases have independent versions
 - Added a compatibility test that flags changes to MCP tool names, input schemas, and named error codes before they reach agents.
 - Period closes record verified balance certificates, report what changed after reopening, and reject future cutoffs.
 - New named error code `FUTURE_PERIOD_CUTOFF` for a close dated after today; the MCP contract snapshot (`docs/mcp/tools.v1.json`) lists it. No existing tool name or input schema changed.
+- Added a replayable seeded test that checks ledger integrity after generated bookkeeping operations. ([#408](https://github.com/Govcraft/beankeeper/issues/408))
 
 ## [0.45.1] - 2026-11-30
 
