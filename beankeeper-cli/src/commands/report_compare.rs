@@ -336,7 +336,8 @@ pub(crate) struct ComparisonReport {
     metric: Option<super::report_trend::TrendMetric>,
     movers: Vec<Mover>,
     summary: String,
-    desktop_view: DesktopView,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    desktop_view: Option<DesktopView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     explanation: Option<Explanation>,
 }
@@ -607,7 +608,10 @@ pub(super) fn compute<'a>(
         .explain
         .or(req.kind.account())
         .or_else(|| data.movers.first().map(|row| row.line.code.as_str()));
-    data.desktop_view = desktop_view(slug, code, &windows, currency);
+    let invalid_trend_account = matches!(kind, Kind::Trend(_, _, Some(account))
+        if account.parse::<beankeeper::types::AccountCode>().is_err());
+    data.desktop_view =
+        (!invalid_trend_account).then(|| desktop_view(slug, code, &windows, currency));
     if let Some(code) = req.explain {
         let account = data
             .accounts
@@ -721,7 +725,7 @@ fn comparison_data(
         },
         movers: Vec::new(),
         summary: String::new(),
-        desktop_view: desktop_view(context.company, None, windows, context.currency),
+        desktop_view: None,
         explanation: None,
     })
 }
@@ -1266,11 +1270,13 @@ pub(super) fn render(
                     comparison_table(data)
                 )?;
             }
-            writeln!(
-                output.writer,
-                "Details in Desktop: {} (comparison: {})",
-                data.desktop_view.url, data.desktop_view.comparison_url
-            )?;
+            if let Some(view) = &data.desktop_view {
+                writeln!(
+                    output.writer,
+                    "Details in Desktop: {} (comparison: {})",
+                    view.url, view.comparison_url
+                )?;
+            }
             if let Some(explanation) = &data.explanation {
                 writeln!(output.writer, "{}", explanation_table(explanation))?;
             }
@@ -1479,12 +1485,17 @@ fn render_csv(data: &ComparisonReport, output: &mut ReportOutput<'_>) -> Result<
             csv_line(&mut writer, "payee", "", &row.payee, None, Some(row.change))?;
         }
     }
-    for (kind, name) in [
-        ("summary", &data.summary),
-        ("desktop_current", &data.desktop_view.url),
-        ("desktop_prior", &data.desktop_view.comparison_url),
-    ] {
-        csv_line(&mut writer, kind, "", name, None, None)?;
+    csv_line(&mut writer, "summary", "", &data.summary, None, None)?;
+    if let Some(view) = &data.desktop_view {
+        csv_line(&mut writer, "desktop_current", "", &view.url, None, None)?;
+        csv_line(
+            &mut writer,
+            "desktop_prior",
+            "",
+            &view.comparison_url,
+            None,
+            None,
+        )?;
     }
     writer.flush()?;
     Ok(())

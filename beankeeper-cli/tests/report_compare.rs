@@ -374,6 +374,15 @@ fn comparison_preserves_existing_alphanumeric_account_codes_and_missing_account_
         assert_eq!(line["change"], 0);
         assert_eq!(report["data"]["explanation"]["change"], 0);
     }
+    let report = ledger.compare(
+        &["trend", "--metric", "spending", "--account", "rent-office"],
+        &["--chart"],
+    )?;
+    assert_eq!(account(&report, "rent-office")["current"], 0);
+    assert!(report["data"].get("desktop_view").is_none());
+    let chart = &report["data"]["chart"];
+    assert_eq!(chart["series"][0]["account"], "rent-office");
+    assert!(chart.get("desktop_view").is_none());
     let output = ledger.run(&[
         "--json",
         "report",

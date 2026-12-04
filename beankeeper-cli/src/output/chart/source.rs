@@ -1,4 +1,4 @@
-use beankeeper::types::Currency;
+use beankeeper::types::{AccountCode, Currency};
 use chrono::NaiveDate;
 use serde::Serialize;
 
@@ -120,7 +120,7 @@ pub(crate) fn summary(
         rows,
         Context {
             currency,
-            target,
+            target: Some(target),
             all,
         },
     )
@@ -201,18 +201,19 @@ fn trend_target(
     period: PeriodArg,
     metric: TrendMetric,
     account: Option<&str>,
-) -> Target {
+) -> Option<Target> {
     if let Some(account) = account {
         // Desktop's Trends view has no account filter. Link the expense
-        // account's activity instead, with the same dates and currency.
+        // account's activity when its code is valid in Desktop's register.
+        AccountCode::new(account).ok()?;
         range.account = Some(account.to_owned());
-        Target::Transactions(range)
+        Some(Target::Transactions(range))
     } else {
-        Target::Trend(TrendState {
+        Some(Target::Trend(TrendState {
             range,
             period,
             metric,
-        })
+        }))
     }
 }
 
@@ -296,7 +297,7 @@ pub(crate) fn periods(
         rows,
         Context {
             currency,
-            target,
+            target: Some(target),
             all,
         },
     )
@@ -323,11 +324,11 @@ pub(crate) fn comparison(
     let range = range(company, currency, current, Some(prior));
     let (target, title) = match view {
         ComparisonView::IncomeStatement => (
-            Target::IncomeStatement(range),
+            Some(Target::IncomeStatement(range)),
             "Account activity on its normal side",
         ),
         ComparisonView::TrialBalance => (
-            Target::Transactions(range),
+            Some(Target::Transactions(range)),
             "Account activity on its normal side",
         ),
         ComparisonView::Trend(period, metric, account) => (
@@ -335,10 +336,10 @@ pub(crate) fn comparison(
             trend_title(metric, account),
         ),
         ComparisonView::CashFlow(cash_accounts) => (
-            Target::CashFlow(CashState {
+            Some(Target::CashFlow(CashState {
                 range,
                 cash_account: cash_accounts.to_vec(),
-            }),
+            })),
             "Cash movement by counter-account",
         ),
     };
