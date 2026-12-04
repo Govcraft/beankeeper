@@ -181,7 +181,7 @@ fn denied_or_closed_second_book_leaves_the_first_book_unwritten() -> TestResult 
         .args(CLI_TERMS)
         .output()?;
     assert!(!refused.status.success());
-    let refusal: Value = serde_json::from_slice(&refused.stdout)?;
+    let refusal: Value = serde_json::from_slice(&refused.stderr)?;
     assert_eq!(refusal["error"]["code"], "FORBIDDEN");
     let mut admin = identity_client(&path, &passphrase, owner["token"].as_str(), false)?;
     admin.success(
