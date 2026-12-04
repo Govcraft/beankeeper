@@ -697,8 +697,8 @@ pub(crate) struct TxnMetaUnset {
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(extend("oneOf" = [
-    {"type":"object","required":["id"],"properties":{"id":{"type":"integer"}}},
-    {"type":"object","required":["reference"],"properties":{"reference":{"type":"string"}}}
+    {"type":"object","required":["id"],"properties":{"id":{"type":"integer","description":"ID of the transaction to show, as returned by txn_post or listed by txn_list."}}},
+    {"type":"object","required":["reference"],"properties":{"reference":{"type":"string","description":"Exact reference of the transaction within the selected company."}}}
 ]))]
 pub(crate) struct TxnShow {
     pub company: Company,

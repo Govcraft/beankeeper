@@ -3150,7 +3150,7 @@ mod tests {
             "DROP TRIGGER require_period_close_certificate; DROP TABLE period_certificate_epoch;",
         )?;
         conn.execute(
-            "DELETE FROM schema_version WHERE version = ?1",
+            "DELETE FROM schema_version WHERE version >= ?1",
             [PERIOD_CERTIFICATE_SCHEMA_VERSION],
         )?;
         let close = |date: &str| {
