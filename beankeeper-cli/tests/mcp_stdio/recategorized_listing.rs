@@ -315,6 +315,14 @@ fn follow_up_recategorization_moves_only_the_destination_and_undoes_in_order() -
     assert_account(agent, &json!({"account":"4200"}), &[later_id])?;
     assert_account(
         agent,
+        &json!({
+            "account":"4200","reference":"sale-a","description":"MCP sale",
+            "meta":["invoice=one"],"amount_eq":"12.50","currency":"USD"
+        }),
+        &[later_id],
+    )?;
+    assert_account(
+        agent,
         &json!({"account":"4100","to":"2026-03-01"}),
         &[first_id],
     )?;
