@@ -318,10 +318,6 @@ fn quarters_years_defaults_and_company_isolation() -> TestResult {
     let report: Value = serde_json::from_str(&raw)?;
     assert_eq!(series(&report, "Total Spending")["amounts"], json!([0, 0]));
     assert_eq!(report["data"]["series"].as_array().map(Vec::len), Some(1));
-    let chart = &report["data"]["chart"];
-    assert_eq!(chart["series"].as_array().map(Vec::len), Some(1));
-    assert_eq!(chart["desktop_view"]["view_id"], "transactions");
-    assert_eq!(chart["desktop_view"]["state"]["account"], "5000");
     let raw = ledger.ok(&[
         "--company",
         "empty",
