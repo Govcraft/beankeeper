@@ -62,6 +62,8 @@ pub(super) struct TrendState {
     range: RangeState,
     period: PeriodArg,
     metric: TrendMetric,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    account: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -192,6 +194,7 @@ pub(crate) fn trend(company: &str, trend: &TrendReport, all: bool) -> Result<Cha
         range: range(company, currency, trend.dates().into(), None),
         period: trend.period(),
         metric: trend.metric(),
+        account: trend.account().map(str::to_owned),
     });
     // The spending total overlaps the categories. Net worth keeps all three balances.
     let rows = trend
@@ -279,7 +282,7 @@ pub(crate) fn periods(
 pub(crate) enum ComparisonView<'a> {
     IncomeStatement,
     TrialBalance,
-    Trend(PeriodArg, TrendMetric),
+    Trend(PeriodArg, TrendMetric, Option<&'a str>),
     CashFlow(&'a [String]),
 }
 
@@ -302,11 +305,12 @@ pub(crate) fn comparison(
             Target::Transactions(range),
             "Account activity on its normal side",
         ),
-        ComparisonView::Trend(period, metric) => (
+        ComparisonView::Trend(period, metric, account) => (
             Target::Trend(TrendState {
                 range,
                 period,
                 metric,
+                account: account.map(str::to_owned),
             }),
             match metric {
                 TrendMetric::Spending => "Spending by category over time",
@@ -321,7 +325,7 @@ pub(crate) fn comparison(
             "Cash movement by counter-account",
         ),
     };
-    let rows = if matches!(view, ComparisonView::Trend(_, TrendMetric::NetWorth)) {
+    let rows = if matches!(view, ComparisonView::Trend(_, TrendMetric::NetWorth, _)) {
         report
             .net_worth_amounts()
             .map(|(label, role, values)| Row::comparison(role, label, None, values))

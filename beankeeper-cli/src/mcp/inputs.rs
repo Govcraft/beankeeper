@@ -1414,6 +1414,8 @@ pub(crate) struct CashForecastInput {
 pub(crate) struct TrendInput {
     /// Quantity to track: spending or net-worth.
     pub metric: TrendMetricArg,
+    /// Limit a spending trend to one expense account code. Omit for all expense accounts.
+    pub account: Option<Account>,
     /// First date included, as YYYY-MM-DD. Omit for no start date.
     pub from: Option<Date>,
     /// Last date included, as YYYY-MM-DD. Defaults to today.

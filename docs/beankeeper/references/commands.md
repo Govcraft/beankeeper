@@ -1757,6 +1757,7 @@ Historical trends with one column per calendar period.
 
 ```bash
 bk --company acme report trend --metric spending --from 2026-01-01 --to 2026-12-31
+bk --company acme report trend --metric spending --account 5000 --from 2026-01-01 --to 2026-12-31
 bk --company acme report trend --metric net-worth --period quarter --to 2026-12-31
 ```
 
@@ -1778,6 +1779,8 @@ bk --company acme report trend --metric net-worth --period quarter --to 2026-12-
   `series` (`code`, `name`, `amounts`, `amounts_display`). Summary series have
   `code: null`; arrays align with columns. CSV uses `code,name,<period labels>`
   with integer minor-unit amounts, blank summary codes, and proper CSV quoting.
+- Use `--account CODE` with `--metric spending` for a single expense account.
+  Results and charts contain that account only, including zero-activity periods.
 - MCP `report` accepts `kind: "trend"`, `metric`, and the same optional fields.
 
 ### `bk report tax-summary`

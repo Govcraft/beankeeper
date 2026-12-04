@@ -248,6 +248,7 @@ pub(crate) enum ReportQuery {
         scope: ReportScope,
         period: PeriodArg,
         metric: TrendMetric,
+        account: Option<AccountSelector>,
         window: ComparisonWindow,
     },
     CashFlow {
@@ -435,6 +436,7 @@ impl TryFrom<&ReportCommand> for ReportQuery {
                 scope: scope(&args.from, &args.to, &args.currency)?,
                 period: args.period.unwrap_or_default(),
                 metric: args.metric,
+                account: account(&args.account),
                 window: (args.compare, account(&args.explain_change)).try_into()?,
             },
             ReportCommand::CashForecast(args) => Self::CashForecast(args.into()),

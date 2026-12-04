@@ -3984,11 +3984,15 @@ fn seed_chart_roles(path: &Path) -> TestResult {
     Ok(())
 }
 
-fn chart_report_cases() -> [(Value, Vec<&'static str>); 9] {
+fn chart_report_cases() -> [(Value, Vec<&'static str>); 10] {
     [
         (
             json!({"kind":"trend", "metric":"spending"}),
             vec!["trend", "--metric", "spending"],
+        ),
+        (
+            json!({"kind":"trend", "metric":"spending", "account":"5000"}),
+            vec!["trend", "--metric", "spending", "--account", "5000"],
         ),
         (
             json!({"kind":"trend", "metric":"net-worth"}),

@@ -42,6 +42,9 @@ pub struct TrendArgs {
     /// Quantity to track: spending by expense account or period-end net worth.
     #[arg(long, value_enum)]
     pub metric: TrendMetric,
+    /// Limit a spending trend to one expense account code.
+    #[arg(long)]
+    pub account: Option<String>,
     /// First date (inclusive). Defaults to January 1 of the end date's year.
     #[arg(long)]
     pub from: Option<crate::cli::CalendarDateArg>,
@@ -141,6 +144,7 @@ impl Serialize for TrendSeries {
 #[derive(Debug)]
 pub struct TrendReport {
     request: TrendRequest,
+    account: Option<String>,
     columns: Vec<TrendColumn>,
     series: Vec<TrendSeries>,
 }
@@ -150,6 +154,12 @@ impl TrendReport {
     #[must_use]
     pub const fn metric(&self) -> TrendMetric {
         self.request.metric
+    }
+
+    /// Selected expense account when this is a single-account trend.
+    #[must_use]
+    pub fn account(&self) -> Option<&str> {
+        self.account.as_deref()
     }
 
     /// Calendar granularity.
@@ -192,6 +202,8 @@ impl Serialize for TrendReport {
         #[derive(Serialize)]
         struct Data<'a> {
             metric: TrendMetric,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            account: Option<&'a str>,
             period: PeriodArg,
             #[serde(flatten)]
             dates: DateRange,
@@ -202,6 +214,7 @@ impl Serialize for TrendReport {
         }
         Data {
             metric: self.metric(),
+            account: self.account(),
             period: self.period(),
             dates: self.dates(),
             currency: self.currency(),
@@ -257,21 +270,25 @@ pub fn compute_trend(
 ) -> Result<TrendReport, CliError> {
     db.read_snapshot(|reader| {
         let company = Company::bind(reader, company.parse()?)?;
-        compute_trend_on(&company, request)
+        compute_trend_on(&company, request, None)
     })
 }
 
 pub(super) fn compute_trend_on(
     scope: &Company<'_>,
     request: TrendRequest,
+    account: Option<&str>,
 ) -> Result<TrendReport, CliError> {
     let columns = period_columns(request.dates.from(), request.dates.to(), request.period)?;
     let rows = columns
         .iter()
         .map(|column| column_rows(scope, request.metric, request.currency, column));
-    let raw = match request.metric {
-        TrendMetric::Spending => spending_series(rows)?,
-        TrendMetric::NetWorth => net_worth_series(rows)?,
+    let raw = match (request.metric, account) {
+        (TrendMetric::Spending, Some(code)) => {
+            vec![account_series(scope, request.currency, &columns, code)?]
+        }
+        (TrendMetric::Spending, None) => spending_series(rows)?,
+        (TrendMetric::NetWorth, _) => net_worth_series(rows)?,
     };
     let series = raw
         .into_iter()
@@ -288,6 +305,7 @@ pub(super) fn compute_trend_on(
         .collect();
     Ok(TrendReport {
         request,
+        account: account.map(str::to_owned),
         columns: columns
             .into_iter()
             .map(|column| TrendColumn {
@@ -297,6 +315,44 @@ pub(super) fn compute_trend_on(
             })
             .collect(),
         series,
+    })
+}
+
+pub(super) fn expense_account(scope: &Company<'_>, code: &str) -> Result<db::AccountRow, CliError> {
+    let account = db::accounts::get_account(scope, code)?;
+    if account.account_type != AccountType::Expense {
+        return Err(CliError::Validation(format!(
+            "spending trend account '{code}' must be an expense account"
+        )));
+    }
+    Ok(account)
+}
+
+fn account_series(
+    scope: &Company<'_>,
+    currency: Currency,
+    columns: &[Column],
+    code: &str,
+) -> Result<Series, CliError> {
+    let account = expense_account(scope, code)?;
+    let amounts = columns
+        .iter()
+        .map(|column| {
+            let (debits, credits) = db::compute_account_balance(
+                scope,
+                code,
+                Some(column.from),
+                Some(column.to),
+                currency,
+            )?;
+            debits.checked_sub(credits).ok_or_else(overflow)
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(Series {
+        role: Role::Expense,
+        code: Some(account.code),
+        name: account.name,
+        amounts,
     })
 }
 
@@ -569,6 +625,7 @@ mod tests {
     fn chart_rejects_a_trend_series_that_does_not_fill_its_axis() -> Result<(), CliError> {
         let date = NaiveDate::default();
         let report = TrendReport {
+            account: None,
             request: TrendRequest {
                 metric: TrendMetric::NetWorth,
                 period: PeriodArg::Month,
