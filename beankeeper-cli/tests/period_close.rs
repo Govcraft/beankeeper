@@ -360,3 +360,187 @@ fn a_noop_retry_remains_allowed_after_close_and_reversals_use_their_own_date() -
     ledger.run("acme", &["verify"])?;
     Ok(())
 }
+
+#[test]
+fn close_certifies_posted_balances_through_the_cutoff_and_detects_changes() -> TestResult {
+    let ledger = Ledger::new()?;
+    // Write later and earlier dates first to distinguish as-of from insertion order.
+    ledger.run("acme", &post_args("2026-02-01"))?;
+    ledger.run("acme", &post_args("2026-01-31"))?;
+    let mut yen = post_args("2026-01-01");
+    yen[6..].copy_from_slice(&["--debit", "1000:20", "--credit", "4000:20"]);
+    yen.extend(["--currency", "JPY"]);
+    ledger.run("acme", &yen)?;
+    let mut pending = post_args("2026-01-30");
+    pending.extend(["--status", "pending"]);
+    ledger.run("acme", &pending)?;
+    ledger.run("other", &post_args("2026-01-31"))?;
+    ledger.run("acme", &["period", "close", "--through", "2026-01-31"])?;
+
+    let raw = ledger.raw()?;
+    let (certificate, predecessor): (String, String) = raw.query_row(
+        "SELECT json_extract(after, '$.close_certificate'), prev_hash
+         FROM audit_log WHERE action = 'period_close'",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let certificate: Value = serde_json::from_str(&certificate)?;
+    assert_eq!(certificate["cutoff"], "2026-01-31");
+    assert_eq!(certificate["audit_head"], predecessor);
+    assert_eq!(
+        certificate["balances"],
+        serde_json::json!([
+            {"account":"1000","currency":"JPY","minor_units":20},
+            {"account":"1000","currency":"USD","minor_units":100},
+            {"account":"4000","currency":"JPY","minor_units":-20},
+            {"account":"4000","currency":"USD","minor_units":-100}
+        ])
+    );
+    assert_eq!(
+        certificate["trial_totals"],
+        serde_json::json!([
+            {"currency":"JPY","net_minor_units":0},
+            {"currency":"USD","net_minor_units":0}
+        ])
+    );
+    ledger.run("acme", &["verify"])?;
+
+    raw.execute_batch(
+        "DROP TRIGGER protect_entries_update;
+         UPDATE entries SET amount = 175 WHERE transaction_id IN
+            (SELECT id FROM transactions WHERE company_slug = 'acme' AND date = '2026-01-31');",
+    )?;
+    let failed = ledger.call("acme", &["--json", "verify"])?;
+    assert_eq!(failed.status.code(), Some(4));
+    let json: Value = serde_json::from_slice(&failed.stderr)?;
+    let error = &json["error"];
+    assert_eq!(error["code"], "DATABASE");
+    let message = error["message"].as_str().ok_or("missing verify message")?;
+    for value in ["acme", "2026-01-31", "1000", "USD 1.00", "USD 1.75"] {
+        assert!(message.contains(value), "{message}");
+    }
+    Ok(())
+}
+
+#[test]
+fn reclose_reports_the_change_at_the_old_cutoff_and_retains_both_certificates() -> TestResult {
+    let ledger = Ledger::new()?;
+    ledger.run("acme", &post_args("2026-01-30"))?;
+    ledger.run("acme", &["period", "close", "--through", "2026-01-31"])?;
+    ledger.run(
+        "acme",
+        &["period", "reopen", "--reason", "Record missing sale"],
+    )?;
+    ledger.run("acme", &post_args("2026-01-31"))?;
+    ledger.run("acme", &post_args("2026-02-01"))?;
+    ledger.run("acme", &["verify"])?;
+    let close = ledger.run("acme", &["period", "close", "--through", "2026-02-28"])?;
+    let diff = &close[0]["close_diff"];
+    assert_eq!(diff["comparison_through"], "2026-01-31");
+    assert_eq!(diff["changes"][0]["before_display"], "1.00");
+    assert_eq!(diff["changes"][0]["after_display"], "2.00");
+    assert_eq!(diff["changes"][0]["change_minor_units"], 100);
+    assert_eq!(diff["changes"][1]["change_minor_units"], -100);
+    assert_eq!(
+        diff["changes"][0]["desktop_view"]["url"],
+        "/transactions?company=acme&account=1000&currency=USD&to=2026-01-31"
+    );
+    let raw = ledger.raw()?;
+    let mut statement = raw.prepare(
+        "SELECT json_extract(after, '$.close_certificate.balances[0].minor_units')
+         FROM audit_log WHERE action = 'period_close' ORDER BY id",
+    )?;
+    let snapshots = statement
+        .query_map([], |row| row.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(snapshots, [100, 300]);
+    ledger.run("acme", &["verify"])?;
+
+    ledger.run(
+        "acme",
+        &["period", "reopen", "--reason", "Check prior figures"],
+    )?;
+    let table = ledger.call("acme", &["period", "close", "--through", "2026-01-31"])?;
+    assert!(table.status.success());
+    assert!(
+        String::from_utf8_lossy(&table.stdout)
+            .contains("Reopening left balances through 2026-02-28 unchanged.")
+    );
+    ledger.run("acme", &["verify"])?;
+    Ok(())
+}
+
+#[test]
+fn a_close_in_the_future_has_a_named_error_and_writes_nothing() -> TestResult {
+    let ledger = Ledger::new()?;
+    let state = ledger.state()?;
+    let today = chrono::Local::now().date_naive();
+    let future = today
+        .checked_add_days(chrono::Days::new(2))
+        .ok_or("future date")?
+        .to_string();
+    let rejected = ledger.call("acme", &["--json", "period", "close", "--through", &future])?;
+    assert_eq!(rejected.status.code(), Some(3));
+    let error = serde_json::from_slice::<Value>(&rejected.stderr)?["error"].clone();
+    assert_eq!(error["code"], "FUTURE_PERIOD_CUTOFF");
+    let message = error["message"].as_str().ok_or("missing message")?;
+    assert!(message.contains(&future));
+    assert!(message.contains("Choose that date or an earlier date"));
+    assert_eq!(ledger.state()?, state);
+    assert_eq!(
+        ledger.run("acme", &["period", "list"])?,
+        serde_json::json!([])
+    );
+    ledger.run(
+        "acme",
+        &["period", "close", "--through", &today.to_string()],
+    )?;
+    Ok(())
+}
+
+#[test]
+fn unbalanced_books_cannot_write_a_certificate_or_a_close() -> TestResult {
+    let ledger = Ledger::new()?;
+    ledger.run("acme", &post_args("2026-01-15"))?;
+    ledger.raw()?.execute_batch(
+        "DROP TRIGGER protect_entries_update;
+         UPDATE entries SET amount = 150 WHERE direction = 'debit';",
+    )?;
+    let before = ledger.state()?;
+    let close = ledger.call("acme", &["period", "close", "--through", "2026-01-31"])?;
+    assert_eq!(close.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&close.stderr).contains("The USD trial balance is 0.50."));
+    assert_eq!(ledger.state()?, before);
+    assert_eq!(
+        ledger.run("acme", &["period", "list"])?,
+        serde_json::json!([])
+    );
+    Ok(())
+}
+
+#[test]
+fn restore_uses_the_active_certificate_from_the_restored_history() -> TestResult {
+    let ledger = Ledger::new()?;
+    let backup = ledger.dir.path().join("period.bk-backup");
+    let backup = backup.to_str().ok_or("backup path")?;
+    let close = ["period", "close", "--through", "2026-01-31"];
+    let reopen = ["period", "reopen", "--reason", "Record a backdated sale"];
+    ledger.run("acme", &post_args("2026-01-15"))?;
+    ledger.run("acme", &close)?;
+    ledger.run("acme", &["backup", "--output", backup])?;
+
+    ledger.run("acme", &reopen)?;
+    ledger.run("acme", &post_args("2026-01-20"))?;
+    ledger.run("acme", &close)?;
+    ledger.run("acme", &["restore", "--input", backup])?;
+    ledger.run("acme", &["verify"])?;
+
+    ledger.run("acme", &reopen)?;
+    ledger.run("acme", &post_args("2026-01-25"))?;
+    let reclosed = ledger.run("acme", &close)?;
+    assert_eq!(
+        reclosed[0]["close_diff"]["changes"][0]["change_display"],
+        "1.00"
+    );
+    Ok(())
+}

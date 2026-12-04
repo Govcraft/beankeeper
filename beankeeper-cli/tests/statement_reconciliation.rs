@@ -1414,6 +1414,11 @@ fn monthly_discrepancy_changes_neither_clearings_nor_cutoff() {
     );
     let receipt = complete_month(&ledger, "2026-01-31", "100", &["--close-period"]);
     assert!(receipt["period_close"].is_object());
+    let history = ledger.json(&["audit", "log", "--entity", "period"], None);
+    let snapshot: Value = serde_json::from_str(history[0]["after"].as_str().unwrap_or_default())
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(snapshot["close_certificate"]["cutoff"], "2026-01-31");
+    assert_eq!(ledger.json(&["verify"], None)["status"], "healthy");
     let report = ledger.json(
         &["summary", "--from", "2026-01-01", "--to", "2026-02-01"],
         None,

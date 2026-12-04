@@ -1,3 +1,5 @@
+DROP TRIGGER require_period_close_certificate;
+DROP TABLE period_certificate_epoch;
 DROP TABLE stripe_evidence_reviews;
 DROP TABLE stripe_disputes;
 DROP TABLE stripe_payout_refunds;

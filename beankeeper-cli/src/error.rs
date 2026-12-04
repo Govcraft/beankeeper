@@ -7,7 +7,11 @@ use crate::db::audit::{
 };
 use crate::db::connection::WriteDenied;
 use crate::db::projects::LineSelectionError;
-use crate::db::{SchemaVersion, periods::ClosedPostingPeriod, statement::StatementDiscrepancy};
+use crate::db::{
+    SchemaVersion,
+    periods::{ClosedPostingPeriod, FuturePeriodCutoff},
+    statement::StatementDiscrepancy,
+};
 use crate::ledger_target::LedgerTarget;
 use crate::mcp::StatementFileError;
 use crate::output::json::EnvelopeError;
@@ -141,6 +145,8 @@ pub enum CliError {
     ReceiptUndo(ReceiptUndoError),
     /// Requested posting date lies in a closed period. Exit code 3.
     PeriodLocked(ClosedPostingPeriod),
+    /// A requested posting cutoff is after today. Exit code 3.
+    FuturePeriodCutoff(FuturePeriodCutoff),
     /// Current posting state disallows a reversal.
     ReversalBlocked(ReversalBlock),
     /// A posting line cannot be recategorized.
@@ -195,6 +201,8 @@ pub enum ErrorCode {
     LedgerWriteDenied,
     /// Inputs violate a domain rule.
     Validation,
+    /// The requested posting cutoff is after today.
+    FuturePeriodCutoff,
     /// Foreign-currency posting or account configuration error.
     FxInvalid,
     /// No recorded rate exists for the requested pair.
@@ -245,6 +253,7 @@ impl ErrorCode {
             Self::Forbidden => "FORBIDDEN",
             Self::LedgerWriteDenied => "LEDGER_WRITE_DENIED",
             Self::Validation => "VALIDATION",
+            Self::FuturePeriodCutoff => "FUTURE_PERIOD_CUTOFF",
             Self::FxInvalid => "FX_INVALID",
             Self::FxRateMissing => "FX_RATE_MISSING",
             Self::DuplicateAccountName => "DUPLICATE_ACCOUNT_NAME",
@@ -271,6 +280,7 @@ impl ErrorCode {
         match self {
             Self::Usage | Self::Unimplemented => 2,
             Self::Validation
+            | Self::FuturePeriodCutoff
             | Self::FxInvalid
             | Self::FxRateMissing
             | Self::DuplicateAccountName
@@ -317,6 +327,7 @@ impl CliError {
             }
             Self::Fx(FxError::MissingRate { .. }) => ErrorCode::FxRateMissing,
             Self::Fx(_) => ErrorCode::FxInvalid,
+            Self::FuturePeriodCutoff(_) => ErrorCode::FuturePeriodCutoff,
             Self::Validation(_)
             | Self::Bean(_)
             | Self::PeriodLocked(_)
@@ -409,6 +420,7 @@ impl fmt::Display for CliError {
             Self::DuplicateAccountName(e) => write!(f, "{e}"),
             Self::ReceiptUndo(e) => write!(f, "{e}"),
             Self::PeriodLocked(e) => write!(f, "{e}"),
+            Self::FuturePeriodCutoff(e) => write!(f, "{e}"),
             Self::ReversalBlocked(e) => write!(f, "{e}"),
             Self::RecategorizeBlocked(e) => write!(f, "{e}"),
             Self::LineSelection(e) => write!(f, "{e}"),
@@ -436,6 +448,7 @@ impl std::error::Error for CliError {
             Self::DuplicateAccountName(e) => Some(e),
             Self::ReceiptUndo(e) => Some(e),
             Self::PeriodLocked(e) => Some(e),
+            Self::FuturePeriodCutoff(e) => Some(e),
             Self::ReversalBlocked(e) => Some(e),
             Self::RecategorizeBlocked(e) => Some(e),
             Self::LineSelection(e) => Some(e),

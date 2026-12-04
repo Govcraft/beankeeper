@@ -780,7 +780,8 @@ bk --company acme period reopen --reason "Correct a missing January receipt"
 
 Each company closes independently. A close locks **all transaction dates on or
 before** the inclusive cutoff, across currencies. An active close can only advance
-the cutoff; an equal or earlier date is a validation error. Reopen clears the
+the cutoff. An equal or earlier date is a validation error. A close later than
+today in the local time zone returns `FUTURE_PERIOD_CUTOFF`. Reopen clears the
 company's entire cutoff and requires a nonempty reason. Both operations require
 `ledger/admin` when capability enforcement is on; listing requires `ledger/read`.
 No token is needed with enforcement off unless the caller supplies one.
@@ -801,10 +802,32 @@ table output displays an open cutoff as `open`. Full close/reopen history is in
 MCP tools `period_close`, `period_reopen`, and `period_list` share the same arguments
 and behavior. Read-only MCP retains listing and removes close/reopen.
 
-Back up before the automatic schema v19 to v20 migration. Historical audit hashes,
-policy, and proposals are preserved; new records require audit hash version 4,
-so older binaries cannot append. `verify`, backup, and restore validate lock state
-against audit snapshots, including detection of removed lock rows.
+Schema v59 embeds the certificate in the period close event's
+`after.close_certificate`. The close and its certificate commit together.
+Balances are signed debits minus credits, in minor units, per account and
+currency with posted activity dated on or before the cutoff. Pending holds
+are excluded. Each currency's trial total must be zero. The certificate's
+`audit_head` is the hash at the head immediately before the close event.
+That event's hash covers the entire certificate.
+
+When a company is closed, `verify` recomputes its current certificate. After a
+restore, it uses the certificate from the restored history. Older certificates
+remain in the audit log. Reopening allows balances under the old
+certificate to change before the next close. The schema v59 migration preserves
+historical audit hashes and cutoffs. A pre-v59 close has no certificate and
+appears under `uncertified_period_closes` without failing verification. Its
+successor records a certificate.
+
+When you close again after reopening a certified period, CLI JSON and the
+`period_close` MCP result add `close_diff` to the existing array row. It contains
+a summary and changed balances through `comparison_through`, the previous
+cutoff. Each account and currency row has signed before, after, and change
+amounts in minor units and exact decimal strings in major units. A negative
+balance is a net credit. The comparison uses the old date even if the new
+cutoff advances or moves earlier. Table output prints the summary and each
+change. CSV includes a `close_diff` column containing the same JSON object
+when a comparison is available. The origin-relative Desktop register link
+lets an agent offer transaction details for each changed balance.
 
 ## Companies
 

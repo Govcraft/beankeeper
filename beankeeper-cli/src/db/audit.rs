@@ -83,6 +83,7 @@ pub(crate) mod inventory;
 pub(super) mod investment;
 pub mod payment_collection;
 pub mod payroll;
+pub(crate) mod period_certificate;
 pub(crate) mod projects;
 pub mod receipts;
 pub mod restore;
@@ -1056,14 +1057,27 @@ pub fn change_period(
     company: &crate::db::companies::CompanySlug,
     change: super::periods::PeriodChange,
 ) -> Result<super::periods::PeriodLock, CliError> {
+    change_period_with_diff(grant, company, change).map(|mutation| mutation.lock)
+}
+
+pub(crate) struct PeriodMutation {
+    pub(crate) lock: super::periods::PeriodLock,
+    pub(crate) close_diff: Option<period_certificate::CloseDiff>,
+}
+
+pub(crate) fn change_period_with_diff(
+    grant: grant::Granted<'_, grant::Admin>,
+    company: &crate::db::companies::CompanySlug,
+    change: super::periods::PeriodChange,
+) -> Result<PeriodMutation, CliError> {
     grant.mutate("sp_period_change", |tx, actor| {
         let scope = Company::bind(tx.read(), company.clone())?;
         let before = super::periods::get(&scope)?;
         let previous = before
             .as_ref()
             .and_then(super::periods::PeriodLock::closed_through);
-        let (state, action) = resolve_period_change(change, previous)?;
-        store_period_state(tx, actor, company, before.as_ref(), state, action)
+        let state = resolve_period_change(change, previous)?;
+        store_period_state(tx, actor, company, before.as_ref(), state)
     })
 }
 
@@ -1073,21 +1087,44 @@ fn store_period_state(
     company: &crate::db::companies::CompanySlug,
     before: Option<&super::periods::PeriodLock>,
     state: super::periods::PeriodState,
-    action: AuditAction,
-) -> Result<super::periods::PeriodLock, CliError> {
+) -> Result<PeriodMutation, CliError> {
     let conn = tx.connection();
+    let reader = tx.read();
     let changed_at =
-        tx.read()
-            .query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')", [], |row| {
-                row.get(0)
-            })?;
+        reader.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')", [], |row| {
+            row.get(0)
+        })?;
     let after = super::periods::PeriodLock {
         company_slug: company.clone(),
         state,
         changed_at,
         actor: actor.name().to_owned(),
     };
-    let through = after.closed_through().map(|date| date.to_string());
+    let cutoff = after.closed_through();
+    let certificate =
+        if reader.schema_version()? >= super::schema::PERIOD_CERTIFICATE_SCHEMA_VERSION {
+            cutoff
+                .map(|cutoff| period_certificate::PeriodCertificate::capture(tx, company, cutoff))
+                .transpose()?
+        } else {
+            None
+        };
+    let close_diff = match &certificate {
+        Some(certificate) if before.is_some_and(|lock| lock.closed_through().is_none()) => {
+            certificate.diff_after_reopen(reader, company)?
+        }
+        _ => None,
+    };
+    let evidence = serde_json::to_string(&PeriodAuditSnapshot {
+        lock: &after,
+        close_certificate: certificate,
+    })
+    .map_err(|error| CliError::Database(format!("Could not save the period close. {error}")))?;
+    let action = if cutoff.is_some() {
+        AuditAction::PeriodClose
+    } else {
+        AuditAction::PeriodReopen
+    };
     record(
         conn,
         actor,
@@ -1096,7 +1133,7 @@ fn store_period_state(
             entity: AuditEntity::Period,
             entity_id: company.as_str(),
             action,
-            snapshots: (before.map(snapshot).as_deref(), Some(&snapshot(&after))),
+            snapshots: (before.map(snapshot).as_deref(), Some(&evidence)),
         },
     )?;
     let sql = if before.is_some() {
@@ -1110,43 +1147,41 @@ fn store_period_state(
         sql,
         params![
             company,
-            through,
+            cutoff.map(|date| date.to_string()),
             after.changed_at,
             after.actor,
             after.reason()
         ],
     )?;
-    Ok(after)
+    Ok(PeriodMutation {
+        lock: after,
+        close_diff,
+    })
+}
+
+#[derive(Serialize)]
+struct PeriodAuditSnapshot<'a> {
+    #[serde(flatten)]
+    lock: &'a super::periods::PeriodLock,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    close_certificate: Option<period_certificate::PeriodCertificate>,
 }
 
 fn resolve_period_change(
     change: super::periods::PeriodChange,
     previous: Option<super::periods::PeriodDate>,
-) -> Result<(super::periods::PeriodState, AuditAction), CliError> {
-    use super::periods::{PeriodChange, PeriodState};
+) -> Result<super::periods::PeriodState, CliError> {
+    use super::periods::{CloseCutoff, PeriodChange, PeriodState};
 
     match change {
-        PeriodChange::Close(cutoff) => {
-            if previous.is_some_and(|old| cutoff <= old) {
-                return Err(CliError::Validation(
-                    "close must advance the cutoff; use period reopen to unlock it".into(),
-                ));
-            }
-            Ok((
-                PeriodState::ClosedThrough {
-                    cutoff,
-                    legacy_reason: None,
-                },
-                AuditAction::PeriodClose,
-            ))
-        }
+        PeriodChange::Close(cutoff) => CloseCutoff::try_from((cutoff, previous)).map(Into::into),
         PeriodChange::Reopen(reason) => {
             if previous.is_none() {
                 return Err(CliError::Validation(
                     "company has no closed period to reopen".into(),
                 ));
             }
-            Ok((PeriodState::Open(reason), AuditAction::PeriodReopen))
+            Ok(PeriodState::Open(reason))
         }
     }
 }

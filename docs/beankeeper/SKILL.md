@@ -662,9 +662,21 @@ clearance operations keep their existing behavior. Inspect history with
 
 MCP equivalents are `period_close`, `period_reopen`, and `period_list`, with
 `company`, and respectively `through`, `reason`, or no additional arguments.
-Read-only MCP retains only listing. Back up before schema v20 upgrades: previous
-hashes, policy, and proposals remain valid, while new v4 audit records block
-older binaries. `verify` detects mismatched or missing cutoff state.
+Read-only MCP retains listing and verification. Choose today or an earlier
+date in the bookkeeper's local time zone. A later date returns
+`FUTURE_PERIOD_CUTOFF`.
+
+After reopening and closing again, lead with `close_diff.summary` and relay the
+relevant `changes[].message` in plain words. Use the exact amounts by currency
+to draw a chart if useful. Offer `changes[].desktop_view.url` as an optional
+register link, resolved against the owner's Desktop origin. The comparison
+always uses the previous cutoff, even if the new close uses a different date.
+An empty `changes` array means balances through that date stayed the same.
+The diff is available when the previous close has a certificate.
+
+Use `bk verify` or MCP `verify` to check active close certificates. A close
+made before schema v59 can appear in `uncertified_period_closes` while the ledger
+is healthy. The next close records a certificate.
 
 ## Command Overview
 

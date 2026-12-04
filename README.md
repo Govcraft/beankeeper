@@ -152,11 +152,14 @@ reason. Close/reopen require `ledger/admin` under enforcement, and list requires
 `ledger/read`. CLI and MCP share these rules; `period_close`, `period_reopen`, and
 `period_list` expose them to agents.
 
-Schema v20 preserves historical hashes, policy, and proposals. Back up before
-upgrading: new audit records use version 4, which prevents older binaries from
-appending. Close/reopen events record the actor and before/after state; `verify`
-checks cutoff integrity. See [period commands](docs/beankeeper/references/commands.md#period-close-and-locking)
-for output fields, history, and retry behavior.
+Close accepts dates through today in the bookkeeper's local time zone. It saves
+the posted balances at the cutoff in the audit log. `bk verify` checks those
+balances while a period is closed. After reopening and correcting the books,
+close again to see what changed through the prior cutoff. The agent can explain
+the change directly and offer the matching Desktop register. Closes made before
+schema v59 still pass verification and appear without a certificate.
+See [period commands](docs/beankeeper/references/commands.md#period-close-and-locking)
+for the result fields and historical behavior.
 
 ### Set up books over the agent connection
 

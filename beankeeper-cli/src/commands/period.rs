@@ -1,7 +1,14 @@
 //! CLI and MCP operations for company posting cutoffs.
 
+use serde::{Serialize, Serializer};
+
 use crate::cli::{Cli, OutputFormat, PeriodCommand, resolve_format};
-use crate::db::{Actor, Db, audit, companies::CompanySlug, periods};
+use crate::db::{
+    Actor, Db,
+    audit::{self, period_certificate::CloseDiff},
+    companies::CompanySlug,
+    periods,
+};
 use crate::error::CliError;
 use crate::identity::{Admin, Granted};
 use crate::operation::Operation;
@@ -72,26 +79,120 @@ impl PeriodRequest {
             Self::Reopen(company, reason) => (company, periods::PeriodChange::Reopen(reason)),
             Self::List(company) => {
                 let scoped = crate::db::companies::Company::bind(db.read(), company)?;
-                return periods::list(&scoped).map(PeriodResponse);
+                return Ok(PeriodResponse {
+                    rows: periods::list(&scoped)?,
+                    close_diff: None,
+                });
             }
         };
-        let lock = Granted::<Admin>::with_db(db, actor, |grant| {
-            audit::change_period(grant, &company, change)
+        let mutation = Granted::<Admin>::with_db(db, actor, |grant| {
+            audit::change_period_with_diff(grant, &company, change)
         })?;
-        Ok(PeriodResponse(vec![lock]))
+        Ok(PeriodResponse {
+            rows: vec![mutation.lock],
+            close_diff: mutation
+                .close_diff
+                .map(|diff| CloseDiffOutput::from((&company, diff))),
+        })
     }
 }
 
 /// Persisted posting cutoff rows.
-#[derive(serde::Serialize)]
-#[serde(transparent)]
-pub struct PeriodResponse(Vec<periods::PeriodLock>);
+pub struct PeriodResponse {
+    rows: Vec<periods::PeriodLock>,
+    close_diff: Option<CloseDiffOutput>,
+}
+
+impl Serialize for PeriodResponse {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Row<'a> {
+            #[serde(flatten)]
+            lock: &'a periods::PeriodLock,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            close_diff: Option<&'a CloseDiffOutput>,
+        }
+        serializer.collect_seq(self.rows.iter().map(|lock| Row {
+            lock,
+            close_diff: self.close_diff.as_ref(),
+        }))
+    }
+}
+
+#[derive(Serialize)]
+struct CloseDiffOutput {
+    comparison_through: periods::PeriodDate,
+    summary: String,
+    changes: Vec<BalanceChangeOutput>,
+}
+
+#[derive(Serialize)]
+struct BalanceChangeOutput {
+    account: beankeeper::types::AccountCode,
+    currency: beankeeper::types::Currency,
+    before_minor_units: i128,
+    after_minor_units: i128,
+    change_minor_units: i128,
+    before_display: String,
+    after_display: String,
+    change_display: String,
+    message: String,
+    desktop_view: DesktopView,
+}
+
+#[derive(Serialize)]
+struct DesktopView {
+    view_id: &'static str,
+    url: String,
+}
+
+impl From<(&CompanySlug, CloseDiff)> for CloseDiffOutput {
+    fn from((company, diff): (&CompanySlug, CloseDiff)) -> Self {
+        use super::report_compare::encode;
+        let cutoff = diff.through();
+        let changes = diff.changes().iter().map(|change| {
+            let account = change.account().clone();
+            let currency = change.currency();
+            let [before_minor_units, after_minor_units, change_minor_units] = change.figures();
+            let [before_display, after_display, change_display] = change.displays();
+            let message = format!(
+                "Reopening changed account {account} by {currency} {change_display}, from {before_display} to {after_display}."
+            );
+            let url = format!(
+                "/transactions?company={}&account={}&currency={currency}&to={cutoff}",
+                encode(company.as_str()), encode(account.as_str()),
+            );
+            BalanceChangeOutput {
+                account,
+                currency,
+                before_minor_units,
+                after_minor_units,
+                change_minor_units,
+                before_display,
+                after_display,
+                change_display,
+                message,
+                desktop_view: DesktopView { view_id: "transactions", url },
+            }
+        }).collect::<Vec<_>>();
+        let summary = if changes.is_empty() {
+            format!("Reopening left balances through {cutoff} unchanged.")
+        } else {
+            format!("Reopening changed the balances through {cutoff}.")
+        };
+        Self {
+            comparison_through: cutoff,
+            summary,
+            changes,
+        }
+    }
+}
 
 impl PeriodResponse {
     /// The state and last change of any matching posting cutoff.
     #[must_use]
     pub fn rows(&self) -> &[periods::PeriodLock] {
-        &self.0
+        &self.rows
     }
 
     pub(crate) fn render(
@@ -123,23 +224,47 @@ impl PeriodResponse {
                     ]);
                 }
                 println!("{table}");
+                if let Some(diff) = &self.close_diff {
+                    println!("{}", diff.summary);
+                    for change in &diff.changes {
+                        println!("{}", change.message);
+                    }
+                }
             }
             OutputFormat::Csv => {
                 let mut writer = csv::WriterBuilder::new()
                     .has_headers(false)
                     .from_writer(std::io::stdout());
+                let diff = self
+                    .close_diff
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()
+                    .map_err(|error| CliError::General(error.to_string()))?;
+                let mut headers = vec![
+                    "company_slug",
+                    "closed_through",
+                    "changed_at",
+                    "actor",
+                    "reason",
+                ];
+                if diff.is_some() {
+                    headers.push("close_diff");
+                }
                 writer
-                    .write_record([
-                        "company_slug",
-                        "closed_through",
-                        "changed_at",
-                        "actor",
-                        "reason",
-                    ])
+                    .write_record(headers)
                     .map_err(|error| CliError::General(error.to_string()))?;
                 for row in self.rows() {
+                    let cutoff = row.closed_through().map(|date| date.to_string());
+                    let record = [
+                        row.company_slug.as_str(),
+                        cutoff.as_deref().unwrap_or_default(),
+                        &row.changed_at,
+                        &row.actor,
+                        row.reason().unwrap_or_default(),
+                    ];
                     writer
-                        .serialize(row)
+                        .write_record(record.into_iter().chain(diff.as_deref()))
                         .map_err(|error| CliError::General(error.to_string()))?;
                 }
                 writer.flush()?;
