@@ -617,6 +617,7 @@ Use the [contractor worksheet](docs/contractor-tax.md) to review actual payments
 | `project_create`, `project_archive`, `project_record`, `project_approve`, `project_split`, `project_budget`, `project_draft_invoice`, `project_cancel_invoice` | Set up projects, record and approve work, split journal entries, and prepare invoices |
 | `account_list`, `account_show`, `account_create`, `account_rename`, `account_classify` | Inspect, create, rename, and classify accounts |
 | `txn_import` | Import balanced JSON journals into one company. Pass `transactions` and optionally `currency`, `on_conflict`, or `dry_run`. Requires Direct posting authority. |
+| `txn_intercompany` | Post a same-currency pair of balanced journals across two companies. Returns both transaction IDs and receipts together. |
 | `txn_post`, `txn_settle_hold`, `txn_reverse`, `txn_recategorize`, `txn_meta_set`, `txn_meta_unset` | Record and correct postings, settle holds, or edit annotations |
 | `txn_bulk_recategorize`, `txn_bulk_associate`, `txn_bulk_attribute` | Correct up to 500 lines matched by `txn_list` filters in one atomic batch, with a dry run first |
 | `txn_link` | Record an undoable relationship between two transactions in the same book |
