@@ -426,6 +426,61 @@ fn posting(reference: &str) -> Value {
 }
 
 #[test]
+fn posting_retry_compares_the_journal_instead_of_only_the_reference() -> TestResult {
+    let ledger = Ledger::new()?;
+    let writer = Some(token(&ledger.writer)?);
+    let mut server = Server::start(&ledger, false, None)?;
+    server.initialize(writer, "Posting retry")?;
+
+    let mut request = posting("retry-sale");
+    request["currency"] = json!("USD");
+    request["debits"] = json!([
+        {"account":"1000","amount":"5.25"},
+        {"account":"1000","amount":"5.25"},
+        {"account":"1000","amount":"2.00"}
+    ]);
+    let first = payload(&server.call("txn_post", request.clone(), writer)?)?;
+    assert_eq!(first["created"], true, "{first}");
+    request["debits"]
+        .as_array_mut()
+        .ok_or("missing debit lines")?
+        .reverse();
+    let replay = payload(&server.call("txn_post", request.clone(), writer)?)?;
+    assert_eq!(replay["skipped"], true, "{replay}");
+    assert_eq!(replay["existing_id"], first["id"]);
+
+    for (field, value) in [
+        ("description", json!("A different sale")),
+        ("date", json!("2026-11-21")),
+        ("currency", json!("EUR")),
+        ("credits", json!([{"account":"1000","amount":"12.50"}])),
+        ("debits", json!([{"account":"1000","amount":"12.50"}])),
+    ] {
+        let mut changed = request.clone();
+        changed[field] = value;
+        let response = server.call("txn_post", changed, writer)?;
+        assert_eq!(response["result"]["isError"], true, "{field}: {response}");
+        let error = payload(&response)?;
+        assert_eq!(error["code"], "REFERENCE_CONFLICT", "{field}: {error}");
+        let message = error["message"]
+            .as_str()
+            .ok_or("missing conflict message")?;
+        assert!(message.contains("2026-11-20"), "{field}: {message}");
+        assert!(
+            message.contains("2.00 USD debit to Cash (1000)"),
+            "{field}: {message}"
+        );
+    }
+    let db = ledger.db()?;
+    let count: i64 = db
+        .read()
+        .query_row("SELECT COUNT(*) FROM transactions", [], |row| row.get(0))?;
+    assert_eq!(count, 1);
+    db::audit::verify_hash_chain(db.read())?;
+    Ok(())
+}
+
+#[test]
 fn http_authenticates_every_request_and_preserves_ledger_behavior() -> TestResult {
     let ledger = Ledger::new()?;
     let reader = token(&ledger.reader)?;

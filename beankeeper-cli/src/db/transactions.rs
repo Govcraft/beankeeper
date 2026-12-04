@@ -21,6 +21,8 @@ use super::{
 use crate::error::CliError;
 use crate::identity::{Granted, Post};
 
+mod fingerprint;
+
 /// Check source identity before applying mutable import categorization rules.
 pub(crate) fn reference_exists(
     conn: ReadConn<'_>,
@@ -71,7 +73,7 @@ pub enum ConflictStrategy {
     /// Return an error on duplicate reference (default).
     #[default]
     Error,
-    /// Skip the transaction silently on duplicate reference.
+    /// Skip an exact journal retry and refuse a reference with different posting details.
     Skip,
 }
 
@@ -516,7 +518,10 @@ pub(super) fn duplicate_reference(
                 "reference '{reference}' identifies {existing_status} transaction #{id}; use a different reference or settle the original hold"
             )))
         }
-        Some((id, _)) if params.on_conflict == ConflictStrategy::Skip => Ok(Some(id)),
+        Some((id, _)) if params.on_conflict == ConflictStrategy::Skip => {
+            fingerprint::check_retry(reader, params, reference, id)?;
+            Ok(Some(id))
+        }
         Some((id, _)) => Err(CliError::Validation(format!(
             "transaction with reference '{reference}' already exists (id: {id})"
         ))),
@@ -2263,11 +2268,20 @@ mod tests {
             return Err("expected Created".into());
         };
 
-        let mut p2 = make_params(&entries, "Duplicate", None, "2024-01-01")?;
-        p2.reference = Some("REF-1");
-        p2.on_conflict = ConflictStrategy::Skip;
-        let res2 = post_fixture(&db, &p2)?;
+        let retry = PostTransactionParams {
+            on_conflict: ConflictStrategy::Skip,
+            ..p1
+        };
+        let res2 = post_fixture(&db, &retry)?;
         assert_eq!(res2, PostResult::Skipped(id1));
+        let changed = PostTransactionParams {
+            description: "Different description",
+            ..retry
+        };
+        assert!(matches!(
+            post_fixture(&db, &changed),
+            Err(CliError::ReferenceConflict(_))
+        ));
 
         // Verify only one transaction exists
         let lp = ListTransactionParams::default();

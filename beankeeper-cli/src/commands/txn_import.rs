@@ -766,6 +766,9 @@ fn import_error(row: usize, error: CliError) -> CliError {
         CliError::Unauthorized(message) => {
             CliError::Unauthorized(format!("import transaction {row}: {message}"))
         }
+        CliError::ReferenceConflict(message) => {
+            CliError::ReferenceConflict(format!("import transaction {row}: {message}"))
+        }
         other => invalid(format!("import transaction {row}: {other}")),
     }
 }

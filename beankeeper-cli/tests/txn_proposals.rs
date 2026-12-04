@@ -521,6 +521,49 @@ fn pending_references_are_reserved_until_withdrawal() -> TestResult {
 }
 
 #[test]
+fn cli_post_skip_reports_the_original_transaction_when_amount_changes() -> TestResult {
+    let ledger = Ledger::new()?;
+    let args = |debit, credit| {
+        [
+            "txn",
+            "post",
+            "-d",
+            "Office supplies",
+            "--date",
+            "2026-03-01",
+            "--currency",
+            "USD",
+            "--debit",
+            debit,
+            "--credit",
+            credit,
+            "--reference",
+            "office-1",
+            "--on-conflict",
+            "skip",
+        ]
+    };
+    let original = ledger.run("acme", &args("5000:120.00", "1000:120.00"), None)?;
+    let retry = ledger.run("acme", &args("5000:120", "1000:120"), None)?;
+    assert_eq!(retry["skipped"], true);
+    assert_eq!(retry["existing_id"], original["id"]);
+
+    let changed = ledger.call("acme", &args("5000:120.01", "1000:120.01"), None)?;
+    error_code(&changed, "REFERENCE_CONFLICT", 3)?;
+    let error: Value = serde_json::from_slice(&changed.stderr)?;
+    let message = error["error"]["message"]
+        .as_str()
+        .ok_or("missing message")?;
+    assert!(message.contains("Reference 'office-1' belongs to a different transaction"));
+    assert!(message.contains("2026-03-01"));
+    assert!(message.contains("120.00 USD"));
+    assert!(message.contains("Use a new reference or reverse the original transaction."));
+    assert_eq!(ledger.count("transactions")?, 1);
+    db::audit::verify_hash_chain(ledger.db.read())?;
+    Ok(())
+}
+
+#[test]
 fn existing_posted_references_conflict_or_skip_without_creating_proposals() -> TestResult {
     let ledger = Ledger::new()?;
     let proposer = ledger.issue(&["ledger/propose"])?;
@@ -531,6 +574,8 @@ fn existing_posted_references_conflict_or_skip_without_creating_proposals() -> T
             "post",
             "-d",
             "Posted",
+            "--date",
+            "2026-03-01",
             "--debit",
             "5000:1",
             "--credit",
@@ -566,7 +611,9 @@ fn existing_posted_references_conflict_or_skip_without_creating_proposals() -> T
             "txn",
             "propose",
             "-d",
-            "Skip posted",
+            "Posted",
+            "--date",
+            "2026-03-01",
             "--debit",
             "5000:1",
             "--credit",
@@ -578,9 +625,36 @@ fn existing_posted_references_conflict_or_skip_without_creating_proposals() -> T
         ],
         Some(&proposer.token),
     )?;
+    ledger.run("acme", &["policy", "set", "--enforce", "on"], None)?;
+    let changed = ledger.call(
+        "acme",
+        &[
+            "txn",
+            "propose",
+            "-d",
+            "Changed",
+            "--date",
+            "2026-03-01",
+            "--debit",
+            "5000:1",
+            "--credit",
+            "1000:1",
+            "--reference",
+            "reserved",
+            "--on-conflict",
+            "skip",
+        ],
+        Some(&proposer.token),
+    )?;
+    error_code(&changed, "REFERENCE_CONFLICT", 3)?;
+    let error: Value = serde_json::from_slice(&changed.stderr)?;
+    assert_eq!(
+        error["error"]["message"],
+        "Reference 'reserved' belongs to a different transaction. Use a new reference or reverse the original transaction."
+    );
     assert_eq!(ledger.count("txn_proposals")?, 0);
     assert_eq!(ledger.count("transactions")?, 1);
-    ledger.run("acme", &["verify"], None)?;
+    db::audit::verify_hash_chain(ledger.db.read())?;
     Ok(())
 }
 

@@ -190,7 +190,7 @@ fn skipped_replay_reports_whether_each_requested_project_is_attributed() -> Test
     );
     assert_eq!(expense_minor(&books, &oak)?, 4000);
 
-    // A replay whose line changed matches no stored line.
+    // A different journal cannot reuse the reference to request attribution.
     let mut changed = supplies(Some(&oak), Some("JOB-2"));
     changed["entries"][0]["account_code"] = json!("4000");
     changed["entries"][0]["direction"] = json!("credit");
@@ -199,10 +199,16 @@ fn skipped_replay_reports_whether_each_requested_project_is_attributed() -> Test
         .as_object_mut()
         .ok_or("entry is not an object")?
         .remove("billable");
-    let unmatched = data_of(&books.import_args(&json!([changed]), &[])?)?;
-    let attribution = &unmatched["transactions"][0]["project_attribution"][0];
-    assert_eq!(attribution["state"], "unmatched", "{attribution}");
-    assert!(attribution.get("entry").is_none(), "{attribution}");
+    let conflict = error_of(&books.import_args(&json!([changed]), &[])?)?;
+    assert_eq!(conflict["code"], "REFERENCE_CONFLICT", "{conflict}");
+    assert!(
+        conflict["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("import transaction 1: Reference 'JOB-2'")),
+        "{conflict}"
+    );
+    assert_eq!(books.count()?, 1);
+    assert_eq!(expense_minor(&books, &oak)?, 4000);
     books.data(&["verify"])?;
     Ok(())
 }
