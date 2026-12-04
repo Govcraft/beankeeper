@@ -1012,8 +1012,9 @@ skips duplicates; `error` rolls back the batch. Only `skip` and `error` are acce
 Missing references use a normalized row hash plus an occurrence ordinal,
 starting at 1 for each distinct content in the batch. Identical unreferenced
 rows are all posted; re-importing the same or an overlapping file skips matching
-occurrences and posts only additional ones. Duplicate explicit references still
-skip or error according to `--on-conflict`.
+occurrences and posts only additional ones. A JSON journal that reuses an
+explicit reference with changed date, currency, description, or lines returns
+`REFERENCE_CONFLICT` and rolls back the batch.
 See [commands.md](references/commands.md) for the full import contract.
 
 For migration through MCP, normalize exported journal entries to the same JSON

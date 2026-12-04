@@ -1367,7 +1367,9 @@ rejected. This bulk posting schema differs from the full-database export schema.
 fails with no new transactions or entries committed. `--dry-run` exercises the
 same posting and duplicate checks, including duplicates inside the batch, then
 rolls everything back. `--on-conflict skip` is the default; `error` rejects the
-entire batch on a duplicate. Only `skip` and `error` are accepted.
+entire batch on a duplicate. With `skip`, a JSON journal that reuses a
+reference with changed posting fields returns `REFERENCE_CONFLICT` and rolls
+back the batch.
 
 MCP-only clients can send the same journal array as `transactions` to
 `txn_import`. Use `dry_run: true` to check the batch before posting and keep the
