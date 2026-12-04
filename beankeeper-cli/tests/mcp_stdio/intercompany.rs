@@ -12,7 +12,7 @@ use tempfile::tempdir;
 
 use super::{
     Client, TestResult, bk, identity_client, identity_ledger, payload, posting, proposal_identity,
-    seed,
+    seed, tool_names,
 };
 
 fn second_book(path: &Path, passphrase: Option<&Path>) -> TestResult {
@@ -48,6 +48,34 @@ fn second_book(path: &Path, passphrase: Option<&Path>) -> TestResult {
     Ok(())
 }
 
+const CLI_TERMS: &[&str] = &[
+    "--json",
+    "--company",
+    "acme",
+    "txn",
+    "intercompany",
+    "--other-company",
+    "other",
+    "--debit",
+    "1000",
+    "--credit",
+    "4000",
+    "--other-debit",
+    "1000",
+    "--other-credit",
+    "2000",
+    "--amount",
+    "809.54",
+    "--currency",
+    "USD",
+    "--date",
+    "2026-01-05",
+    "-d",
+    "Shared purchase",
+    "-r",
+    "PAIR-1",
+];
+
 fn terms() -> Value {
     json!({
         "company":"acme", "other_company":"other",
@@ -64,33 +92,7 @@ fn intercompany_cli_and_mcp_return_the_same_pair_and_validate_retries() -> TestR
     seed(&path)?;
     second_book(&path, None)?;
     let first = bk(&path)?
-        .args([
-            "--json",
-            "--company",
-            "acme",
-            "txn",
-            "intercompany",
-            "--other-company",
-            "other",
-            "--debit",
-            "1000",
-            "--credit",
-            "4000",
-            "--other-debit",
-            "1000",
-            "--other-credit",
-            "2000",
-            "--amount",
-            "809.54",
-            "--currency",
-            "USD",
-            "--date",
-            "2026-01-05",
-            "-d",
-            "Shared purchase",
-            "-r",
-            "PAIR-1",
-        ])
+        .args(CLI_TERMS)
         .assert()
         .success()
         .get_output()
@@ -143,6 +145,11 @@ fn intercompany_cli_and_mcp_return_the_same_pair_and_validate_retries() -> TestR
         assert!(side["receipt_id"].as_i64().is_some());
     }
     assert_eq!(client.success("txn_reconcile", &json!({}))?, json!([]));
+    client.success(
+        "period_close",
+        &json!({"company":"other", "through":"2026-01-05"}),
+    )?;
+    assert_eq!(client.success("txn_intercompany", &terms())?, replay);
     bk(&path)?.arg("verify").assert().success();
     Ok(())
 }
@@ -163,9 +170,19 @@ fn denied_or_closed_second_book_leaves_the_first_book_unwritten() -> TestResult 
         db::audit::set_policy(grant, true)
     })?;
 
-    let mut proposer = identity_client(&path, &passphrase, proposer["token"].as_str(), false)?;
-    let refusal = proposer.call("txn_intercompany", &terms())?;
-    assert_eq!(payload(&refusal)?["code"], "FORBIDDEN");
+    let token = proposer["token"].as_str().ok_or("missing proposer token")?;
+    let mut proposer = identity_client(&path, &passphrase, Some(token), false)?;
+    let listed = proposer.request("tools/list", &json!({}))?;
+    assert!(!tool_names(&listed)?.contains("txn_intercompany"));
+    let refused = bk(&path)?
+        .arg("--passphrase-file")
+        .arg(&passphrase)
+        .args(["--agent-token", token])
+        .args(CLI_TERMS)
+        .output()?;
+    assert!(!refused.status.success());
+    let refusal: Value = serde_json::from_slice(&refused.stdout)?;
+    assert_eq!(refusal["error"]["code"], "FORBIDDEN");
     let mut admin = identity_client(&path, &passphrase, owner["token"].as_str(), false)?;
     admin.success(
         "period_close",
