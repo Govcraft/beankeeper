@@ -12,6 +12,8 @@ releases use `beankeeper-cli-vX.Y.Z`; library releases have independent versions
 - Recategorize the live destination of an earlier correction and keep both audit receipts. Undo the latest move first.
 - Post reciprocal intercompany journals with one atomic CLI or MCP call. Exact retries return the existing pair.
 - Chart spending and refunds for one expense account with `report trend --account` or MCP `report`.
+- Scope categorization rules by source bank or card account and description regex, with the existing exact and ranged amount conditions. Explicit leading account tags route statement rows to validated accounts. Invalid tags identify the row and stop the import.
+- Ledger schema v60 stores the new rule conditions and preserves existing rule history. MCP discovery adds the paired-posting tool and the new rule, trend, and transaction lookup inputs.
 
 - Added a compatibility test that flags changes to MCP tool names, input schemas, and named error codes before they reach agents.
 - Period closes record verified balance certificates, report what changed after reopening, and reject future cutoffs.
