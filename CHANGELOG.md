@@ -9,6 +9,9 @@ releases use `beankeeper-cli-vX.Y.Z`; library releases have independent versions
 - Look up a transaction by exact company-scoped reference in `txn show` and MCP `txn_show`. The MCP contract now accepts either `id` or `reference`.
 - Entry-filtered transaction lists identify the posting lines that match all filters. Reference, description and metadata searches follow recategorizations through multiple steps.
 - Financial summaries identify unresolved suspense and uncategorized entries as of the report date, with entry IDs, directions, amounts and references.
+- Recategorize the live destination of an earlier correction and keep both audit receipts. Undo the latest move first.
+- Post reciprocal intercompany journals with one atomic CLI or MCP call. Exact retries return the existing pair.
+- Chart spending and refunds for one expense account with `report trend --account` or MCP `report`.
 
 - Added a compatibility test that flags changes to MCP tool names, input schemas, and named error codes before they reach agents.
 - Period closes record verified balance certificates, report what changed after reopening, and reject future cutoffs.

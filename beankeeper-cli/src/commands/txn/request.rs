@@ -169,14 +169,7 @@ impl TxnRequest {
             Self::Post(company, request) => {
                 super::execute_linked_posting(db, &company, &request, actor)?
             }
-            Self::Intercompany(request) => {
-                TxnData::Intercompany(PostingGrant::with_db(db, actor, |grant| match grant {
-                    PostingGrant::Direct(grant) => request.post(grant),
-                    PostingGrant::Proposal(_) => Err(CliError::Forbidden(
-                        "intercompany posting requires direct ledger/post access".into(),
-                    )),
-                })?)
-            }
+            Self::Intercompany(request) => super::intercompany::post(db, actor, &request)?,
             Self::Propose(company, request) => {
                 super::execute_linked_proposal(db, &company, &request, actor)?
             }
@@ -240,16 +233,7 @@ impl TxnRequest {
             Self::List(company, request) => request.execute(db, &company)?,
             Self::Show(company, id) => show_transaction(db, company, |_, _| Ok(id))?,
             Self::ShowByReference(company, reference) => {
-                show_transaction(db, company, |reader, scope| {
-                    transactions::find_reference(reader, scope.slug(), reference.as_str())?
-                        .ok_or_else(|| {
-                            CliError::NotFound(format!(
-                                "transaction reference '{}' not found in company '{}'",
-                                reference.as_str(),
-                                scope.slug()
-                            ))
-                        })
-                })?
+                show_by_reference(db, company, &reference)?
             }
             Self::Link(company, spec) => {
                 TxnData::Linked(Granted::<Post>::with_db(db, actor, |grant| {
@@ -288,6 +272,22 @@ impl TxnRequest {
     ) -> Result<Self, CliError> {
         Self::try_from((company, command))
     }
+}
+
+fn show_by_reference(
+    db: &Db,
+    company: CompanySlug,
+    reference: &TransactionReference,
+) -> Result<TxnData, CliError> {
+    show_transaction(db, company, |reader, scope| {
+        transactions::find_reference(reader, scope.slug(), reference.as_str())?.ok_or_else(|| {
+            CliError::NotFound(format!(
+                "transaction reference '{}' not found in company '{}'",
+                reference.as_str(),
+                scope.slug()
+            ))
+        })
+    })
 }
 
 fn show_transaction(

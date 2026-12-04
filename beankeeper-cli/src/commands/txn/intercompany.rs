@@ -4,9 +4,11 @@ use beankeeper::types::{AccountCode, Currency};
 use clap::Args;
 
 use super::super::reference::TransactionReference;
-use super::{MajorAmount, TxnRequest};
+use super::{MajorAmount, TxnRequest, response::TxnData};
 use crate::cli::CalendarDateArg;
 use crate::db::{
+    Actor, Db,
+    audit::grant::PostingGrant,
     companies::CompanySlug,
     transactions::intercompany::{BookSide, IntercompanyPosting},
 };
@@ -99,4 +101,18 @@ impl TryFrom<TxnIntercompany> for TxnRequest {
             input.reference.into_inner(),
         )?))
     }
+}
+
+pub(super) fn post(
+    db: &Db,
+    actor: &Actor,
+    request: &IntercompanyPosting,
+) -> Result<TxnData, CliError> {
+    let pair = PostingGrant::with_db(db, actor, |grant| match grant {
+        PostingGrant::Direct(grant) => request.post(grant),
+        PostingGrant::Proposal(_) => Err(CliError::Forbidden(
+            "intercompany posting requires direct ledger/post access".into(),
+        )),
+    })?;
+    Ok(TxnData::Intercompany(pair))
 }
