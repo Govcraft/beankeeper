@@ -81,8 +81,8 @@ impl ToSql for ContractorTaxProfileId {
     }
 }
 
-/// Four-digit calendar tax year, such as 2025. The contractor worksheet,
-/// preview and export currently support 2025 only.
+/// Four-digit calendar tax year, such as 2025 or 2026. The contractor worksheet,
+/// preview and export support 2025 and 2026.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
 )]
@@ -140,6 +140,11 @@ impl TryFrom<TaxYear> for ReportingYearPolicy {
                 source: "https://www.irs.gov/pub/irs-prior/i1099mec--2025.pdf",
                 threshold_minor: 60_000,
             }),
+            2026 => Ok(Self {
+                year,
+                source: "https://www.irs.gov/instructions/i1099mec",
+                threshold_minor: 200_000,
+            }),
             _ => Err(ContractorTaxError::UnsupportedYear(year)),
         }
     }
@@ -175,7 +180,9 @@ pub enum ContractorTaxError {
 impl fmt::Display for ContractorTaxError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
-            Self::UnsupportedYear(year) => return write!(formatter, "tax year {year} is unsupported; select 2025"),
+            Self::UnsupportedYear(year) => {
+                return write!(formatter, "tax year {year} is unsupported; select 2025 or 2026");
+            }
             Self::InvalidId => "tax profile ID must be a valid taxprofile TypeID",
             Self::InvalidYear => "tax year must be four digits",
             Self::InvalidDetails => "W-9 details require a legal name and a valid nine-digit TIN",

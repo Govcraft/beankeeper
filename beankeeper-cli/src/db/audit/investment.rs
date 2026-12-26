@@ -5,7 +5,8 @@ use rusqlite::params;
 
 use super::{Actor, Creation, record_insert, savepoint::AuditedTx};
 use crate::db::investments::{
-    Lot, Price, Relief, ReliefId, Security, SecurityParams, StoredAtoms, get_security, minor,
+    Lot, Price, Relief, ReliefId, RestorationId, Security, SecurityParams, StoredAtoms,
+    get_security, minor,
 };
 use crate::error::CliError;
 
@@ -110,6 +111,35 @@ pub(in crate::db) fn store_reliefs(
             Creation::Lot,
             id.as_str(),
             &serde_json::json!({"relief": allocation, "date": date, "transaction_id": transaction_id}),
+        )?;
+    }
+    Ok(())
+}
+
+pub(in crate::db) fn store_restorations(
+    tx: &AuditedTx<'_>,
+    actor: &Actor,
+    company: &crate::db::companies::CompanySlug,
+    date: NaiveDate,
+    transaction_id: crate::db::ids::TransactionId,
+    relief: &[Relief],
+) -> Result<(), CliError> {
+    let conn = tx.connection();
+    for allocation in relief {
+        let id = RestorationId::new();
+        conn.execute(
+            "INSERT INTO lot_restorations(id,company_slug,lot_id,quantity,cost_basis,date,transaction_id)
+             VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            params![id, company, allocation.lot_id, StoredAtoms(allocation.quantity),
+                minor(allocation.cost_basis)?, date, transaction_id],
+        )?;
+        record_insert(
+            conn,
+            actor,
+            company,
+            Creation::Lot,
+            id.as_str(),
+            &serde_json::json!({"restoration": allocation, "date": date, "transaction_id": transaction_id}),
         )?;
     }
     Ok(())

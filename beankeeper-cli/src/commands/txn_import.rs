@@ -19,6 +19,7 @@ use sha2::{Digest, Sha256};
 use super::reference::TransactionReference;
 use super::statement_source::SourceRow;
 use crate::cli::{Cli, ImportFormat, OnConflictArg, OutputFormat, TxnImportArgs};
+use crate::db::amounts::StatementCashAmount;
 use crate::db::audit::corrections::bookkeeping::{Project as ProjectWrite, Submission};
 use crate::db::audit::projects::ProjectChange;
 use crate::db::holds::matching::{BankLine, HoldMatchOptions, match_bank_import};
@@ -326,6 +327,8 @@ struct PreparedTransaction {
     metadata: Option<db::metadata::UserAnnotations>,
     #[serde(skip)]
     reference: Option<TransactionReference>,
+    #[serde(skip)]
+    zero_cash: bool,
 }
 
 fn invalid(message: impl Into<String>) -> CliError {
@@ -370,7 +373,17 @@ fn prepare_json(
             .map(db::metadata::UserAnnotations::from_fields)
             .transpose()?,
         reference: input.reference.as_deref().map(new_reference).transpose()?,
+        zero_cash: false,
     })
+}
+
+fn statement_payee(description: &str) -> Result<db::metadata::UserAnnotations, CliError> {
+    let mut fields = serde_json::Map::new();
+    fields.insert(
+        "payee".into(),
+        serde_json::Value::String(description.to_owned()),
+    );
+    db::metadata::UserAnnotations::from_fields(fields)
 }
 
 /// A reference for a new transaction: nonempty and without the reserved prefix.
@@ -434,17 +447,38 @@ fn prepare_csv(
     bank: &str,
     suspense: &str,
 ) -> Result<PreparedTransaction, CliError> {
-    let signed = super::txn::parse_amount_to_minor(record[columns.amount].trim(), currency)?;
-    let inflow = (signed > 0) == (mapping.positive_amount == PositiveAmount::Inflow);
+    let signed = StatementCashAmount::try_from(super::txn::parse_amount_to_minor(
+        record[columns.amount].trim(),
+        currency,
+    )?)?;
+    let description = record[columns.description].to_string();
+    // Blank CSV cells mean the source row has no explicit reference.
+    let reference = columns
+        .reference
+        .map(|index| &record[index])
+        .filter(|cell| !cell.trim().is_empty())
+        .map(new_reference)
+        .transpose()?;
+    let date = parse_date(&record[columns.date], &mapping.date_format)?;
+    let metadata = Some(statement_payee(&description)?);
+    if signed.is_zero() {
+        return Ok(PreparedTransaction {
+            date,
+            description,
+            currency,
+            entries: Vec::new(),
+            metadata,
+            reference,
+            zero_cash: true,
+        });
+    }
+    let inflow = (signed.minor_units() > 0) == (mapping.positive_amount == PositiveAmount::Inflow);
     let (debit, credit) = if inflow {
         (bank, suspense)
     } else {
         (suspense, bank)
     };
-    let amount = signed
-        .checked_abs()
-        .ok_or_else(|| invalid("amount is too large"))?
-        .try_into()?;
+    let amount = signed.journal_amount()?;
     let entries = [
         (debit, DebitOrCredit::Debit),
         (credit, DebitOrCredit::Credit),
@@ -459,20 +493,14 @@ fn prepare_csv(
         project: None,
     })
     .collect();
-    // Blank CSV cells mean the source row has no explicit reference.
-    let reference = columns
-        .reference
-        .map(|index| &record[index])
-        .filter(|cell| !cell.trim().is_empty())
-        .map(new_reference)
-        .transpose()?;
     Ok(PreparedTransaction {
-        date: parse_date(&record[columns.date], &mapping.date_format)?,
-        description: record[columns.description].to_string(),
+        date,
+        description,
         currency,
         entries,
-        metadata: None,
+        metadata,
         reference,
+        zero_cash: false,
     })
 }
 
@@ -553,6 +581,7 @@ pub(crate) fn read_csv_statement(
     let mut occurrences = HashMap::new();
     read_csv(content, mapping, currency, bank, suspense, max_rows)?
         .into_iter()
+        .filter(|row| !row.zero_cash)
         .map(|mut row| {
             let reference = row_reference(&mut row, ImportFormat::Csv, &mut occurrences)?;
             let bank_entry = row
@@ -570,7 +599,7 @@ pub(crate) fn read_csv_statement(
                 description: row.description,
                 amount,
                 bank_direction: bank_entry.direction,
-                metadata: None,
+                metadata: row.metadata.map(db::metadata::UserAnnotations::into_string),
             })
         })
         .collect()
@@ -665,6 +694,7 @@ struct ImportedEntry {
 enum ImportStatus {
     Imported,
     Skipped,
+    ZeroCash,
 }
 
 struct ImportContext<'a> {
@@ -707,7 +737,7 @@ impl ImportContext<'_> {
                 .map_err(|error| import_error(index + 1, error))?;
             match outcome.status {
                 ImportStatus::Imported => result.imported += 1,
-                ImportStatus::Skipped => result.skipped += 1,
+                ImportStatus::Skipped | ImportStatus::ZeroCash => result.skipped += 1,
             }
             result.transactions.push(outcome);
         }
@@ -789,6 +819,9 @@ fn post_import(
     let skip_source = ctx.format == ImportFormat::Csv
         && ctx.strategy == transactions::ConflictStrategy::Skip
         && transactions::reference_exists(ctx.db.read(), ctx.scope.slug(), reference.as_str())?;
+    if prepared.zero_cash {
+        return record_zero_cash(ctx, prepared, reference);
+    }
     if let Some(matched) = match_csv_hold(ctx, &prepared, &reference, tags, skip_source)? {
         return Ok(matched);
     }
@@ -964,6 +997,56 @@ impl Committed {
             rule_effects: db::audit::rule_actions::RuleEffects::default(),
         })
     }
+}
+
+fn record_zero_cash(
+    ctx: &ImportContext<'_>,
+    prepared: PreparedTransaction,
+    reference: TransactionReference,
+) -> Result<ImportOutcome, CliError> {
+    let bank = ctx
+        .bank
+        .ok_or_else(|| invalid("CSV --account is required for zero-cash rows"))?;
+    accounts::require_active(ctx.scope, bank)?;
+    let already =
+        transactions::reference_exists(ctx.db.read(), ctx.scope.slug(), reference.as_str())?;
+    let recorded = if ctx.dry_run || already {
+        false
+    } else {
+        db::zero_cash::record_posted(
+            ctx.db,
+            ctx.actor,
+            ctx.scope.slug(),
+            &db::zero_cash::ZeroCashRow {
+                reference: reference.as_str().to_owned(),
+                date: prepared.date,
+                description: prepared.description.clone(),
+                account: bank.to_owned(),
+            },
+        )?
+    };
+    let existing_id =
+        transactions::find_reference(ctx.db.read(), ctx.scope.slug(), reference.as_str())?;
+    Ok(ImportOutcome {
+        id: None,
+        batch_transaction: None,
+        date: prepared.date.to_string(),
+        description: prepared.description,
+        reference: reference.into(),
+        status: if already || (!recorded && !ctx.dry_run) {
+            ImportStatus::Skipped
+        } else {
+            ImportStatus::ZeroCash
+        },
+        settlement: None,
+        contra_account: None,
+        rule: None,
+        rule_effects: db::audit::rule_actions::RuleEffects::default(),
+        settlement_link: None,
+        existing_id,
+        entries: Vec::new(),
+        project_attribution: Vec::new(),
+    })
 }
 
 /// Post one journal, or validate a skipped replay, then record its project splits.

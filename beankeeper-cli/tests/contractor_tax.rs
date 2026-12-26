@@ -339,12 +339,9 @@ fn dated_evidence_groups_party_ids_and_restricts_identity_export() -> TestResult
         );
     }
     assert!(evidence.iter().all(|row| row["posting_id"] != next_year));
-    assert!(
-        !books
-            .run(&["contractor-tax", "worksheet", "--year", "2026"], None)?
-            .status
-            .success()
-    );
+    let worksheet_2026 = books.data(&["contractor-tax", "worksheet", "--year", "2026"])?;
+    assert_eq!(worksheet_2026["policy"]["year"], 2026);
+    assert_eq!(worksheet_2026["policy"]["threshold_minor"], 200_000);
 
     let audit = books.data(&["audit", "log", "--entity", "contractor_tax_profile"])?;
     for ordinary in [&result, &worksheet, &audit] {

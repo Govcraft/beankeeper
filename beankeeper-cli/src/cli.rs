@@ -918,9 +918,18 @@ pub struct TradeArgs {
     /// Asset account carrying the investment at cost.
     #[arg(long)]
     pub asset: String,
-    /// Cash asset account for settlement.
-    #[arg(long)]
+    /// Cash asset account for settlement. Required for cash and imported settlement.
+    #[arg(long, default_value = "")]
     pub cash: String,
+    /// Settlement mode: cash (default), imported, or noncash.
+    #[arg(long, default_value = "cash")]
+    pub settlement: String,
+    /// Imported cash transaction to link when --settlement imported.
+    #[arg(long)]
+    pub from_transaction: Option<crate::db::ids::TransactionId>,
+    /// Offset account when --settlement noncash, such as wage or staking income.
+    #[arg(long)]
+    pub offset: Option<String>,
     /// Unique posting reference. A duplicate fails without changing lots.
     #[arg(long)]
     pub reference: Option<String>,
@@ -3546,6 +3555,16 @@ pub fn require_company(cli: &Cli) -> Result<&CompanySlug, CliError> {
     })
 }
 
+/// Interpretation of a reconciliation statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, Default)]
+pub enum ReconciliationMode {
+    /// Compare net cleared entries with a bank statement ending balance.
+    #[default]
+    Bank,
+    /// Compare charge clearings with an AR/AP statement's net payments.
+    Settlement,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3643,14 +3662,4 @@ mod tests {
         let cli = Cli::parse_from(["bk", "verify"]);
         assert!(!cli.is_json());
     }
-}
-
-/// Interpretation of a reconciliation statement.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, Default)]
-pub enum ReconciliationMode {
-    /// Compare net cleared entries with a bank statement ending balance.
-    #[default]
-    Bank,
-    /// Compare charge clearings with an AR/AP statement's net payments.
-    Settlement,
 }

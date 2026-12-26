@@ -1942,8 +1942,14 @@ pub(crate) struct InvestmentBuy {
     pub date: Date,
     /// Code of the asset account that carries the investment at cost.
     pub asset: Account,
-    /// Code of the cash asset account that pays for the purchase.
-    pub cash: Account,
+    /// Code of the cash asset account that pays for the purchase. Required for cash and imported settlement.
+    pub cash: Option<Account>,
+    /// Settlement mode: cash (default), imported, or noncash.
+    pub settlement: Option<String>,
+    /// Imported cash transaction to link when settlement is imported.
+    pub from_transaction: Option<TransactionId>,
+    /// Offset account when settlement is noncash, such as wage or staking income.
+    pub offset: Option<Account>,
     /// Unique reference for the posting. A reference already in use fails the call without changing any lot. Omit for none.
     pub reference: Option<Reference>,
 }
@@ -1970,8 +1976,14 @@ pub(crate) struct InvestmentSell {
     pub date: Date,
     /// Code of the asset account that carries the investment at cost.
     pub asset: Account,
-    /// Code of the cash asset account that receives the proceeds.
-    pub cash: Account,
+    /// Code of the cash asset account that receives the proceeds. Required for cash and imported settlement.
+    pub cash: Option<Account>,
+    /// Settlement mode: cash (default), imported, or noncash.
+    pub settlement: Option<String>,
+    /// Imported cash transaction to link when settlement is imported.
+    pub from_transaction: Option<TransactionId>,
+    /// Offset account when settlement is noncash.
+    pub offset: Option<Account>,
     /// Code of the revenue account for realized gains; a realized loss is debited to the same account.
     pub gain: Account,
     /// Which lots are sold: fifo (default, oldest first), lifo (newest first) or specific, which requires `lot`.

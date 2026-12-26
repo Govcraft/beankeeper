@@ -485,6 +485,7 @@ impl<S: DemoSink> Book<'_, S> {
                 date: self.generator.anchor.month_day(1, 16),
                 asset: asset.into(),
                 cash: cash.into(),
+                settlement: crate::db::investments::TradeSettlement::Cash,
                 reference: None,
             }),
         )?;

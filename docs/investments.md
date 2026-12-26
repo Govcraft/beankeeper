@@ -19,6 +19,24 @@ bk --company acme security list --json
 
 bk --company acme investment buy ABC --quantity 1.5 --cost 150.00 \
   --date 2026-01-02 --asset 1200 --cash 1010 --reference broker-buy-001
+
+When the brokerage statement already imported the cash movement, link the
+trade to that posting so cash is not counted twice:
+
+```sh
+bk --company acme investment buy ABC --quantity 1.5 --cost 150.00 \
+  --date 2026-01-02 --asset 1200 --cash 1010 \
+  --settlement imported --from-transaction 42
+```
+
+RSU vests, staking rewards, and other zero-cash acquisitions use a non-cash
+offset such as wage or staking income. Cost is the vesting-date or receipt
+fair-market value:
+
+```sh
+bk --company acme investment buy CCLD --quantity 75 --cost 11730.35 \
+  --date 2025-02-18 --asset 1200 --settlement noncash --offset 4000
+```
 bk --company acme investment lots ABC --json
 bk --company acme investment sell ABC --quantity 0.5 --proceeds 60.00 \
   --date 2026-02-02 --asset 1200 --cash 1010 --gain 4100 \
@@ -97,12 +115,13 @@ Security, price, lot, and relief creations append hash-chained audit snapshots,
 with the named actor or MCP principal. Buy/sell monetary transactions use the
 existing audited posting path. Migration 17 preserves existing audit hashes and
 posting protection triggers. Investment tables reject updates, deletes, and
-replacement inserts. A generic `txn reverse` is rejected for investment trades,
-even if their descriptive metadata is changed: a monetary reversal alone would
-not restore quantities. Trade corrections need a future lot-aware operation.
+replacement inserts. `txn reverse` is lot-aware for investment trades: it posts
+the monetary mirror and restores or exhausts the affected lots. Reverse the
+latest trade for that security and account first. A purchase whose shares have
+already been sold is refused.
 
 Keep the SQLite database as the complete backup. The existing ledger export
 contains monetary postings, without the security, lot, and price tables.
 
-Splits, dividends, corporate actions, wash sales, lot-level tax forms, trade
-corrections, and price revisions remain follow-up work.
+Splits, dividends, corporate actions, wash sales, lot-level tax forms, and
+price revisions remain follow-up work.

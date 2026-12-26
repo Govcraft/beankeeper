@@ -68,48 +68,6 @@ pub fn should_use_color(no_color_flag: bool) -> bool {
     std::io::stdout().is_terminal()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn trial_balance_renderers_reject_totals_outside_the_supported_range() {
-        let accounts = [
-            BalanceRow {
-                code: "1000".into(),
-                name: "Cash".into(),
-                account_type: beankeeper::types::AccountType::Asset,
-                debit_total: i64::MAX,
-                credit_total: 0,
-            },
-            BalanceRow {
-                code: "1100".into(),
-                name: "Receivables".into(),
-                account_type: beankeeper::types::AccountType::Asset,
-                debit_total: 1,
-                credit_total: 0,
-            },
-        ];
-        let meta = json::meta(
-            crate::operation::Operation::ReportTrialBalance,
-            Some("acme"),
-        );
-        assert!(matches!(
-            json::render_trial_balance(&accounts, beankeeper::types::Currency::USD, meta),
-            Err(CliError::Validation(_))
-        ));
-        assert!(matches!(
-            table::render_trial_balance(&accounts, beankeeper::types::Currency::USD, false, None),
-            Err(CliError::Validation(_))
-        ));
-    }
-
-    #[test]
-    fn no_color_flag_disables_color() {
-        assert!(!should_use_color(true));
-    }
-}
-
 /// A navigation target for Desktop hosts that expose the transaction register.
 #[derive(Debug, Clone, serde::Serialize)]
 pub(crate) struct DesktopRegister {
@@ -175,5 +133,47 @@ impl ImportSettlement {
                 (Some(date), Some(date)),
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trial_balance_renderers_reject_totals_outside_the_supported_range() {
+        let accounts = [
+            BalanceRow {
+                code: "1000".into(),
+                name: "Cash".into(),
+                account_type: beankeeper::types::AccountType::Asset,
+                debit_total: i64::MAX,
+                credit_total: 0,
+            },
+            BalanceRow {
+                code: "1100".into(),
+                name: "Receivables".into(),
+                account_type: beankeeper::types::AccountType::Asset,
+                debit_total: 1,
+                credit_total: 0,
+            },
+        ];
+        let meta = json::meta(
+            crate::operation::Operation::ReportTrialBalance,
+            Some("acme"),
+        );
+        assert!(matches!(
+            json::render_trial_balance(&accounts, beankeeper::types::Currency::USD, meta),
+            Err(CliError::Validation(_))
+        ));
+        assert!(matches!(
+            table::render_trial_balance(&accounts, beankeeper::types::Currency::USD, false, None),
+            Err(CliError::Validation(_))
+        ));
+    }
+
+    #[test]
+    fn no_color_flag_disables_color() {
+        assert!(!should_use_color(true));
     }
 }

@@ -95,6 +95,11 @@ investment_id!(
     ReliefId,
     "relief"
 );
+investment_id!(
+    #[doc = "An immutable restoration of shares after a reversed sale."]
+    RestorationId,
+    "restore"
+);
 
 /// Valid lot-selection modes for a disposal.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -242,6 +247,54 @@ pub struct Price {
     pub price: NonNegativeMoney,
 }
 
+/// How an investment trade settles against cash already on the books.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum TradeSettlement {
+    /// Post the cash leg of the trade. Use this when the statement has not
+    /// already imported the cash movement.
+    #[default]
+    Cash,
+    /// Cash was already imported. Verify that posting and settle against its
+    /// contra account so cash is not counted twice.
+    Imported(super::ids::TransactionId),
+    /// No cash moved. Post the investment against `offset`, such as wage or
+    /// staking income for an RSU vest or reward lot.
+    NonCash { offset: String },
+}
+
+impl TradeSettlement {
+    /// Parse CLI or MCP settlement flags into a validated settlement.
+    ///
+    /// # Errors
+    /// Returns [`CliError`] when imported settlement has no transaction or
+    /// non-cash settlement has no offset account.
+    pub fn from_flags(
+        kind: Option<&str>,
+        from_transaction: Option<super::ids::TransactionId>,
+        offset: Option<String>,
+    ) -> Result<Self, CliError> {
+        match kind.unwrap_or("cash") {
+            "cash" => {
+                if from_transaction.is_some() || offset.is_some() {
+                    return Err(invalid(
+                        "cash settlement does not take --from-transaction or --offset",
+                    ));
+                }
+                Ok(Self::Cash)
+            }
+            "imported" => from_transaction
+                .map(Self::Imported)
+                .ok_or_else(|| invalid("imported settlement requires --from-transaction")),
+            "noncash" | "non-cash" => offset
+                .map(|offset| Self::NonCash { offset })
+                .ok_or_else(|| invalid("noncash settlement requires --offset")),
+            other => Err(invalid(format!(
+                "settlement must be cash, imported, or noncash, got '{other}'"
+            ))),
+        }
+    }
+}
+
 /// Purchase inputs. Cost is the total cash paid, including any fees.
 pub struct BuyParams {
     pub symbol: String,
@@ -250,6 +303,7 @@ pub struct BuyParams {
     pub date: NaiveDate,
     pub asset: String,
     pub cash: String,
+    pub settlement: TradeSettlement,
     pub reference: Option<String>,
 }
 
@@ -261,6 +315,7 @@ pub struct SellParams {
     pub date: NaiveDate,
     pub asset: String,
     pub cash: String,
+    pub settlement: TradeSettlement,
     pub gain: String,
     pub selection: LotSelection,
     pub reference: Option<String>,
@@ -530,6 +585,9 @@ fn check_trade(
         "SELECT acquired_date FROM investment_lots WHERE company_slug=?1 AND symbol=?2 AND asset=?3
          UNION ALL
          SELECT r.date FROM lot_reliefs r JOIN investment_lots l ON l.id=r.lot_id
+         WHERE l.company_slug=?1 AND l.symbol=?2 AND l.asset=?3
+         UNION ALL
+         SELECT r.date FROM lot_restorations r JOIN investment_lots l ON l.id=r.lot_id
          WHERE l.company_slug=?1 AND l.symbol=?2 AND l.asset=?3",
     )?;
     for previous in statement.query_map(params![company, symbol, asset], |row| row.get(0))? {
@@ -575,6 +633,80 @@ fn check_assets(
         checked_account(conn, company, asset, AccountType::Asset, error)?,
         checked_account(conn, company, cash, AccountType::Asset, error)?,
     ])
+}
+
+fn posting_account(
+    conn: ReadConn<'_>,
+    company: &crate::db::companies::CompanySlug,
+    code: &str,
+) -> Result<Account, CliError> {
+    super::accounts::row_to_account(&super::accounts::get_account(
+        &crate::db::companies::Company::bind(conn, company.clone())?,
+        code,
+    )?)
+}
+
+#[derive(Clone, Copy)]
+struct SettlementNeed<'a> {
+    asset: &'a str,
+    cash: &'a str,
+    settlement: &'a TradeSettlement,
+    date: NaiveDate,
+    amount: NonNegativeMoney,
+    cash_direction: DebitOrCredit,
+}
+
+fn resolve_settlement_account(
+    conn: ReadConn<'_>,
+    company: &crate::db::companies::CompanySlug,
+    need: SettlementNeed<'_>,
+) -> Result<Account, CliError> {
+    match need.settlement {
+        TradeSettlement::Cash => {
+            let [_asset, cash] = check_assets(conn, company, need.asset, need.cash)?;
+            Ok(cash)
+        }
+        TradeSettlement::Imported(transaction_id) => {
+            imported_contra(conn, company, *transaction_id, &need)
+        }
+        TradeSettlement::NonCash { offset } => {
+            if offset == need.asset {
+                return Err(invalid("asset and offset accounts must be distinct"));
+            }
+            posting_account(conn, company, offset)
+        }
+    }
+}
+
+fn imported_contra(
+    conn: ReadConn<'_>,
+    company: &crate::db::companies::CompanySlug,
+    transaction_id: super::ids::TransactionId,
+    need: &SettlementNeed<'_>,
+) -> Result<Account, CliError> {
+    let scope = crate::db::companies::Company::bind(conn, company.clone())?;
+    let (posted, entries) = super::transactions::get_transaction(&scope, transaction_id)?;
+    if posted.date != need.date {
+        return Err(invalid(
+            "imported settlement transaction date must match the trade date",
+        ));
+    }
+    let cash_minor = minor(need.amount)?;
+    let cash_line = entries.iter().find(|entry| {
+        entry.account_code == need.cash
+            && entry.direction == need.cash_direction
+            && entry.amount.minor_units() == cash_minor
+    });
+    if cash_line.is_none() {
+        return Err(invalid(
+            "imported settlement transaction must move the trade cash amount on the cash account",
+        ));
+    }
+    let contra = entries
+        .iter()
+        .find(|entry| entry.account_code != need.cash)
+        .ok_or_else(|| invalid("imported settlement transaction has no contra account"))?;
+    posting_account(conn, company, &contra.account_code)
 }
 
 struct TradeEntry<'a> {
@@ -649,11 +781,34 @@ pub fn buy(
     grant.mutate("sp_investment_buy", |tx, actor| {
         let reader = tx.read();
         let security = check_trade(reader, company, &p.symbol, &p.asset, p.date)?;
-        let [asset, cash] = check_assets(reader, company, &p.asset, &p.cash)?;
+        let asset = checked_account(
+            reader,
+            company,
+            &p.asset,
+            AccountType::Asset,
+            "investment and cash accounts must have type asset",
+        )?;
+        let cash = resolve_settlement_account(
+            reader,
+            company,
+            SettlementNeed {
+                asset: &p.asset,
+                cash: &p.cash,
+                settlement: &p.settlement,
+                date: p.date,
+                amount: p.cost.nonnegative(),
+                cash_direction: DebitOrCredit::Credit,
+            },
+        )?;
         let lot_id = LotId::new();
         let metadata = serde_json::json!({
             "investment": "buy", "symbol": p.symbol, "lot_id": lot_id,
-            "quantity": p.quantity.to_string()
+            "quantity": p.quantity.to_string(),
+            "settlement": match &p.settlement {
+                TradeSettlement::Cash => "cash",
+                TradeSettlement::Imported(_) => "imported",
+                TradeSettlement::NonCash { .. } => "noncash",
+            }
         })
         .to_string();
         let entries = [
@@ -709,8 +864,12 @@ fn lots_at(
         "SELECT id,asset,quantity,cost_basis,acquired_date,transaction_id
          FROM investment_lots WHERE company_slug=?1 AND symbol=?2",
     )?;
-    let mut reliefs =
-        conn.prepare_cached("SELECT quantity,cost_basis,date FROM lot_reliefs WHERE lot_id=?1")?;
+    let mut reliefs = conn.prepare_cached(
+        "SELECT quantity,cost_basis,date,transaction_id FROM lot_reliefs WHERE lot_id=?1",
+    )?;
+    let mut restorations = conn.prepare_cached(
+        "SELECT quantity,cost_basis,date,transaction_id FROM lot_restorations WHERE lot_id=?1",
+    )?;
     let mut rows = stmt.query(params![company, security.symbol])?;
     let mut lots = Vec::new();
     while let Some(row) = rows.next()? {
@@ -727,21 +886,48 @@ fn lots_at(
             })?;
         let mut remaining = original.quantity();
         let mut basis = original_basis.nonnegative();
+        let mut events = Vec::new();
         let mut relieved = reliefs.query([&id])?;
         while let Some(relief) = relieved.next()? {
             let StoredDate(relief_date) = relief.get(2)?;
             if cutoff.is_some_and(|cutoff| relief_date > cutoff) {
                 continue;
             }
-            let StoredAtoms(relieved_quantity) = relief.get(0)?;
-            remaining = remaining
-                .checked_sub(relieved_quantity.into())
-                .map_err(domain)?;
-            basis = basis
-                .checked_sub(stored_money(relief.get(1)?, security.currency)?)
-                .map_err(|error| {
+            events.push((
+                relief_date,
+                relief.get::<_, i64>(3)?,
+                false,
+                relief.get::<_, StoredAtoms>(0)?.0,
+                stored_money(relief.get(1)?, security.currency)?,
+            ));
+        }
+        let mut restored = restorations.query([&id])?;
+        while let Some(restoration) = restored.next()? {
+            let StoredDate(restoration_date) = restoration.get(2)?;
+            if cutoff.is_some_and(|cutoff| restoration_date > cutoff) {
+                continue;
+            }
+            events.push((
+                restoration_date,
+                restoration.get::<_, i64>(3)?,
+                true,
+                restoration.get::<_, StoredAtoms>(0)?.0,
+                stored_money(restoration.get(1)?, security.currency)?,
+            ));
+        }
+        events.sort_by(|left, right| left.0.cmp(&right.0).then(left.1.cmp(&right.1)));
+        for (_, _, restore, quantity, amount) in events {
+            if restore {
+                remaining = remaining.checked_add(quantity.quantity()).map_err(domain)?;
+                basis = basis.checked_add(amount).map_err(|error| {
                     CliError::Database(format!("invalid stored lot basis: {error}"))
                 })?;
+            } else {
+                remaining = remaining.checked_sub(quantity.into()).map_err(domain)?;
+                basis = basis.checked_sub(amount).map_err(|error| {
+                    CliError::Database(format!("invalid stored lot basis: {error}"))
+                })?;
+            }
         }
         lots.push(Lot {
             currency: security.currency,
@@ -878,7 +1064,25 @@ pub fn sell(
         let reader = tx.read();
         let security = check_trade(reader, company, &p.symbol, &p.asset, p.date)?;
         require_currency(p.proceeds.money(), security.currency)?;
-        let [asset, cash] = check_assets(reader, company, &p.asset, &p.cash)?;
+        let asset = checked_account(
+            reader,
+            company,
+            &p.asset,
+            AccountType::Asset,
+            "investment and cash accounts must have type asset",
+        )?;
+        let cash = resolve_settlement_account(
+            reader,
+            company,
+            SettlementNeed {
+                asset: &p.asset,
+                cash: &p.cash,
+                settlement: &p.settlement,
+                date: p.date,
+                amount: p.proceeds,
+                cash_direction: DebitOrCredit::Debit,
+            },
+        )?;
         let gain_account = checked_account(
             reader,
             company,
@@ -929,6 +1133,129 @@ pub fn sell(
             relief,
         })
     })
+}
+
+/// Restore lots after a monetary reversal of an investment trade.
+///
+/// # Errors
+/// Refuses a trade that is not the latest event for its security and account,
+/// a buy whose shares have already been sold, or a missing lot history.
+pub(in crate::db) fn apply_lot_reversal(
+    tx: &AuditedTx<'_>,
+    actor: &Actor,
+    company: &crate::db::companies::CompanySlug,
+    original_id: super::ids::TransactionId,
+    reversal_id: super::ids::TransactionId,
+    date: NaiveDate,
+) -> Result<(), CliError> {
+    let reader = tx.read();
+    let bought: Option<(LotId, String, String, PositiveQuantity, i64)> = reader
+        .query_row(
+            "SELECT id, symbol, asset, quantity, cost_basis FROM investment_lots
+             WHERE company_slug=?1 AND transaction_id=?2",
+            params![company, original_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get::<_, StoredAtoms>(3)?.0,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    if let Some((lot_id, symbol, asset, quantity, basis)) = bought {
+        require_latest_trade(reader, company, &symbol, &asset, original_id)?;
+        let lots = list_lots(
+            &crate::db::companies::Company::bind(reader, company.clone())?,
+            &symbol,
+        )?;
+        let lot = lots
+            .iter()
+            .find(|lot| lot.id == lot_id)
+            .ok_or_else(|| invalid("reversed purchase lot is missing"))?;
+        if lot.remaining_quantity != quantity.quantity() {
+            return Err(invalid(
+                "cannot reverse a purchase whose shares have already been sold",
+            ));
+        }
+        let relief = [Relief {
+            lot_id,
+            quantity,
+            cost_basis: stored_money(basis, lot.currency)?,
+        }];
+        audit::investment::store_reliefs(tx, actor, company, date, reversal_id, &relief)?;
+    } else {
+        let mut stmt = reader.prepare_cached(
+            "SELECT r.lot_id, r.quantity, r.cost_basis, l.symbol, l.asset
+             FROM lot_reliefs r JOIN investment_lots l ON l.id=r.lot_id
+             WHERE r.company_slug=?1 AND r.transaction_id=?2",
+        )?;
+        let mut relief = Vec::new();
+        let mut position = None;
+        let mut rows = stmt.query(params![company, original_id])?;
+        while let Some(row) = rows.next()? {
+            position = Some((row.get::<_, String>(3)?, row.get::<_, String>(4)?));
+            relief.push(Relief {
+                lot_id: row.get(0)?,
+                quantity: row.get::<_, StoredAtoms>(1)?.0,
+                cost_basis: stored_money(row.get(2)?, Currency::USD)?,
+            });
+        }
+        let Some((symbol, asset)) = position else {
+            return Ok(());
+        };
+        require_latest_trade(reader, company, &symbol, &asset, original_id)?;
+        let security = get_security(
+            &crate::db::companies::Company::bind(reader, company.clone())?,
+            &symbol,
+        )?;
+        for allocation in &mut relief {
+            allocation.cost_basis = NonNegativeMoney::new(Money::from_minor(
+                i128::from(minor(allocation.cost_basis)?),
+                security.currency,
+            ))
+            .map_err(money_error)?;
+        }
+        audit::investment::store_restorations(tx, actor, company, date, reversal_id, &relief)?;
+    }
+    tx.connection().execute(
+        "INSERT INTO investment_trade_reversals(original_transaction_id, reversal_transaction_id, company_slug)
+         VALUES (?1, ?2, ?3)",
+        params![original_id, reversal_id, company],
+    )?;
+    Ok(())
+}
+
+fn require_latest_trade(
+    conn: ReadConn<'_>,
+    company: &crate::db::companies::CompanySlug,
+    symbol: &str,
+    asset: &str,
+    original_id: super::ids::TransactionId,
+) -> Result<(), CliError> {
+    let latest: Option<i64> = conn.query_row(
+        "SELECT MAX(transaction_id) FROM (
+             SELECT transaction_id FROM investment_lots
+              WHERE company_slug=?1 AND symbol=?2 AND asset=?3
+                AND transaction_id NOT IN (SELECT original_transaction_id FROM investment_trade_reversals)
+             UNION ALL
+             SELECT r.transaction_id FROM lot_reliefs r
+               JOIN investment_lots l ON l.id=r.lot_id
+              WHERE l.company_slug=?1 AND l.symbol=?2 AND l.asset=?3
+                AND r.transaction_id NOT IN (SELECT original_transaction_id FROM investment_trade_reversals)
+                AND r.transaction_id NOT IN (SELECT reversal_transaction_id FROM investment_trade_reversals)
+         )",
+        params![company, symbol, asset],
+        |row| row.get(0),
+    )?;
+    if latest != Some(original_id.get()) {
+        return Err(invalid(
+            "reverse the latest investment trade for this security and account first",
+        ));
+    }
+    Ok(())
 }
 
 /// Compute positions and latest price on or before `as_of`. No ledger writes.

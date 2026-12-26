@@ -541,7 +541,6 @@ fn csv_rejects_invalid_headers_records_amounts_and_accounts() -> TestResult {
             "duplicate CSV header",
         ),
         ("date,description,amount\n2026-01-01,Missing\n", "CSV row 2"),
-        ("date,description,amount\n2026-01-01,Zero,0\n", "zero"),
         (
             "date,description,amount\n2026-01-01,Precision,0.001\n",
             "decimal places",

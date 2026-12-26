@@ -2071,6 +2071,7 @@ pub enum ReversalBlock {
     /// An original entry or clearing is reconciled.
     Reconciled(TransactionId),
     /// The posting changed the investment lot ledger.
+    #[allow(dead_code)]
     InvestmentTrade,
     /// A reversal is already a correction and cannot be reversed.
     ReversalOfUndo(TransactionId),
@@ -2261,6 +2262,9 @@ fn reverse_in_scope(
             "reversal was unexpectedly skipped".into(),
         ));
     };
+    if is_investment_trade(conn, p.id)? {
+        super::investments::apply_lot_reversal(tx, actor, p.company_slug, p.id, reversal_id, date)?;
+    }
     projects::mirror_reversal(tx, actor, &company, p.id, reversal_id, date)?;
     let updated = reversed_metadata(original.metadata.as_deref(), reversal_id);
     conn.execute(
@@ -2297,7 +2301,6 @@ fn reverse_in_scope(
 fn check_subledger_reversal(scope: &Company<'_>, id: TransactionId) -> Result<(), CliError> {
     let reader = scope.read();
     let company = scope.slug();
-    reject_investment_reversal(reader.connection(), id)?;
     payroll::reject_generic_reversal(reader, id)?;
     if super::fixed_assets::protects(reader, company, id)? {
         return Err(CliError::Validation(
@@ -3562,13 +3565,6 @@ fn edited_metadata(
         }
     }
     Ok((after, changed))
-}
-
-fn reject_investment_reversal(conn: &Connection, id: TransactionId) -> Result<(), CliError> {
-    if is_investment_trade(conn, id)? {
-        return Err(CliError::ReversalBlocked(ReversalBlock::InvestmentTrade));
-    }
-    Ok(())
 }
 
 fn is_investment_trade(conn: &Connection, id: TransactionId) -> Result<bool, CliError> {

@@ -179,6 +179,7 @@ fn seed_investments<S: DemoSink>(
                 date: anchor.month_day(months_back, 10),
                 asset: "1200".into(),
                 cash: "1100".into(),
+                settlement: investments::TradeSettlement::Cash,
                 reference: Some(reference.into()),
             }),
         )?;
@@ -193,6 +194,7 @@ fn seed_investments<S: DemoSink>(
             date: anchor.month_day(0, 10),
             asset: "1200".into(),
             cash: "1100".into(),
+            settlement: investments::TradeSettlement::Cash,
             gain: "4100".into(),
             selection: investments::LotSelection::Fifo,
             reference: Some("PR-SELL-001".into()),

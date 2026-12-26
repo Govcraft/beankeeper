@@ -148,6 +148,7 @@ fn purchase(shares: &str, cost: i64, day: &str) -> Result<BuyParams, CliError> {
         date: date(day)?,
         asset: "1200".into(),
         cash: "1000".into(),
+        settlement: investments::TradeSettlement::Cash,
         reference: None,
     })
 }
@@ -160,6 +161,7 @@ fn sale(shares: &str, proceeds: i64, day: &str) -> Result<SellParams, CliError> 
         date: date(day)?,
         asset: "1200".into(),
         cash: "1000".into(),
+        settlement: investments::TradeSettlement::Cash,
         gain: "4000".into(),
         selection: LotSelection::Fifo,
         reference: None,
@@ -644,56 +646,40 @@ fn investment_records_cannot_be_updated_deleted_or_replaced() -> TestResult {
 }
 
 #[test]
-fn generic_reversals_reject_linked_trades_after_metadata_annotations() -> TestResult {
-    use beankeeper_cli::db::metadata::MetadataEdit;
-
+fn lot_aware_reversal_restores_sale_then_purchase() -> TestResult {
     let db = fixture()?;
     let actor = Actor::new("investment-test".parse()?);
     let bought = buy(&db, &actor, "acme", &purchase("2", 200, "2026-01-01")?)?;
     let sold = sell(&db, &actor, "acme", &sale("1", 150, "2026-01-02")?)?;
-    for id in [bought.transaction_id, sold.transaction_id] {
-        Granted::<Post>::with_db(&db, &actor, |grant| {
-            audit::edit_metadata(
+    let reverse = |id| {
+        Granted::<beankeeper_cli::identity::Reverse>::with_db(&db, &actor, |grant| {
+            audit::reverse_transaction(
                 grant,
-                &"acme".parse()?,
-                audit::MetadataTarget::Id(id),
-                &MetadataEdit::Unset(vec!["investment".into()]),
+                &audit::ReverseTransactionParams {
+                    company_slug: &"acme".parse()?,
+                    id,
+                    date: "2026-01-03".parse().map_err(|error: chrono::ParseError| {
+                        CliError::Validation(error.to_string())
+                    })?,
+                    description: None,
+                    reference: None,
+                },
             )
-        })?;
-        let before = state(&db)?;
-        let reversal =
-            Granted::<beankeeper_cli::identity::Reverse>::with_db(&db, &actor, |grant| {
-                audit::reverse_transaction(
-                    grant,
-                    &audit::ReverseTransactionParams {
-                        company_slug: &"acme".parse()?,
-                        id,
-                        date: "2026-01-03".parse().map_err(|error: chrono::ParseError| {
-                            CliError::Validation(error.to_string())
-                        })?,
-                        description: None,
-                        reference: None,
-                    },
-                )
-            });
-        let Err(error) = reversal else {
-            return Err(CliError::Validation(
-                "expected a generic reversal of a trade to fail".into(),
-            ));
-        };
-        assert!(
-            error
-                .to_string()
-                .contains("investment trades require a lot-aware correction")
-        );
-        assert_eq!(state(&db)?, before);
-    }
+        })
+    };
+    reverse(sold.transaction_id)?;
     let lots = investments::list_lots(
         &beankeeper_cli::db::companies::Company::bind(db.read(), "acme".parse()?)?,
         "ABC",
     )?;
-    assert_eq!(lots[0].remaining_quantity.to_string(), "1");
-    assert_eq!(minor(lots[0].remaining_cost_basis), 100);
+    assert_eq!(lots[0].remaining_quantity.to_string(), "2");
+    assert_eq!(minor(lots[0].remaining_cost_basis), 200);
+    reverse(bought.transaction_id)?;
+    let lots = investments::list_lots(
+        &beankeeper_cli::db::companies::Company::bind(db.read(), "acme".parse()?)?,
+        "ABC",
+    )?;
+    assert_eq!(lots[0].remaining_quantity.to_string(), "0");
     verify(&db)
 }
 

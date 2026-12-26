@@ -31,7 +31,7 @@ use crate::{
     request::LedgerRequest,
 };
 
-/// Prepare a reviewed 2025 US contractor worksheet.
+/// Prepare a reviewed 2025 or 2026 US contractor worksheet.
 #[derive(Debug, Clone, Subcommand)]
 pub enum ContractorTaxCommand {
     /// Review an actual posted payment, or replace its reviewed classification.

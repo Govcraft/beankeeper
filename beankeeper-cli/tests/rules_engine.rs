@@ -776,13 +776,14 @@ fn csv_skips_duplicates_before_evaluating_changed_rules() -> TestResult {
     assert_eq!(result["skipped"], 1);
     assert_eq!(result["imported"], 1);
     assert_eq!(ledger.count("transactions")?, 2);
-    let invalid_source = ledger.import(
+    let replayed_zero = data(&ledger.import(
         "acme",
         "bank.csv",
         "date,description,amount,reference\n2026-03-15,Coffee,0,coffee-1\n",
         BANK,
-    )?;
-    assert_eq!(invalid_source.status.code(), Some(3));
+    )?)?;
+    assert_eq!(replayed_zero["skipped"], 1);
+    assert_eq!(ledger.count("transactions")?, 2);
     Ok(())
 }
 
