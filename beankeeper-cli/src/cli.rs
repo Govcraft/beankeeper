@@ -3555,6 +3555,16 @@ pub fn require_company(cli: &Cli) -> Result<&CompanySlug, CliError> {
     })
 }
 
+/// Interpretation of a reconciliation statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, Default)]
+pub enum ReconciliationMode {
+    /// Compare net cleared entries with a bank statement ending balance.
+    #[default]
+    Bank,
+    /// Compare charge clearings with an AR/AP statement's net payments.
+    Settlement,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3652,14 +3662,4 @@ mod tests {
         let cli = Cli::parse_from(["bk", "verify"]);
         assert!(!cli.is_json());
     }
-}
-
-/// Interpretation of a reconciliation statement.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, Default)]
-pub enum ReconciliationMode {
-    /// Compare net cleared entries with a bank statement ending balance.
-    #[default]
-    Bank,
-    /// Compare charge clearings with an AR/AP statement's net payments.
-    Settlement,
 }
