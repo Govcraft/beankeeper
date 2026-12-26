@@ -239,11 +239,10 @@ pub fn detect_format(path: impl AsRef<Path>) -> Result<ImportFormat, OfxImportEr
     }
 }
 
-/// Build the metadata JSON string for an OFX transaction type.
+/// Build the metadata JSON string for an OFX transaction type and payee.
 #[must_use]
-fn build_metadata_json(ofx_type: &str) -> String {
-    // Simple enough to avoid pulling in serde_json for one field.
-    format!(r#"{{"ofx_type":"{ofx_type}"}}"#)
+fn build_metadata_json(ofx_type: &str, payee: &str) -> String {
+    serde_json::json!({"ofx_type": ofx_type, "payee": payee}).to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -307,7 +306,10 @@ pub(crate) fn prepare_transaction(
             },
         )?;
     let payee = txn.name().and_then(|name| name.parse().ok());
-    let metadata = build_metadata_json(&txn.transaction_type().to_string());
+    let metadata = build_metadata_json(
+        &txn.transaction_type().to_string(),
+        txn.name().unwrap_or(""),
+    );
 
     Ok(Some(PreparedTransaction {
         date,
@@ -1033,11 +1035,17 @@ mod tests {
 
     #[test]
     fn metadata_json_check() {
-        assert_eq!(build_metadata_json("CHECK"), r#"{"ofx_type":"CHECK"}"#);
+        assert_eq!(
+            build_metadata_json("CHECK", "Coffee"),
+            r#"{"ofx_type":"CHECK","payee":"Coffee"}"#
+        );
     }
 
     #[test]
     fn metadata_json_debit() {
-        assert_eq!(build_metadata_json("DEBIT"), r#"{"ofx_type":"DEBIT"}"#);
+        assert_eq!(
+            build_metadata_json("DEBIT", "Vendor"),
+            r#"{"ofx_type":"DEBIT","payee":"Vendor"}"#
+        );
     }
 }

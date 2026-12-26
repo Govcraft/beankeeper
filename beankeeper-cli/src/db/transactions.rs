@@ -30,7 +30,10 @@ pub(crate) fn reference_exists(
     company: &crate::db::companies::CompanySlug,
     reference: &str,
 ) -> Result<bool, CliError> {
-    Ok(find_reference(conn, company, reference)?.is_some())
+    if find_reference(conn, company, reference)?.is_some() {
+        return Ok(true);
+    }
+    crate::db::zero_cash::exists(conn, company, reference)
 }
 
 pub(crate) fn find_reference(

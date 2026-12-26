@@ -1,14 +1,16 @@
-# 2025 US contractor payment worksheet
+# US contractor payment worksheet
 
 Use this worksheet to prepare ordinary USD payments for Form 1099-NEC Box 1.
-It applies the IRS's 2025 $600 aggregate threshold per recipient. Direct
-payments for business services can qualify. Payment card and qualifying
-third-party network payments belong to the processor's reporting workflow.
-Corporate payments are usually outside Box 1, with an exception for legal
-services. Missing W-9 details, ambiguous payment methods, unsupported
-classifications and backup withholding go to preparer review. Treat uncertain
-processor status as unknown. Supported rule versions are fixed to the stated
-calendar year. [2025 IRS instructions for Forms 1099-MISC and 1099-NEC](https://www.irs.gov/pub/irs-prior/i1099mec--2025.pdf)
+It applies the IRS aggregate threshold for the selected year: $600 for 2025
+and $2,000 for 2026. Direct payments for business services can qualify. Payment
+card and qualifying third-party network payments belong to the processor's
+reporting workflow. Corporate payments are usually outside Box 1, with an
+exception for legal services. Missing W-9 details, ambiguous payment methods,
+unsupported classifications and backup withholding go to preparer review.
+Treat uncertain processor status as unknown. Supported rule versions are fixed
+to the stated calendar year.
+[2025 IRS instructions](https://www.irs.gov/pub/irs-prior/i1099mec--2025.pdf) ·
+[2026 IRS instructions](https://www.irs.gov/instructions/i1099mec)
 
 ## Review actual payments
 
@@ -41,6 +43,7 @@ bk --company acme contractor-tax review --payment '{
 }'
 bk --company acme --json contractor-tax worksheet --year 2025
 bk --company acme --json contractor-tax preview --year 2025
+bk --company acme --json contractor-tax worksheet --year 2026
 ```
 
 To revise a review, pass its current `--expected-receipt` and a reason

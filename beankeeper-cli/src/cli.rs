@@ -918,9 +918,18 @@ pub struct TradeArgs {
     /// Asset account carrying the investment at cost.
     #[arg(long)]
     pub asset: String,
-    /// Cash asset account for settlement.
-    #[arg(long)]
+    /// Cash asset account for settlement. Required for cash and imported settlement.
+    #[arg(long, default_value = "")]
     pub cash: String,
+    /// Settlement mode: cash (default), imported, or noncash.
+    #[arg(long, default_value = "cash")]
+    pub settlement: String,
+    /// Imported cash transaction to link when --settlement imported.
+    #[arg(long)]
+    pub from_transaction: Option<crate::db::ids::TransactionId>,
+    /// Offset account when --settlement noncash, such as wage or staking income.
+    #[arg(long)]
+    pub offset: Option<String>,
     /// Unique posting reference. A duplicate fails without changing lots.
     #[arg(long)]
     pub reference: Option<String>,

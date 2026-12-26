@@ -79,12 +79,26 @@ impl TryFrom<inputs::InvestmentBuy> for InvestmentRequest {
     type Error = CliError;
 
     fn try_from(input: inputs::InvestmentBuy) -> Result<Self, Self::Error> {
+        let offset = input
+            .offset
+            .map(|account| account.into_inner().as_str().to_owned());
+        let settlement = crate::db::investments::TradeSettlement::from_flags(
+            input.settlement.as_deref(),
+            input.from_transaction,
+            offset.clone(),
+        )?;
+        let cash = input
+            .cash
+            .map(Text::into_inner)
+            .or_else(|| offset.as_deref().and_then(|code| code.parse().ok()))
+            .ok_or_else(|| CliError::Validation("cash or offset account is required".into()))?;
         let trade = TradeRequest {
             symbol: input.symbol.into_inner(),
             quantity: input.quantity.into_inner(),
             date: input.date.into_inner().date(),
             asset: input.asset.into_inner(),
-            cash: input.cash.into_inner(),
+            cash,
+            settlement,
             reference: input.reference.map(Text::into_inner),
         };
         Ok(Self::Buy(
@@ -99,12 +113,26 @@ impl TryFrom<inputs::InvestmentSell> for InvestmentRequest {
     type Error = CliError;
 
     fn try_from(input: inputs::InvestmentSell) -> Result<Self, Self::Error> {
+        let offset = input
+            .offset
+            .map(|account| account.into_inner().as_str().to_owned());
+        let settlement = crate::db::investments::TradeSettlement::from_flags(
+            input.settlement.as_deref(),
+            input.from_transaction,
+            offset.clone(),
+        )?;
+        let cash = input
+            .cash
+            .map(Text::into_inner)
+            .or_else(|| offset.as_deref().and_then(|code| code.parse().ok()))
+            .ok_or_else(|| CliError::Validation("cash or offset account is required".into()))?;
         let trade = TradeRequest {
             symbol: input.symbol.into_inner(),
             quantity: input.quantity.into_inner(),
             date: input.date.into_inner().date(),
             asset: input.asset.into_inner(),
-            cash: input.cash.into_inner(),
+            cash,
+            settlement,
             reference: input.reference.map(Text::into_inner),
         };
         let selection = (

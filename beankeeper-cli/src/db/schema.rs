@@ -10,8 +10,9 @@ use crate::error::CliError;
 const INITIAL_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(1);
 const RESTORE_VERSION_NUMBER: i64 = 38;
 const STATEMENT_CORRECTIONS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(53);
-const LATEST_VERSION: i64 = 60;
+const LATEST_VERSION: i64 = 61;
 const RULE_STATEMENT_CONDITIONS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(60);
+const INVESTMENT_CORRECTIONS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(61);
 pub(super) const PERIOD_CERTIFICATE_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(59);
 const MAINTENANCE_PROPOSALS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(55);
 /// Split recategorization receipts and proposals that older readers cannot decode.
@@ -358,13 +359,7 @@ fn ensure_schema_at(conn: &Connection, version: SchemaVersion) -> Result<(), Cli
 
     apply_subledger_migrations(conn, version)?;
     apply_period_certificate_migration(conn, version)?;
-    if version < RULE_STATEMENT_CONDITIONS_SCHEMA_VERSION {
-        migrate_with_writer(
-            conn,
-            RULE_STATEMENT_CONDITIONS_SCHEMA_VERSION,
-            apply_rule_statement_conditions_schema,
-        )?;
-    }
+    apply_late_migrations(conn, version)?;
 
     debug_assert_eq!(
         stored_schema(ReadConn::physical(conn)).ok(),
@@ -577,6 +572,60 @@ pub(super) fn rules_store_conditions(conn: &Connection) -> Result<bool, CliError
         [],
         |row| row.get(0),
     )?)
+}
+
+fn apply_late_migrations(conn: &Connection, version: SchemaVersion) -> Result<(), CliError> {
+    if version < RULE_STATEMENT_CONDITIONS_SCHEMA_VERSION {
+        migrate_with_writer(
+            conn,
+            RULE_STATEMENT_CONDITIONS_SCHEMA_VERSION,
+            apply_rule_statement_conditions_schema,
+        )?;
+    }
+    if version < INVESTMENT_CORRECTIONS_SCHEMA_VERSION {
+        migrate_with_writer(
+            conn,
+            INVESTMENT_CORRECTIONS_SCHEMA_VERSION,
+            apply_investment_corrections_schema,
+        )?;
+    }
+    Ok(())
+}
+
+fn apply_investment_corrections_schema(conn: &Connection) -> Result<(), CliError> {
+    super::audit::atomically(conn, || {
+        conn.execute_batch(include_str!("schema/investment_corrections.sql"))?;
+        for (table, conflict) in [
+            (
+                "statement_zero_cash_rows",
+                "company_slug = NEW.company_slug AND reference = NEW.reference",
+            ),
+            (
+                "lot_restorations",
+                "id = NEW.id OR (lot_id = NEW.lot_id AND transaction_id = NEW.transaction_id)",
+            ),
+            (
+                "investment_trade_reversals",
+                "original_transaction_id = NEW.original_transaction_id
+                 OR reversal_transaction_id = NEW.reversal_transaction_id",
+            ),
+        ] {
+            conn.execute_batch(&format!(
+                "CREATE TRIGGER IF NOT EXISTS protect_{table}_update BEFORE UPDATE ON {table}
+                 BEGIN SELECT RAISE(ABORT, 'investment records are immutable'); END;
+                 CREATE TRIGGER IF NOT EXISTS protect_{table}_delete BEFORE DELETE ON {table}
+                 BEGIN SELECT RAISE(ABORT, 'investment records cannot be deleted'); END;
+                 CREATE TRIGGER IF NOT EXISTS protect_{table}_insert BEFORE INSERT ON {table}
+                 WHEN EXISTS(SELECT 1 FROM {table} WHERE {conflict})
+                 BEGIN SELECT RAISE(ABORT, 'investment records cannot be replaced'); END;"
+            ))?;
+        }
+        conn.execute(
+            "INSERT INTO schema_version (version) VALUES (?1)",
+            [INVESTMENT_CORRECTIONS_SCHEMA_VERSION],
+        )?;
+        Ok(())
+    })
 }
 
 fn apply_rule_statement_conditions_schema(conn: &Connection) -> Result<(), CliError> {
@@ -3228,6 +3277,7 @@ mod tests {
                 RULE_CONDITIONS_SCHEMA_VERSION,
                 PERIOD_CERTIFICATE_SCHEMA_VERSION,
                 RULE_STATEMENT_CONDITIONS_SCHEMA_VERSION,
+                INVESTMENT_CORRECTIONS_SCHEMA_VERSION,
             ]
             .into_iter()
             .filter(|version| *version > from)
@@ -4365,6 +4415,7 @@ mod tests {
                 RULE_CONDITIONS_SCHEMA_VERSION,
                 PERIOD_CERTIFICATE_SCHEMA_VERSION,
                 RULE_STATEMENT_CONDITIONS_SCHEMA_VERSION,
+                INVESTMENT_CORRECTIONS_SCHEMA_VERSION,
             ]
             .map(i64::from)
         );

@@ -56,7 +56,7 @@ impl<'a> AuditedTx<'a> {
         Ok(value)
     }
 
-    pub(super) const fn connection(&self) -> &'a Connection {
+    pub(in crate::db) const fn connection(&self) -> &'a Connection {
         self.reader.connection()
     }
 

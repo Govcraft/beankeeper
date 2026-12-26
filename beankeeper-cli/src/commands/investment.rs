@@ -143,6 +143,8 @@ pub struct TradeRequest {
     pub asset: AccountCode,
     /// Cash account for settlement.
     pub cash: AccountCode,
+    /// How the trade settles against cash already imported or a non-cash offset.
+    pub settlement: investments::TradeSettlement,
     /// Optional idempotency reference.
     pub reference: Option<TransactionReference>,
 }
@@ -156,7 +158,16 @@ impl TryFrom<&TradeArgs> for TradeRequest {
             quantity: trade.quantity,
             date: trade.date,
             asset: account_code(&trade.asset)?,
-            cash: account_code(&trade.cash)?,
+            cash: if trade.cash.is_empty() {
+                account_code(trade.offset.as_deref().unwrap_or(""))?
+            } else {
+                account_code(&trade.cash)?
+            },
+            settlement: investments::TradeSettlement::from_flags(
+                Some(&trade.settlement),
+                trade.from_transaction,
+                trade.offset.clone(),
+            )?,
             reference: trade.reference.as_deref().map(str::parse).transpose()?,
         })
     }
@@ -306,6 +317,7 @@ impl InvestmentRequest {
                     date: trade.date,
                     asset: trade.asset.as_str().into(),
                     cash: trade.cash.as_str().into(),
+                    settlement: trade.settlement.clone(),
                     reference: trade.reference.map(Into::into),
                 };
                 Granted::<Post>::with_db(db, actor, |grant| {
@@ -322,6 +334,7 @@ impl InvestmentRequest {
                     date: trade.date,
                     asset: trade.asset.as_str().into(),
                     cash: trade.cash.as_str().into(),
+                    settlement: trade.settlement.clone(),
                     gain: gain.as_str().into(),
                     selection,
                     reference: trade.reference.map(Into::into),

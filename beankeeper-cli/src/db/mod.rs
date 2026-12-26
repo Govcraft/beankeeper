@@ -41,6 +41,7 @@ pub mod transactions;
 mod txn_link_id;
 mod txn_link_kind;
 pub mod verification;
+pub(crate) mod zero_cash;
 
 #[cfg(test)]
 pub(crate) mod test_support;

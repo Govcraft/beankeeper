@@ -4513,7 +4513,10 @@
         },
         "cash": {
           "pattern": "^[0-9.-]+$",
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "company": {
           "pattern": "^[a-z0-9][a-z0-9-]{0,63}$",
@@ -4528,12 +4531,33 @@
           "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
           "type": "string"
         },
+        "from_transaction": {
+          "format": "int64",
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "offset": {
+          "pattern": "^[0-9.-]+$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "quantity": {
           "pattern": "^(?=.*[1-9])[0-9]+(\\.[0-9]{1,8})?$",
           "type": "string"
         },
         "reference": {
           "pattern": "\\S",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "settlement": {
           "type": [
             "string",
             "null"
@@ -4550,8 +4574,7 @@
         "quantity",
         "cost",
         "date",
-        "asset",
-        "cash"
+        "asset"
       ],
       "type": "object"
     },
@@ -4606,7 +4629,10 @@
         },
         "cash": {
           "pattern": "^[0-9.-]+$",
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "company": {
           "pattern": "^[a-z0-9][a-z0-9-]{0,63}$",
@@ -4616,6 +4642,14 @@
           "format": "date",
           "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
           "type": "string"
+        },
+        "from_transaction": {
+          "format": "int64",
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "gain": {
           "pattern": "^[0-9.-]+$",
@@ -4640,6 +4674,13 @@
             "null"
           ]
         },
+        "offset": {
+          "pattern": "^[0-9.-]+$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "proceeds": {
           "pattern": "^[+-]?[0-9]+(\\.[0-9]*)?$",
           "type": "string"
@@ -4650,6 +4691,12 @@
         },
         "reference": {
           "pattern": "\\S",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "settlement": {
           "type": [
             "string",
             "null"
@@ -4667,7 +4714,6 @@
         "proceeds",
         "date",
         "asset",
-        "cash",
         "gain"
       ],
       "type": "object"

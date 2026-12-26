@@ -8,6 +8,49 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::error::CliError;
 
+/// A signed statement cash amount in minor units. Zero is a valid statement
+/// row; journal entries still require [`PositiveMinorUnits`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct StatementCashAmount(i64);
+
+impl StatementCashAmount {
+    /// Signed minor units of the surrounding currency.
+    #[must_use]
+    pub const fn minor_units(self) -> i64 {
+        self.0
+    }
+
+    /// Whether the statement row moved no cash.
+    #[must_use]
+    pub const fn is_zero(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Absolute journal magnitude when the row moved cash.
+    ///
+    /// # Errors
+    /// Returns [`CliError`] when the amount is zero, negative overflow, or
+    /// outside the positive journal range.
+    pub fn journal_amount(self) -> Result<PositiveMinorUnits, CliError> {
+        self.0
+            .checked_abs()
+            .ok_or_else(|| CliError::Validation("amount is too large".into()))?
+            .try_into()
+    }
+}
+
+impl TryFrom<i64> for StatementCashAmount {
+    type Error = CliError;
+
+    fn try_from(value: i64) -> Result<Self, Self::Error> {
+        if value == i64::MIN {
+            Err(CliError::Validation("amount is too large".into()))
+        } else {
+            Ok(Self(value))
+        }
+    }
+}
+
 /// A strictly positive amount that fits in the ledger's `SQLite` integer column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(transparent)]

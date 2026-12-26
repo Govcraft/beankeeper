@@ -112,7 +112,11 @@ empty/null for unmatched rows. Tables label all three sections even when empty.
 
 ## 1099-style vendor convention
 
-Annotate only transactions you want counted as vendor payments:
+CSV and OFX statement imports store the statement description as `payee`, so
+`report 1099` can total imported vendor payments. Annotate or correct payees
+when the statement text is not the vendor name you want grouped:
+
+
 
 ```sh
 bk --company llc txn post -d "Contractor payment" --date 2026-06-01 \

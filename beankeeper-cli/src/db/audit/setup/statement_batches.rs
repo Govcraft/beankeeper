@@ -836,11 +836,11 @@ fn require_existing_match(
                 .as_deref()
                 .and_then(metadata::normalize);
             expected.into_value().as_object().is_some_and(|expected| {
-                actual.is_some_and(|actual| {
-                    let actual = actual.into_value();
-                    expected
-                        .iter()
-                        .all(|(key, value)| actual.get(key) == Some(value))
+                let actual = actual.map(metadata::NormalizedMetadata::into_value);
+                expected.iter().all(|(key, value)| {
+                    actual.as_ref().and_then(|actual| actual.get(key)) == Some(value)
+                        || (key == "payee"
+                            && actual.as_ref().and_then(|actual| actual.get(key)).is_none())
                 })
             })
         }

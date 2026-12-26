@@ -6,6 +6,21 @@ releases use `beankeeper-cli-vX.Y.Z`; library releases have independent versions
 
 ## [Unreleased]
 
+### Added
+
+- CSV statement import accepts `$0.00` cash rows, records their references for replay, and continues with the rest of the file. Zero-cash rows such as RSU deposits, staking rewards, and wallet transfers no longer abort the import.
+- Investment buys and sells accept `--settlement imported --from-transaction ID` so a trade can settle against cash already imported from a brokerage statement. `--settlement noncash --offset ACCOUNT` records RSU vests and staking rewards without moving cash.
+- `txn reverse` and MCP `txn_reverse` reverse investment trades when the trade is the latest lot event for that security and account, restoring sold lots or exhausting an unsold purchase.
+- Contractor-tax worksheet, preview, and export support tax year 2026 with the IRS `$2,000` Form 1099-NEC threshold.
+
+### Fixed
+
+- CSV and OFX statement imports store the statement description as `payee` metadata, matching bank-feed posting, so `report 1099` is no longer empty after a statement import.
+
+### Changed
+
+- Ledger schema v61 stores zero-cash statement references, lot restorations, and investment trade reversals.
+
 ## [0.46.0] - 2026-12-04
 
 This release advances the ledger schema to v60. Period closes save a balance

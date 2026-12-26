@@ -1361,8 +1361,10 @@ date,description,amount,reference
 Positive inflows debit the bank and credit suspense; negative amounts reverse
 the pair. `--positive-amount outflow` reverses the sign convention. CSV amounts
 are exact major units without currency symbols or thousands separators.
-Descriptions support CSV quoting. Invalid dates, zero amounts, excess
+Descriptions support CSV quoting. Invalid dates, excess
 currency precision, missing accounts, and missing/duplicate headers fail validation.
+A `$0.00` cash row is recorded by reference and skipped for posting so the rest
+of the file can import. Replaying the same reference is a duplicate.
 
 In CSV, OFX/QFX and setup statement imports, start a description with an
 account code in brackets, such as `[4000] Deposit`, to choose the contra
