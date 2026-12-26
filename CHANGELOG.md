@@ -6,6 +6,15 @@ releases use `beankeeper-cli-vX.Y.Z`; library releases have independent versions
 
 ## [Unreleased]
 
+## [0.47.0] - 2026-12-26
+
+This release advances the ledger schema to v61. CSV statement import accepts
+`$0.00` cash rows, investment trades can settle against cash already imported
+from a brokerage statement, `txn reverse` restores investment lots, and the
+contractor-tax worksheet supports tax year 2026. Make and verify a backup before
+upgrading. Restore a pre-upgrade backup before opening the ledger with an older
+binary.
+
 ### Added
 
 - CSV statement import accepts `$0.00` cash rows, records their references for replay, and continues with the rest of the file. Zero-cash rows such as RSU deposits, staking rewards, and wallet transfers no longer abort the import.
