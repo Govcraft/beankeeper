@@ -2,7 +2,7 @@
 
 use chrono::NaiveDate;
 
-use super::proration::{Cents, split};
+use crate::db::tax_facts::cents::{Cents, split};
 
 /// One distribution to one shareholder, by position in the setup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

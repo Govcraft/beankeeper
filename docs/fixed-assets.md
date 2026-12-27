@@ -103,8 +103,8 @@ time. Earlier revisions stay in the audit trail.
 | `--section-179-minor` | Section 179 deduction elected in the first year |
 | `--basis-minor` | Depreciable basis without land. Defaults to the registered cost |
 | `--acquired-on`, `--placed-in-service` | Tax dates, when they differ from the register. Use the written binding contract date as the acquisition date if it is earlier |
-| `--business-use-percent` | Business or rental share, such as `80` or `62.5` |
-| `--business-use-year 2026=60` | A different share in one year. Repeatable |
+| `--business-use-percent` | Business or rental share, such as `80` or `62.5`, or rented days over days used, such as `120/134` |
+| `--business-use-year 2026=60` | A different share in one year, as a percentage or as days. Repeatable |
 | `--vehicle` | `passenger-auto` (6,000 pounds or less) or `heavy-suv` |
 | `--prior-through-year`, `--prior-depreciation-minor`, `--prior-convention` | Depreciation already claimed on filed returns |
 
@@ -156,7 +156,10 @@ not calculate them:
 - Sales whose character needs more facts, such as 15-year and 20-year property
   and qualified improvements. The worksheet reports their gain as
   `needs_review`.
-- State depreciation, and passive activity limits.
+- State depreciation.
+
+For rentals, [passive loss limits](passive-losses.md) decide how much of the
+resulting loss is deductible this year.
 
 The full elected section 179 amount reduces the asset's basis even when the
 income limit defers part of the deduction, so accumulated depreciation includes

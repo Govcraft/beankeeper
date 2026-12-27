@@ -9,7 +9,7 @@ use super::{
     corporate::{self, CorporateState, CorporateYear, Distribution},
     ledger::{LedgerYear, Movement},
     partner::{self, PartnerYear},
-    proration::{Cents, Stretch, cents, daily_weights, minor, overflow, ratio, split},
+    proration::{Stretch, daily_weights},
     shareholder::{
         self, LoanResult, LoanState, LoanYear, Losses, ShareholderResult, ShareholderYear,
     },
@@ -19,10 +19,16 @@ use super::{
     },
     terms::{
         BasisEntity, BasisItem, BasisOwner, BasisSetup, BasisYearFacts, LiabilitySharing, LoanKind,
-        SpecialAllocation, invalid,
+        SpecialAllocation,
     },
 };
-use crate::error::CliError;
+use crate::{
+    db::tax_facts::{
+        cents::{Cents, cents, minor, overflow, ratio, split},
+        invalid,
+    },
+    error::CliError,
+};
 
 /// Distributions may differ from exact share ownership by this many cents
 /// before the worksheet mentions it.

@@ -747,6 +747,10 @@ EXAMPLES:\n  \
     #[command(subcommand)]
     OwnerBasis(crate::commands::owner_basis::OwnerBasisCommand),
 
+    /// Limit losses of rentals and other passive activities (Form 8582).
+    #[command(subcommand)]
+    PassiveLoss(crate::commands::passive_loss::PassiveLossCommand),
+
     /// Manage invoices, bills and allocations.
     Document(crate::commands::document::DocumentArgs),
     /// Track project work, costs, profitability and billing.
