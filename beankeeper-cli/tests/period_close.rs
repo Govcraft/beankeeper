@@ -486,6 +486,7 @@ fn a_close_in_the_future_has_a_named_error_and_writes_nothing() -> TestResult {
     let message = error["message"].as_str().ok_or("missing message")?;
     assert!(message.contains(&future));
     assert!(message.contains("Choose that date or an earlier date"));
+    assert!(message.contains("--allow-future"));
     assert_eq!(ledger.state()?, state);
     assert_eq!(
         ledger.run("acme", &["period", "list"])?,
@@ -495,6 +496,34 @@ fn a_close_in_the_future_has_a_named_error_and_writes_nothing() -> TestResult {
         "acme",
         &["period", "close", "--through", &today.to_string()],
     )?;
+    Ok(())
+}
+
+#[test]
+fn an_allowed_future_close_locks_every_date_through_its_cutoff() -> TestResult {
+    let ledger = Ledger::new()?;
+    let today = chrono::Local::now().date_naive();
+    let days_ahead = |days| {
+        today
+            .checked_add_days(chrono::Days::new(days))
+            .map(|date| date.to_string())
+            .ok_or("future date")
+    };
+    let (cutoff, after) = (days_ahead(10)?, days_ahead(11)?);
+    ledger.run("acme", &post_args(&cutoff))?;
+    let ahead = ["period", "close", "--through", &cutoff, "--allow-future"];
+    assert_eq!(ledger.run("acme", &ahead)?[0]["closed_through"], cutoff);
+    for date in [&today.to_string(), &cutoff] {
+        let rejected = ledger.call("acme", &post_args(date))?;
+        assert_eq!(rejected.status.code(), Some(3));
+    }
+    ledger.run("acme", &post_args(&after))?;
+    ledger.run("acme", &["verify"])?;
+
+    // Allowing a future date does not let an active cutoff stand still or move back.
+    let repeated = ledger.call("acme", &ahead)?;
+    assert_eq!(repeated.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&repeated.stderr).contains("close must advance the cutoff"));
     Ok(())
 }
 

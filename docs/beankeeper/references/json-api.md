@@ -273,6 +273,12 @@ has a one-based `number`, `payment`, `principal`, `interest`, and remaining
 `_display` strings inherited from `currency`. The number of payments can be
 less than `months` if rounding pays off a very small loan early.
 
+With `--payment`, `regular_payment` is that amount, and `months` is the calculated
+term when `--months` is omitted. With `--lender-schedule`, `annual_rate` is
+omitted, `months` is the number of payments in the file, `regular_payment` is the
+first payment, `principal` is the balance before it, and every payment has a
+`due_on` date (`YYYY-MM-DD`).
+
 For `--principal 10 --rate 0 --months 3 --currency USD`, the monetary values are
 `regular_payment: 333`, `total_interest: 0`, `total_paid: 1000`. Payment principal
 is `333`, `333`, `334`; balances are `667`, `334`, `0`.

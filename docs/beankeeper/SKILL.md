@@ -672,7 +672,10 @@ MCP equivalents are `period_close`, `period_reopen`, and `period_list`, with
 `company`, and respectively `through`, `reason`, or no additional arguments.
 Read-only MCP retains listing and verification. Choose today or an earlier
 date in the bookkeeper's local time zone. A later date returns
-`FUTURE_PERIOD_CUTOFF`.
+`FUTURE_PERIOD_CUTOFF`. When the owner asks to close ahead, such as finishing
+December's books a few days early, pass `--allow-future` (`allow_future: true`
+in MCP). Tell them that postings dated today stay blocked until that date has
+passed, unless they reopen the period.
 
 After reopening and closing again, lead with `close_diff.summary` and relay the
 relevant `changes[].message` in plain words. Use the exact amounts by currency
@@ -725,7 +728,7 @@ is healthy. The next close records a certificate.
 | `bk schedule create/list/run/cancel` | Manage pending recurring templates and post due occurrences |
 | `bk security create/list/price` | Register company securities and record dated prices |
 | `bk investment buy/sell/lots/holdings` | Post trades, inspect lot basis and value holdings |
-| `bk loan schedule/pay` | Calculate fixed-rate amortization or post one scheduled payment |
+| `bk loan schedule/pay` | Calculate fixed-rate amortization or read a lender's schedule, and post one scheduled payment |
 | `bk key init` | Create the local trust root inside an encrypted ledger |
 | `bk agent issue/list/revoke` | Issue attestations, inspect claims and revoke credentials |
 | `bk agent limit set/show/clear` | Manage per-agent, per-company/currency spend limits |
@@ -817,7 +820,7 @@ is healthy. The next close records a certificate.
 | `bk contractor-tax w9/export` | Import private W-9 details or write a protected export with the signed tax-details grant |
 | `bk owner-basis setup/year/worksheet/show` | Record owners and yearly tax facts, then compute S corporation shareholder or partner basis for 2025 or 2026 |
 | `bk passive-loss setup/year/worksheet/show` | Record rental properties and yearly facts, then limit their losses with Form 8582 for 2025 or 2026 |
-| `bk payroll preview/import` | Review and post or propose a finalized aggregate payroll journal |
+| `bk payroll preview/import` | Review and post or propose finalized aggregate payroll journals, one run or many under one digest |
 | `bk payroll fund/show` | Match a posted withdrawal to a payroll liability and review the outstanding amount |
 | `bk report cash-forecast` | Project cash positions by date and compare a reviewed scenario |
 | `bk report cash-flow` | Cash flow statement (direct method) for a period |
@@ -1162,7 +1165,7 @@ when translating the owner's answer to a setting.
 | Reconcile new bank activity | Discover authorized feeds with `bank_feed_connections` and stage updates with `bank_feed_sync`. Use `bank_feed_list` and `bank_feed_review` to inspect staged revisions. Link an existing journal with `bank_feed_link`, or post or propose the reviewed entry with `bank_feed_post`. Connection administration uses the host's Plaid credentials and signed admin authority. [Bank feeds](https://github.com/Govcraft/beankeeper/blob/main/docs/bank-feeds.md) |
 | Collect payment or pay a vendor | Use `collection_create_link` for an issued invoice and verified Stripe evidence to reconcile receipts, payouts and refunds. For vendor payments, preview and draft the instruction, obtain signed approval, then use a separate dispatch grant. Inspect uncertain provider results by lookup using the original instruction. [Stripe collection](https://github.com/Govcraft/beankeeper/blob/main/docs/payment-collection.md) · [Vendor payments](https://github.com/Govcraft/beankeeper/blob/main/docs/disbursements.md) · [Wise bridge](https://github.com/Govcraft/beankeeper/blob/main/docs/wise-bridge.md) |
 | Review costs, assets or stock | Use `project_report` for profitability and unbilled costs, `expense_claim_submit` to route a claim for review, `fixed_asset_preview` to preview book depreciation, and `inventory_valuation` for FIFO stock value. [Projects](references/commands.md#project-accounting) · [Expense claims](https://github.com/Govcraft/beankeeper/blob/main/docs/expense-claims.md) · [Fixed assets](https://github.com/Govcraft/beankeeper/blob/main/docs/fixed-assets.md) · [Inventory](https://github.com/Govcraft/beankeeper/blob/main/docs/inventory.md) |
-| Prepare payroll or tax records | Preview aggregate payroll with `payroll_preview`, import with the reviewed digest, and match actual withdrawals with `payroll_fund`. Use `tax_report` for UK GBP invoice VAT, and `contractor_tax_worksheet` for the 2025 US Form 1099-NEC worksheet. For US depreciation, record each asset's facts with `fixed_asset_tax_set` and read Form 4562 and Form 4797 amounts from `fixed_asset_tax_worksheet`. Keep W-9 materials on the configured private host path. [Payroll](references/commands.md#import-finalized-payroll) · [VAT](https://github.com/Govcraft/beankeeper/blob/main/docs/document-vat.md) · [Contractor tax](https://github.com/Govcraft/beankeeper/blob/main/docs/contractor-tax.md) · [Tax depreciation](https://github.com/Govcraft/beankeeper/blob/main/docs/fixed-assets.md#tax-depreciation) |
+| Prepare payroll or tax records | Preview aggregate payroll with `payroll_preview`, import with the reviewed digest (put a year of runs in one `runs` export), and match actual withdrawals with `payroll_fund`. Use `tax_report` for UK GBP invoice VAT, and `contractor_tax_worksheet` for the 2025 US Form 1099-NEC worksheet. For US depreciation, record each asset's facts with `fixed_asset_tax_set` and read Form 4562 and Form 4797 amounts from `fixed_asset_tax_worksheet`. Keep W-9 materials on the configured private host path. [Payroll](references/commands.md#import-finalized-payroll) · [VAT](https://github.com/Govcraft/beankeeper/blob/main/docs/document-vat.md) · [Contractor tax](https://github.com/Govcraft/beankeeper/blob/main/docs/contractor-tax.md) · [Tax depreciation](https://github.com/Govcraft/beankeeper/blob/main/docs/fixed-assets.md#tax-depreciation) |
 
 Each tool description says when to use the tool, which neighbor to use
 otherwise, what a change locks and how it is corrected. Each input in the
@@ -1561,7 +1564,21 @@ bk loan schedule --principal 200000 --rate 6 --months 360 --currency USD --json
 bk --company acme loan pay --principal 200000 --rate 6 --months 360 \
   --payment-number 1 --liability 2000 --interest-account 5100 \
   --paying-account 1000 --date 2026-11-20 --reference mortgage-2026-11 --json
+
+# The lender's fixed payment, until the loan is repaid
+bk loan schedule --principal 41400 --rate 7 --payment 865 --json
+
+# The lender's printed schedule; its due date is the transaction date
+bk --company acme loan pay --lender-schedule truck-loan.csv \
+  --payment-number 1 --liability 2100 --interest-account 5100 \
+  --paying-account 1000 --reference truck-2025-06 --json
 ```
+
+Prefer `--lender-schedule` when the lender's schedule is available, then
+`--payment` with the lender's payment, whose calculated split can differ from the
+lender's by a cent or two. The schedule is a CSV with the columns
+`date`, `payment`, `principal`, `interest` and `balance` in major currency units.
+Every row must add up and follow from the previous balance, or nothing posts.
 
 The calculator assumes monthly payments and nominal annual interest divided by
 twelve. `--rate` is a percentage from 0 to 100, with at most four decimal places;
@@ -1578,11 +1595,11 @@ detection. Reuse one unique reference per loan payment on every retry; add
 `loan.schedule` and `loan.pay`; pay returns the same created/skipped payload as
 `txn post`. Inspect the resulting split with `txn show`.
 
-There are no persistent loan records. Always reuse the original principal,
-rate and term with an explicit payment number. Verify the intended payment
+There are no persistent loan records. Always reuse the original terms or the
+same lender schedule with an explicit payment number. Verify the intended payment
 against the lender's statement: this helper does not infer payment order,
-check the liability balance, handle extra payments or calculate daily interest.
-Fees and variable rates are outside this feature. Schedule needs no ledger
+check the liability balance, or calculate extra payments, daily interest or
+variable rates. Use a lender schedule for those. Fees are outside this feature. Schedule needs no ledger
 unless an agent token is supplied, in which case normal token verification
 opens the database. Both commands are CLI-only; MCP tools are unchanged.
 

@@ -16,7 +16,12 @@ releases use `beankeeper-cli-vX.Y.Z`; library releases have independent versions
 - `bk verify` checks passive loss records against the audit history as `passive_loss`.
 - `bk fixed-asset tax-set` and MCP `fixed_asset_tax_set` accept business use as days, such as `120/134`, so a rental share is not rounded to a percentage.
 - `bk contractor-tax profile` and MCP `contractor_tax_profile` record a vendor classification with `missing` or `masked` W-9 status without storing a full taxpayer ID. The worksheet can classify those vendors and flags `missing_w9`.
+- `bk fixed-asset register --opening-date` and MCP `opening_date` register an asset owned before the books start with its original acquisition and in-service dates. The acquisition transaction must carry the opening date, and book charges start after it.
 - Contractor-tax reviews accept `service_use: rent` and the worksheet totals Form 1099-MISC Box 1 rent separately from 1099-NEC. Rent paid to a corporation is excluded.
+- `bk loan schedule` and `bk loan pay` can follow the lender: `--payment` sets its fixed monthly payment, and `--lender-schedule` reads its printed schedule from CSV and uses every split and due date as is.
+- `bk period close --allow-future` and `allow_future` on MCP `period_close` close a period through a date after today. Without it, a later date still returns `FUTURE_PERIOD_CUTOFF`, and the message now names the option.
+- `bk payroll preview` and `import`, with MCP `payroll_preview` and `payroll_import`, accept a `runs` array, so many payroll runs share one file, one review digest and one all-or-nothing import. Preview adds totals per account.
+- `bk payroll preview` and `import` accept a Gusto annual summary as `gusto_summary`. The export states the split: `equal` is refused unless every total divides exactly by the number of runs, and `listed` runs must add up to the annual totals.
 
 ### Fixed
 

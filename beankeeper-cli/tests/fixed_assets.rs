@@ -224,6 +224,109 @@ fn existing_opening_acquisition_and_locked_charge_are_atomic() -> Result<(), Tes
     Ok(())
 }
 
+#[test]
+fn opening_asset_keeps_its_original_dates() -> Result<(), TestError> {
+    let ledger = Ledger::new()?;
+    let journal = ledger.data(&[
+        "txn",
+        "post",
+        "-d",
+        "Opening truck",
+        "--date",
+        "2024-12-31",
+        "--currency",
+        "USD",
+        "--debit",
+        "1200:420",
+        "--credit",
+        "1210:300",
+        "--credit",
+        "3000:120",
+    ])?["id"]
+        .to_string();
+    let mut args = REGISTER.to_vec();
+    for (flag, value) in [
+        ("--acquired-on", "2019-07-01"),
+        ("--in-service", "2019-07-15"),
+        ("--cost-minor", "42000"),
+        ("--salvage-minor", "0"),
+    ] {
+        if let Some(index) = args.iter().position(|arg| *arg == flag) {
+            args[index + 1] = value;
+        }
+    }
+    let posted = ledger.refusal(&[&args[..], &["--opening-date", "2024-12-31"]].concat())?;
+    assert!(posted.contains("cannot be used with"), "{posted}");
+    args.truncate(args.len() - 4);
+    args.extend([
+        "--opening-depreciation-minor",
+        "30000",
+        "--acquisition-transaction",
+        &journal,
+    ]);
+    let undated = ledger.refusal(&args)?;
+    assert!(
+        undated.contains("give its date as --opening-date"),
+        "{undated}"
+    );
+    let early = ledger.refusal(&[&args[..], &["--opening-date", "2019-06-30"]].concat())?;
+    assert!(early.contains("cannot precede acquisition"), "{early}");
+    let wrong = ledger.refusal(&[&args[..], &["--opening-date", "2025-01-01"]].concat())?;
+    assert!(
+        wrong.contains("but --opening-date is 2025-01-01"),
+        "{wrong}"
+    );
+
+    args.extend(["--opening-date", "2024-12-31"]);
+    let truck = ledger.register(&args)?;
+    assert_eq!(ledger.register(&args)?, truck);
+    let before = ledger.data(&["fixed-asset", "list", "--as-of", "2024-12-30"])?;
+    assert_eq!(before["assets"], serde_json::json!([]));
+    let absent = ledger.refusal(&["fixed-asset", "show", &truck, "--as-of", "2024-12-30"])?;
+    assert!(absent.contains("was not in these books"), "{absent}");
+    let opened = ledger.data(&["fixed-asset", "list", "--as-of", "2024-12-31"])?;
+    let terms = &opened["assets"][0]["asset"]["terms"];
+    assert_eq!(terms["acquired_on"], "2019-07-01");
+    assert_eq!(terms["in_service"], "2019-07-15");
+    assert_eq!(terms["opening_date"], "2024-12-31");
+    for control in opened["control_accounts"]
+        .as_array()
+        .ok_or("control accounts")?
+    {
+        assert_eq!(control["difference_minor"], 0);
+    }
+
+    let mut sale = vec!["fixed-asset", "dispose", &truck, "--date", "2024-12-30"];
+    sale.extend(["--gain-account", "4900", "--loss-account", "5900"]);
+    let unopened = ledger.refusal(&sale)?;
+    assert!(unopened.contains("cannot precede service"), "{unopened}");
+    let charges = ledger.data(&[
+        "fixed-asset",
+        "depreciate",
+        &truck,
+        "--through",
+        "2025-12-31",
+    ])?;
+    assert_eq!(
+        charges
+            .as_array()
+            .ok_or("charges")?
+            .iter()
+            .map(|charge| (charge["date"].as_str(), charge["amount"].as_i64()))
+            .collect::<Vec<_>>(),
+        [
+            (Some("2025-01-31"), Some(4_000)),
+            (Some("2025-02-28"), Some(4_000)),
+            (Some("2025-03-31"), Some(4_000)),
+        ]
+    );
+    let facts = ledger.set_tax(&truck, ELECT_OUT)?;
+    assert_eq!(facts["facts"]["acquired_on"], "2019-07-01");
+    assert_eq!(facts["facts"]["placed_in_service"], "2019-07-15");
+    assert_eq!(ledger.data(&["verify"])?["status"], "healthy");
+    Ok(())
+}
+
 /// Arguments that register an asset whose ledger depreciation follows tax.
 fn tax_basis<'a>(name: &'a str, date: &'a str, cost_minor: &'a str) -> Vec<&'a str> {
     let mut args = REGISTER.to_vec();

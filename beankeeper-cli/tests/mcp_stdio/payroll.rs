@@ -85,6 +85,40 @@ fn payroll_tool_catalog_supports_reviewed_import_and_funding() -> TestResult {
     fund(&mut client, &payroll["payroll_id"])
 }
 
+#[test]
+fn payroll_tools_review_and_import_a_batch_with_one_digest() -> TestResult {
+    let tmp = tempdir()?;
+    let books = tmp.path().join("payroll-batch-mcp.db");
+    prepare(&books)?;
+    let mut export: Value = serde_json::from_str(&aggregate())?;
+    let first = export["run"].take();
+    let mut second = first.clone();
+    second["key"]["run"] = json!("aggregate-mcp-2");
+    let export = json!({
+        "runs": [{"run": first}, {"run": second}],
+        "accounts": export["accounts"],
+    });
+    let mut command = bk(&books)?;
+    command.args(["mcp", "serve"]);
+    let mut client = Client::spawn(command)?;
+    client.initialize()?;
+    let mut args = json!({"company":"acme", "export_json":export.to_string()});
+    let preview = client.success("payroll_preview", &args)?;
+    assert_eq!(preview["run_count"], 2);
+    args["digest"] = preview["digest"].clone();
+    let imported = client.success("payroll_import", &args)?;
+    let retry = client.success("payroll_import", &args)?;
+    for index in 0..2 {
+        assert_eq!(imported["runs"][index]["status"], "posted");
+        assert_eq!(retry["runs"][index]["existing"], true);
+        assert_eq!(
+            imported["runs"][index]["payroll_id"],
+            retry["runs"][index]["payroll_id"]
+        );
+    }
+    fund(&mut client, &imported["runs"][1]["payroll_id"])
+}
+
 fn fund(client: &mut Client, id: &Value) -> TestResult {
     let selector = json!({"company":"acme", "payroll":id});
     let before = client.success("payroll_show", &selector)?;

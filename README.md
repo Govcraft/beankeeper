@@ -152,7 +152,9 @@ reason. Close/reopen require `ledger/admin` under enforcement, and list requires
 `ledger/read`. CLI and MCP share these rules; `period_close`, `period_reopen`, and
 `period_list` expose them to agents.
 
-Close accepts dates through today in the bookkeeper's local time zone. It saves
+Close accepts dates through today in the bookkeeper's local time zone. To close
+ahead on purpose, add `--allow-future` (`allow_future` in MCP); postings dated
+today then stay blocked until that date has passed. A close saves
 the posted balances at the cutoff in the audit log. `bk verify` checks those
 balances while a period is closed. After reopening and correcting the books,
 close again to see what changed through the prior cutoff. The agent can explain
@@ -270,6 +272,24 @@ bk --company personal loan pay --principal 200000 --rate 6 --months 360 \
   --paying-account 1000 --date 2026-11-20 --reference mortgage-2026-11
 ```
 
+When the lender's payment differs from the calculated one, pass `--payment`.
+Without `--months`, the schedule runs until the loan is repaid.
+
+```sh
+bk loan schedule --principal 41400 --rate 7 --payment 865
+```
+
+Lenders round interest in their own ways, so this can differ from the lender's
+split by a cent or two. To follow the printed figures exactly, save its schedule as a CSV with
+the columns `date`, `payment`, `principal`, `interest` and `balance`. The due date
+becomes the transaction date unless you pass `--date`.
+
+```sh
+bk --company personal loan pay --lender-schedule truck-loan.csv \
+  --payment-number 1 --liability 2100 --interest-account 5100 \
+  --paying-account 1000 --reference truck-2025-06
+```
+
 Rates are nominal annual percentages divided by twelve, from 0 to 100 with
 up to four decimal places; terms are 1 through 1,200 months. Payments and monthly
 interest round half up to the currency's minor unit, including JPY and BHD.
@@ -280,10 +300,11 @@ strings. CSV monetary columns contain minor-unit integers.
 
 Payments use the existing audited transaction path and account tax defaults.
 Reuse the same reference for retries, optionally with `--on-conflict skip`.
-This helper is stateless: supply the original terms and the intended payment
+This helper is stateless: supply the original terms or lender schedule and the intended payment
 number each time. It does not track payment order or compare the schedule with
-the current liability balance. Extra payments, daily interest, fees, variable
-rates and persistent loan records are outside this feature. A supplied agent
+the current liability balance. The calculator does not cover extra payments,
+daily interest or variable rates; a lender schedule can. Fees and persistent loan
+records are outside this feature. A supplied agent
 token is verified against the database, including for schedule calculations.
 See the [command reference](docs/beankeeper/references/commands.md#loans).
 

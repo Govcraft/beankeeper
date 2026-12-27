@@ -3766,6 +3766,11 @@ fn period_close_and_reopen_apply_to_mcp_postings_and_live_cli_changes() -> TestR
             .as_str()
             .is_some_and(|message| message.contains("Reopening changed account"))
     );
+    let ahead = client.success(
+        "period_close",
+        &json!({"company":"acme", "through":"9999-12-31", "allow_future":true}),
+    )?;
+    assert_eq!(ahead[0]["closed_through"], "9999-12-31");
     Ok(())
 }
 
