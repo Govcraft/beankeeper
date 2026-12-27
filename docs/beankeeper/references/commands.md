@@ -1896,7 +1896,10 @@ threshold appear; `0` lists every payee. Annotate transactions with nonempty
 string `payee` and optional string `tin`, `payee_address`, and `vendor_id`.
 Grouping prefers `vendor_id`, then a linked counterparty, then a
 whitespace-normalized payee. Conflicting nonempty details fail validation.
-Customer receipts and credit-card or processor-settled lines are excluded.
+Customer receipts and credit-card or processor-settled lines are excluded. So are
+card payments through a clearing account, payments into a card or loan account
+with a bank feed or reconciled statement, `transfer` links, and payments reviewed
+in `contractor-tax` as `outside_box_one`, such as a refundable deposit.
 Each included transaction contributes its full debit total, counted once even
 with split debit legs. JSON includes `threshold` and `vendors` with
 payee/details, payment count, total, and `meets_threshold`. CSV carries all vendor

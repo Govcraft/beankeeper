@@ -151,6 +151,27 @@ paying an invoice from a purchase, so classify bank accounts with
 liability-settled purchases are excluded, as are rows whose metadata
 `payment_method` or `method` is `payment_card`, `third_party_network`, `card`,
 or `tpso`. Refunds and accruals that do not credit an asset are omitted.
+
+Payments that only move the company's own money are left out too:
+
+- Both sides of a card payment that passes through a clearing account: a
+  withdrawal from classified cash, and a payment of the same amount into a
+  liability within seven days. Each withdrawal pairs with one payment. A posting
+  with a `vendor_id` or a linked vendor always counts. So does a withdrawal that
+  looks like a prepaid bill: a payee of the pair also appears on an expense or on
+  a charge to that liability, or one expense charged the liability by the same
+  amount. The advance then counts once.
+  If a card had a single charge, its autopay is listed; link the two sides as a
+  `transfer`.
+- A payment into a card or loan account that has a bank feed or a reconciled
+  statement.
+- Transactions joined by `bk txn link SOURCE TARGET --kind transfer`.
+
+A ledger cannot tell a refundable deposit from other asset purchases. Review it
+with [`contractor-tax review`](contractor-tax.md) and
+`"service_use":"outside_box_one"`, and the report leaves it out. A review with
+method `payment_card` or `third_party_network` does the same.
+
 Missing payees do not affect Schedule C or `tax-summary` inclusion.
 
 The `vendors` array contains `payee`, nullable `tin` and `payee_address`,

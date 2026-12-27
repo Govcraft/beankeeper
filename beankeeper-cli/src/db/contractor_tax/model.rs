@@ -209,7 +209,7 @@ impl From<ContractorTaxError> for CliError {
 )]
 #[serde(rename_all = "snake_case")]
 #[schemars(
-    description = "Federal tax classification read from the recipient's W-9: `individual`, `partnership`, `corporation`, `other` or `unknown`. Payments to individuals and partnerships count toward Form 1099-NEC, corporations count only for legal services, and other or unknown leaves the payments unresolved."
+    description = "Federal tax classification read from the recipient's W-9: `individual`, `partnership`, `corporation`, `other` or `unknown`. Payments to individuals and partnerships count toward Form 1099-NEC, and corporations count only for legal services. Use `unknown` when nothing on file shows an exemption: its payments count, and the evidence reason is `unknown_classification`. `other` leaves the payments unresolved for the preparer."
 )]
 pub enum TaxClassification {
     Individual,
@@ -219,7 +219,9 @@ pub enum TaxClassification {
     Unknown,
 }
 
-/// Status available to preparers without exposing verified identity values.
+/// Whether the vendor's W-9 is on file: `missing` (none), `masked` (on file, but
+/// this ledger holds no full taxpayer ID) or `verified` (on file with the full
+/// ID, recorded through `contractor_tax_w9`).
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, clap::ValueEnum,
 )]
@@ -231,10 +233,10 @@ pub enum W9Status {
 }
 
 impl W9Status {
-    /// True when a full verified TIN is not stored for this profile.
+    /// True when no W-9 is on file. A masked taxpayer ID still means one is.
     #[must_use]
-    pub const fn incomplete(self) -> bool {
-        !matches!(self, Self::Verified)
+    pub const fn is_missing(self) -> bool {
+        matches!(self, Self::Missing)
     }
 }
 
@@ -531,14 +533,18 @@ fn payment_outcome(review: &PaymentReview, profile: Option<&TaxProfile>) -> (Out
             (Outcome::Included, Reason::EligibleServices)
         }
         (TaxClassification::Corporation, _) => (Outcome::Excluded, Reason::Corporate),
-        (TaxClassification::Other | TaxClassification::Unknown, _) => {
-            (Outcome::Unresolved, Reason::UnknownClassification)
-        }
+        // A payer reports unless the payee is shown to be exempt
+        // (26 CFR 1.6041-3(p)(1) and 1.6049-4(c)(1)(ii)(A)).
+        (TaxClassification::Unknown, _) => (Outcome::Included, Reason::UnknownClassification),
+        (TaxClassification::Other, _) => (Outcome::Unresolved, Reason::UnknownClassification),
     };
-    if classified.0 == Outcome::Included && profile.w9_status.incomplete() {
-        (Outcome::Included, Reason::MissingW9)
-    } else {
-        classified
+    match classified {
+        (Outcome::Included, Reason::EligibleServices | Reason::EligibleRent)
+            if profile.w9_status.is_missing() =>
+        {
+            (Outcome::Included, Reason::MissingW9)
+        }
+        _ => classified,
     }
 }
 
@@ -577,6 +583,23 @@ struct AdjustmentState<'a> {
 }
 
 impl AdjustmentState<'_> {
+    /// What the row's payment was for. An adjustment follows the payment it
+    /// changes, so both land in the same form's total.
+    fn service_use(&self, kind: &EvidenceKind) -> Option<ServiceUse> {
+        let original = match kind {
+            EvidenceKind::Payment(review) => return Some(review.service_use),
+            EvidenceKind::Refund { original, .. } | EvidenceKind::Reversal { original } => original,
+            EvidenceKind::RefundReversal { refund } => &self.refunds.get(refund)?.0,
+            EvidenceKind::Accrual | EvidenceKind::NeedsReview | EvidenceKind::Changed => {
+                return None;
+            }
+        };
+        match &self.originals.get(original)?.payment.kind {
+            EvidenceKind::Payment(review) => Some(review.service_use),
+            _ => None,
+        }
+    }
+
     fn refund(
         &mut self,
         payment: &PaymentEvidence,
@@ -663,11 +686,11 @@ pub(crate) fn classify_payments(
     let mut totals = Totals::default();
     let mut parties = BTreeMap::<_, Totals>::new();
     for payment in payments {
+        let service_use = adjustments.service_use(&payment.kind);
         let row = classify_row(payment, profiles, &mut adjustments);
         if !policy.contains(row.date) {
             continue;
         }
-        let service_use = row.review.as_ref().map(|review| review.service_use);
         totals.push(row.decision, row.reason, service_use, row.amount_minor)?;
         if let Some(party) = &row.party {
             parties.entry(party.clone()).or_default().push(
@@ -686,7 +709,7 @@ pub(crate) fn classify_payments(
             PartyTotal {
                 missing_w9: profile
                     .as_ref()
-                    .is_none_or(|profile| profile.w9_status.incomplete()),
+                    .is_none_or(|profile| profile.w9_status.is_missing()),
                 meets_threshold: totals.included >= policy.threshold_minor,
                 meets_misc_threshold: totals.misc_rent >= policy.threshold_minor,
                 profile,
@@ -882,6 +905,59 @@ mod tests {
     }
 
     #[test]
+    fn rent_adjustments_change_the_rent_total() -> Result<(), CliError> {
+        let party = CounterpartyId::generate();
+        let profiles = BTreeMap::from([(
+            party.clone(),
+            profile(&party, TaxClassification::Individual),
+        )]);
+        let rent = |cents, id| -> Result<PaymentReview, CliError> {
+            Ok(PaymentReview {
+                service_use: ServiceUse::Rent,
+                ..review(&party, cents, id)?
+            })
+        };
+        let policy = ReportingYearPolicy::try_from("2025".parse::<TaxYear>()?)?;
+        let first = payment(rent(90_000, 1)?, "2025-02-01")?;
+        let second = payment(rent(70_000, 2)?, "2025-03-01")?;
+        let reversal = PaymentEvidence {
+            posting_id: TransactionId::try_from(3)?,
+            date: at("2025-03-02")?,
+            kind: EvidenceKind::Reversal {
+                original: second.posting_id,
+            },
+            ..second.clone()
+        };
+        // The refund's own review may name another use; the payment decides.
+        let refund = PaymentEvidence {
+            kind: EvidenceKind::Refund {
+                review: review(&party, 5_000, 4)?,
+                original: first.posting_id,
+                confirmed: false,
+            },
+            ..payment(review(&party, 5_000, 4)?, "2025-04-01")?
+        };
+        let undo_refund = PaymentEvidence {
+            posting_id: TransactionId::try_from(5)?,
+            date: at("2025-05-01")?,
+            kind: EvidenceKind::RefundReversal {
+                refund: refund.posting_id,
+            },
+            ..refund.clone()
+        };
+        let mut rows = vec![first, second, reversal, refund];
+        let worksheet = classify_payments(&rows, &profiles, policy)?;
+        assert_eq!(worksheet.totals.misc_rent, 85_000);
+        assert_eq!(worksheet.totals.included, 0);
+        assert_eq!(worksheet.parties[0].totals.misc_rent, 85_000);
+        rows.push(undo_refund);
+        let worksheet = classify_payments(&rows, &profiles, policy)?;
+        assert_eq!(worksheet.totals.misc_rent, 90_000);
+        assert_eq!(worksheet.totals.included, 0);
+        Ok(())
+    }
+
+    #[test]
     fn missing_w9_profiles_classify_without_a_stored_tin() -> Result<(), CliError> {
         let party = CounterpartyId::generate();
         let profile = TaxProfile {
@@ -910,6 +986,35 @@ mod tests {
         assert_eq!(
             payment_outcome(&rent, Some(&landlord)),
             (Outcome::Excluded, Reason::Corporate)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn masked_w9_is_on_file_and_unknown_vendors_are_reported() -> Result<(), CliError> {
+        let party = CounterpartyId::generate();
+        let masked = TaxProfile {
+            w9_status: W9Status::Masked,
+            ..profile(&party, TaxClassification::Individual)
+        };
+        let terms = review(&party, 60_000, 1)?;
+        assert_eq!(
+            payment_outcome(&terms, Some(&masked)),
+            (Outcome::Included, Reason::EligibleServices)
+        );
+        for w9_status in [W9Status::Missing, W9Status::Masked, W9Status::Verified] {
+            let unknown = TaxProfile {
+                w9_status,
+                ..profile(&party, TaxClassification::Unknown)
+            };
+            assert_eq!(
+                payment_outcome(&terms, Some(&unknown)),
+                (Outcome::Included, Reason::UnknownClassification)
+            );
+        }
+        assert_eq!(
+            payment_outcome(&terms, Some(&profile(&party, TaxClassification::Other))),
+            (Outcome::Unresolved, Reason::UnknownClassification)
         );
         Ok(())
     }

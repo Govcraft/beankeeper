@@ -2486,7 +2486,7 @@ pub(crate) struct ContractorTaxProfileInput {
     pub party: crate::db::counterparties::CounterpartyId,
     /// Federal tax classification: individual, partnership, corporation, other or unknown.
     pub classification: crate::db::contractor_tax::TaxClassification,
-    /// missing when no W-9 is on file, or masked when only a redacted W-9 is available.
+    /// missing when no W-9 is on file, or masked when one is on file but its full taxpayer ID is not available.
     pub w9_status: crate::db::contractor_tax::W9Status,
 }
 
