@@ -2444,7 +2444,7 @@ pub struct TxnRecategorizeArgs {
     /// Posting date (YYYY-MM-DD). Defaults to the source transaction date.
     #[arg(long)]
     pub date: Option<CalendarDateArg>,
-    /// Tax category for the destination line. Defaults to the source line's category.
+    /// Tax category for the destination line. Defaults to the destination account's default tax category.
     #[arg(long, conflicts_with = "split")]
     pub tax_category: Option<String>,
     /// Description for the recategorization posting.
@@ -2550,7 +2550,7 @@ pub struct TxnBulkRecategorizeArgs {
     /// Posting date (YYYY-MM-DD). Defaults to each source transaction's date.
     #[arg(long)]
     pub date: Option<CalendarDateArg>,
-    /// Tax category for each destination line. Defaults to each source line's category.
+    /// Tax category for each destination line. Defaults to each destination account's default tax category.
     #[arg(long)]
     pub to_tax_category: Option<String>,
     /// Description for each correcting posting.

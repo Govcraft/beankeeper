@@ -1,0 +1,660 @@
+//! Regressions for Mozap Cases 03 and 06 CLI bugs.
+
+use std::{
+    error::Error,
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
+
+use assert_cmd::cargo::CommandCargoExt;
+use serde_json::Value;
+use tempfile::{TempDir, tempdir};
+
+type TestResult = Result<(), Box<dyn Error>>;
+
+struct Books {
+    _dir: TempDir,
+    path: PathBuf,
+}
+
+fn bk(path: &Path) -> Result<Command, Box<dyn Error>> {
+    let mut command = Command::cargo_bin("bk")?;
+    command.arg("--db").arg(path);
+    for key in [
+        "BEANKEEPER_DB",
+        "BEANKEEPER_COMPANY",
+        "BEANKEEPER_CURRENCY",
+        "BEANKEEPER_PASSPHRASE_CMD",
+        "BK_AGENT_TOKEN",
+        "BK_ACTOR",
+    ] {
+        command.env_remove(key);
+    }
+    Ok(command)
+}
+
+impl Books {
+    fn new() -> Result<Self, Box<dyn Error>> {
+        let dir = tempdir()?;
+        let path = dir.path().join("books.db");
+        let books = Self { _dir: dir, path };
+        books.ok(&["init"])?;
+        books.ok(&["company", "create", "llc", "LLC"])?;
+        for (code, name, kind, tax) in [
+            ("1000", "Checking", "asset", None),
+            ("1200", "Equipment", "asset", None),
+            ("1210", "Accumulated depreciation", "asset", None),
+            ("2100", "Credit card", "liability", None),
+            ("4000", "Rent income", "revenue", Some("sched-c:1")),
+            ("5000", "Office", "expense", Some("sched-c:18")),
+            ("5100", "Depreciation", "expense", None),
+            ("9000", "Suspense", "asset", None),
+        ] {
+            let mut args = vec![
+                "--company",
+                "llc",
+                "account",
+                "create",
+                code,
+                name,
+                "--type",
+                kind,
+            ];
+            if let Some(tag) = tax {
+                args.extend(["--default-tax-category", tag]);
+            }
+            books.ok(&args)?;
+        }
+        Ok(books)
+    }
+
+    fn ok(&self, args: &[&str]) -> Result<String, Box<dyn Error>> {
+        let output = bk(&self.path)?.args(args).output()?;
+        if !output.status.success() {
+            return Err(format!("{args:?}: {}", String::from_utf8_lossy(&output.stderr)).into());
+        }
+        Ok(String::from_utf8(output.stdout)?)
+    }
+
+    fn data(&self, args: &[&str]) -> Result<Value, Box<dyn Error>> {
+        let mut json_args = vec!["--json"];
+        json_args.extend_from_slice(args);
+        Ok(serde_json::from_str::<Value>(&self.ok(&json_args)?)?["data"].clone())
+    }
+
+    fn post(
+        &self,
+        description: &str,
+        date: &str,
+        debit: &str,
+        credit: &str,
+        extra: &[&str],
+    ) -> Result<Value, Box<dyn Error>> {
+        let mut args = vec![
+            "--company",
+            "llc",
+            "txn",
+            "post",
+            "-d",
+            description,
+            "--date",
+            date,
+            "--debit",
+            debit,
+            "--credit",
+            credit,
+        ];
+        args.extend_from_slice(extra);
+        self.data(&args)
+    }
+}
+
+fn tax_debit(summary: &Value, category: &str) -> Result<i64, Box<dyn Error>> {
+    summary
+        .as_array()
+        .ok_or("tax summary")?
+        .iter()
+        .find(|row| row["tax_category"] == category)
+        .and_then(|row| row["debit_total"].as_i64())
+        .ok_or_else(|| format!("missing {category}").into())
+}
+
+#[test]
+fn recategorize_to_account_inherits_destination_default_tax_category() -> TestResult {
+    let books = Books::new()?;
+    let imported = books.post("Imported office", "2026-03-01", "9000:80", "1000:80", &[])?;
+    books.data(&[
+        "--company",
+        "llc",
+        "txn",
+        "recategorize",
+        "--id",
+        &imported["id"].to_string(),
+        "--from-account",
+        "9000",
+        "--to-account",
+        "5000",
+    ])?;
+    let summary = books.data(&[
+        "--company",
+        "llc",
+        "report",
+        "tax-summary",
+        "--from",
+        "2026-01-01",
+        "--to",
+        "2026-12-31",
+    ])?;
+    assert_eq!(tax_debit(&summary, "sched-c:18")?, 8_000);
+
+    let split_source = books.post("Imported split", "2026-03-02", "9000:50", "1000:50", &[])?;
+    books.data(&[
+        "--company",
+        "llc",
+        "txn",
+        "recategorize",
+        "--id",
+        &split_source["id"].to_string(),
+        "--from-account",
+        "9000",
+        "--split",
+        "5000:30",
+        "--split",
+        "5100:20",
+    ])?;
+    let after_split = books.data(&[
+        "--company",
+        "llc",
+        "report",
+        "tax-summary",
+        "--from",
+        "2026-01-01",
+        "--to",
+        "2026-12-31",
+    ])?;
+    assert_eq!(tax_debit(&after_split, "sched-c:18")?, 11_000);
+    Ok(())
+}
+
+fn seed_1099_books() -> Result<Books, Box<dyn Error>> {
+    let books = Books::new()?;
+    books.post(
+        "Customer receipt",
+        "2025-02-01",
+        "1000:900",
+        "4000:900",
+        &["--meta", "payee=Tenant Deposit"],
+    )?;
+    books.post(
+        "Card purchase",
+        "2025-03-01",
+        "5000:800",
+        "2100:800",
+        &["--meta", "payee=Card Vendor"],
+    )?;
+    books.post(
+        "ACH ACME LLC 123",
+        "2025-04-01",
+        "5000:700",
+        "1000:700",
+        &[
+            "--meta",
+            "payee=ACH ACME LLC 123",
+            "--meta",
+            "vendor_id=acme-llc",
+        ],
+    )?;
+    books.post(
+        "ACME LLC PAYMENT",
+        "2025-05-01",
+        "5000:50",
+        "1000:50",
+        &[
+            "--meta",
+            "payee=ACME LLC PAYMENT",
+            "--meta",
+            "vendor_id=acme-llc",
+        ],
+    )?;
+    books.post(
+        "Small vendor",
+        "2025-06-01",
+        "5000:650",
+        "1000:650",
+        &["--meta", "payee=Small Vendor"],
+    )?;
+    books.post(
+        "Next year vendor",
+        "2026-06-01",
+        "5000:1500",
+        "1000:1500",
+        &["--meta", "payee=Next Year Vendor"],
+    )?;
+    Ok(books)
+}
+
+#[test]
+fn report_1099_filters_outflows_groups_vendors_and_uses_year_threshold() -> TestResult {
+    let books = seed_1099_books()?;
+
+    let year_2025 = books.data(&[
+        "--company",
+        "llc",
+        "report",
+        "1099",
+        "--from",
+        "2025-01-01",
+        "--to",
+        "2025-12-31",
+        "--threshold",
+        "0",
+    ])?;
+    let vendors_2025 = year_2025["vendors"].as_array().ok_or("vendors")?;
+    assert!(
+        vendors_2025
+            .iter()
+            .all(|row| row["payee"] != "Tenant Deposit" && row["payee"] != "Card Vendor")
+    );
+    let acme = vendors_2025
+        .iter()
+        .find(|row| row["payee"] == "ACH ACME LLC 123")
+        .ok_or("vendor_id group")?;
+    assert_eq!(acme["total"], 75_000);
+    assert_eq!(acme["payment_count"], 2);
+
+    let default_2025 = books.data(&[
+        "--company",
+        "llc",
+        "report",
+        "1099",
+        "--from",
+        "2025-01-01",
+        "--to",
+        "2025-12-31",
+    ])?;
+    assert_eq!(default_2025["threshold"], 60_000);
+    assert!(
+        default_2025["vendors"]
+            .as_array()
+            .ok_or("vendors")?
+            .iter()
+            .any(|row| row["payee"] == "Small Vendor")
+    );
+
+    let default_2026 = books.data(&[
+        "--company",
+        "llc",
+        "report",
+        "1099",
+        "--from",
+        "2026-01-01",
+        "--to",
+        "2026-12-31",
+    ])?;
+    assert_eq!(default_2026["threshold"], 200_000);
+    assert_eq!(default_2026["vendors"].as_array().map(Vec::len), Some(0));
+    Ok(())
+}
+
+#[test]
+fn report_1099_leaves_out_money_from_customers() -> TestResult {
+    let books = Books::new()?;
+    books.ok(&[
+        "--company",
+        "llc",
+        "account",
+        "create",
+        "1100",
+        "Accounts receivable",
+        "--type",
+        "asset",
+    ])?;
+    let vendors = || -> Result<Vec<String>, Box<dyn Error>> {
+        let report = books.data(&[
+            "--company",
+            "llc",
+            "report",
+            "1099",
+            "--from",
+            "2025-01-01",
+            "--to",
+            "2025-12-31",
+            "--threshold",
+            "0",
+        ])?;
+        Ok(report["vendors"]
+            .as_array()
+            .ok_or("vendors")?
+            .iter()
+            .filter_map(|row| row["payee"].as_str().map(str::to_owned))
+            .collect())
+    };
+    for (name, role) in [("Client Co", "customer"), ("Casey Builder", "vendor")] {
+        let party = books.data(&[
+            "--company",
+            "llc",
+            "counterparty",
+            "create",
+            "--name",
+            name,
+            "--role",
+            role,
+        ])?;
+        // The receipt and the equipment payment have the same account types.
+        let (debit, credit) = if role == "customer" {
+            ("1000:5000", "1100:5000")
+        } else {
+            ("1200:700", "1000:700")
+        };
+        let posted = books.post(name, "2025-02-10", debit, credit, &[])?;
+        books.data(&[
+            "--company",
+            "llc",
+            "counterparty",
+            "associate",
+            party["party"]["id"].as_str().ok_or("party")?,
+            &posted["id"].to_string(),
+        ])?;
+    }
+    assert_eq!(vendors()?, ["Casey Builder"]);
+
+    // A payee annotation alone cannot show direction until cash is classified.
+    books.post(
+        "Invoice paid",
+        "2025-03-10",
+        "1000:800",
+        "1100:800",
+        &["--meta", "payee=Walk-in Client"],
+    )?;
+    books.ok(&["--company", "llc", "account", "classify", "1000", "cash"])?;
+    assert_eq!(vendors()?, ["Casey Builder"]);
+    Ok(())
+}
+
+#[test]
+fn contractor_tax_accepts_missing_w9_profiles_rent_and_clear_cash_errors() -> TestResult {
+    let books = Books::new()?;
+    books.ok(&["--company", "llc", "account", "classify", "1000", "cash"])?;
+    let party = books.data(&[
+        "--company",
+        "llc",
+        "counterparty",
+        "create",
+        "--name",
+        "Casey Landlord",
+        "--role",
+        "vendor",
+    ])?["party"]["id"]
+        .as_str()
+        .ok_or("party")?
+        .to_owned();
+    let profile = books.data(&[
+        "--company",
+        "llc",
+        "contractor-tax",
+        "profile",
+        &party,
+        "--classification",
+        "individual",
+        "--w9-status",
+        "masked",
+    ])?;
+    assert_eq!(profile["w9_status"], "masked");
+    assert_eq!(profile["classification"], "individual");
+
+    let rent = books.post("Office rent", "2025-07-01", "5000:900", "1000:900", &[])?;
+    let review = serde_json::json!({
+        "posting_id": rent["id"],
+        "party": party,
+        "amount_minor": 90_000,
+        "source": {"kind": "direct_payment", "account": "1000"},
+        "method": "direct",
+        "service_use": "rent",
+        "backup_withholding": false,
+        "reason": "source_reviewed"
+    });
+    books.data(&[
+        "--company",
+        "llc",
+        "contractor-tax",
+        "review",
+        "--payment",
+        &review.to_string(),
+    ])?;
+    let worksheet = books.data(&[
+        "--company",
+        "llc",
+        "contractor-tax",
+        "worksheet",
+        "--year",
+        "2025",
+    ])?;
+    assert_eq!(worksheet["totals"]["misc_rent_minor"], 90_000);
+    let row = worksheet["parties"]
+        .as_array()
+        .ok_or("parties")?
+        .iter()
+        .find(|row| row["party"] == party)
+        .ok_or("party total")?;
+    assert_eq!(row["missing_w9"], true);
+    assert_eq!(row["meets_misc_threshold"], true);
+    assert!(
+        worksheet["evidence"]
+            .as_array()
+            .ok_or("evidence")?
+            .iter()
+            .any(|row| row["reason"] == "missing_w9")
+    );
+    Ok(())
+}
+
+#[test]
+fn contractor_tax_review_names_unclassified_cash_accounts() -> TestResult {
+    let unclassified = Books::new()?;
+    let party_id = unclassified.data(&[
+        "--company",
+        "llc",
+        "counterparty",
+        "create",
+        "--name",
+        "Casey Landlord",
+        "--role",
+        "vendor",
+    ])?["party"]["id"]
+        .as_str()
+        .ok_or("party")?
+        .to_owned();
+    let payment = unclassified.post(
+        "Unclassified bank",
+        "2025-07-02",
+        "5000:100",
+        "1000:100",
+        &[],
+    )?;
+    let review = serde_json::json!({
+        "posting_id": payment["id"],
+        "party": party_id,
+        "amount_minor": 10_000,
+        "source": {"kind": "direct_payment", "account": "1000"},
+        "method": "direct",
+        "service_use": "contractor_services",
+        "backup_withholding": false,
+        "reason": "source_reviewed"
+    });
+    let failed = bk(&unclassified.path)?
+        .args([
+            "--json",
+            "--company",
+            "llc",
+            "contractor-tax",
+            "review",
+            "--payment",
+            &review.to_string(),
+        ])
+        .output()?;
+    assert!(!failed.status.success());
+    let message = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        message.contains("account classify") && message.contains("1000"),
+        "{message}"
+    );
+    Ok(())
+}
+
+#[test]
+fn fixed_asset_register_accepts_recategorized_acquisition() -> TestResult {
+    let books = Books::new()?;
+    let imported = books.post("Imported lathe", "2026-01-15", "9000:105", "1000:105", &[])?;
+    let moved = books.data(&[
+        "--company",
+        "llc",
+        "txn",
+        "recategorize",
+        "--id",
+        &imported["id"].to_string(),
+        "--from-account",
+        "9000",
+        "--to-account",
+        "1200",
+    ])?;
+    let registered = books.data(&[
+        "--company",
+        "llc",
+        "fixed-asset",
+        "register",
+        "--name",
+        "Lathe",
+        "--currency",
+        "USD",
+        "--acquired-on",
+        "2026-01-15",
+        "--in-service",
+        "2026-01-15",
+        "--cost-minor",
+        "10500",
+        "--salvage-minor",
+        "0",
+        "--life-months",
+        "12",
+        "--cost-account",
+        "1200",
+        "--accumulated-account",
+        "1210",
+        "--expense-account",
+        "5100",
+        "--acquisition-transaction",
+        &imported["id"].to_string(),
+    ])?;
+    assert_eq!(registered["asset"]["acquisition_id"], moved["id"]);
+    assert_eq!(
+        books.data(&["--company", "llc", "verify"])?["status"],
+        "healthy"
+    );
+
+    let rejected = bk(&books.path)?
+        .args([
+            "--json",
+            "--company",
+            "llc",
+            "fixed-asset",
+            "register",
+            "--name",
+            "Wrong date",
+            "--currency",
+            "USD",
+            "--acquired-on",
+            "2026-01-16",
+            "--in-service",
+            "2026-01-16",
+            "--cost-minor",
+            "10500",
+            "--salvage-minor",
+            "0",
+            "--life-months",
+            "12",
+            "--cost-account",
+            "1200",
+            "--accumulated-account",
+            "1210",
+            "--expense-account",
+            "5100",
+            "--acquisition-transaction",
+            &moved["id"].to_string(),
+        ])
+        .output()?;
+    assert!(!rejected.status.success());
+    let message = format!(
+        "{}{}",
+        String::from_utf8_lossy(&rejected.stdout),
+        String::from_utf8_lossy(&rejected.stderr)
+    );
+    assert!(
+        message.contains("dated") || message.contains("already registered"),
+        "{message}"
+    );
+    Ok(())
+}
+
+#[test]
+fn loan_schedule_does_not_touch_cwd_database_and_survives_broken_pipe() -> TestResult {
+    let dir = tempdir()?;
+    let db = dir.path().join("beankeeper.db");
+    let init = Command::cargo_bin("bk")?
+        .current_dir(dir.path())
+        .args(["--db", db.to_str().ok_or("db path")?, "init"])
+        .output()?;
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let before = fs::read(&db)?;
+    let output = Command::cargo_bin("bk")?
+        .current_dir(dir.path())
+        .args([
+            "loan",
+            "schedule",
+            "--principal",
+            "12000",
+            "--rate",
+            "6",
+            "--months",
+            "12",
+            "--currency",
+            "USD",
+        ])
+        .env_remove("BEANKEEPER_DB")
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read(&db)?, before);
+
+    let mut child = Command::cargo_bin("bk")?
+        .current_dir(dir.path())
+        .args([
+            "loan",
+            "schedule",
+            "--principal",
+            "200000",
+            "--rate",
+            "6",
+            "--months",
+            "360",
+            "--currency",
+            "USD",
+        ])
+        .env_remove("BEANKEEPER_DB")
+        .stdout(Stdio::piped())
+        .spawn()?;
+    drop(child.stdout.take());
+    let status = child.wait()?;
+    assert!(
+        status.success(),
+        "broken pipe should exit cleanly: {status}"
+    );
+    Ok(())
+}

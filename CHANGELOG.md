@@ -10,6 +10,16 @@ releases use `beankeeper-cli-vX.Y.Z`; library releases have independent versions
 
 - `bk fixed-asset tax-set`, `tax-show`, `tax-worksheet` and `tax-post`, with matching MCP tools, calculate US federal tax depreciation (MACRS) for 2025 and 2026 from the IRS Publication 946 tables. They cover the half-year, mid-quarter and mid-month conventions, section 179, the special depreciation allowance, passenger automobile limits, business and rental use, Form 4562 amounts by line, and Form 4797 gain character on disposals.
 - `bk fixed-asset register --tax-basis` keeps an asset on the tax basis: the ledger carries its tax depreciation instead of a book life, and `dispose` posts the final year's amount.
+- `bk contractor-tax profile` and MCP `contractor_tax_profile` record a vendor classification with `missing` or `masked` W-9 status without storing a full taxpayer ID. The worksheet can classify those vendors and flags `missing_w9`.
+- Contractor-tax reviews accept `service_use: rent` and the worksheet totals Form 1099-MISC Box 1 rent separately from 1099-NEC. Rent paid to a corporation is excluded.
+
+### Fixed
+
+- `txn recategorize --to-account` applies the destination account's default tax category when `--tax-category` is omitted, matching `--split`. `report tax-summary` then includes those recategorized amounts.
+- `report 1099` counts reportable vendor outflows only: customer receipts and credit-card or processor-settled lines are excluded. A transaction on an account classified as cash counts only when more cash left than arrived, and a linked party whose only role is customer is not used as the vendor. Grouping prefers `vendor_id`, then a linked counterparty, then a whitespace-normalized payee. The default threshold is $600 through 2025 and $2,000 from 2026.
+- Contractor-tax review names the cash-classification step when a direct payment leaves an unclassified bank account.
+- `fixed-asset register` accepts an acquisition whose cost debit was established by `txn recategorize`, following the live correction, and explains genuine rejections.
+- `bk loan schedule` never opens, creates, or migrates a ledger, and a closed stdout pipe exits cleanly.
 
 ### Changed
 

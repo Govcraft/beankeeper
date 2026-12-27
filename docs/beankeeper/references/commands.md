@@ -299,6 +299,7 @@ rejected. See the [HTTP client example](../../../README.md#streamable-http) and
 | `disbursement_list` | List payment instructions |
 | `document_show`, `document_print`, `document_list`, `document_allocations`, `document_aging`, `document_proposals` | Inspect issued terms, allocations, due-date aging and document proposals |
 | `contractor_tax_review` | Record or revise a reviewed contractor payment against posted evidence |
+| `contractor_tax_profile` | Record a vendor classification with missing or masked W-9 status and no stored TIN |
 | `contractor_tax_worksheet`, `contractor_tax_preview` | Run the redacted 2025 worksheet or preview legacy candidates |
 | `contractor_tax_w9`, `contractor_tax_export` | Import checked identity details and export a protected local artifact using a signed tax-details grant |
 | `document_draft`, `document_amend`, `document_issue`, `document_allocate`, `document_credit`, `document_revoke`, `document_approve`, `document_reject` | Draft, issue, settle and review invoices and bills |
@@ -713,7 +714,7 @@ Aging takes `as_of`. Use `from` and `to` for other date-range reports.
 
 ### Read-only tools
 
-Read-only mode removes `contractor_tax_review`, `contractor_tax_w9`, `contractor_tax_export`,
+Read-only mode removes `contractor_tax_review`, `contractor_tax_profile`, `contractor_tax_w9`, `contractor_tax_export`,
 `company_create`, `company_delete`, `tax_configure`, `bank_feed_connect`, `bank_feed_sync`, `bank_feed_disconnect`,
 `bank_feed_post`, `bank_feed_link`, `payroll_import`, `payroll_fund`,
 `collection_create_link`, `collection_apply`, `collection_resolve_receipt`, `collection_report_evidence`, `collection_reconcile_payout`, `collection_reconcile_refund`,
@@ -1595,8 +1596,8 @@ bk loan schedule --principal 200000 --rate 6 --months 360 --currency USD --json
 | `--months N` | Required number of monthly payments, 1 through 1,200 |
 | `--currency CODE` | Currency; defaults to `BEANKEEPER_CURRENCY`, then USD |
 
-No company or database is needed unless an agent token is supplied, which
-triggers normal database-backed token verification. Table mode shows the
+No company or database is needed. `loan schedule` does not open, create, or
+migrate a ledger file. Table mode shows the
 regular payment, total interest, total paid and every payment split. JSON uses
 the standard envelope with command `loan.schedule` and minor-unit integers plus
 decimal display companions. CSV columns are
@@ -1858,12 +1859,15 @@ bk --company llc report 1099 --to 2026-12-31 --threshold 0 --format csv
 
 Alias: `1099-nec`. Options: `--from`, `--to`, `--currency`, `--threshold`,
 `--output-format table|json|csv`. Dates/currency match `tax-summary`. Threshold
-is a nonnegative major-unit decimal, default `600`; equality qualifies.
-Only totals at or above the threshold appear; `0` lists every payee.
-Annotate transactions with nonempty string `payee` and optional string `tin`,
-`payee_address`. Grouping uses exact payee strings; conflicting nonempty details
-fail validation. Each transaction contributes its full debit total, counted
-once even with split debit legs. JSON includes `threshold` and `vendors` with
+is a nonnegative major-unit decimal. When omitted it defaults to `600` through
+2025 and `2000` from 2026; equality qualifies. Only totals at or above the
+threshold appear; `0` lists every payee. Annotate transactions with nonempty
+string `payee` and optional string `tin`, `payee_address`, and `vendor_id`.
+Grouping prefers `vendor_id`, then a linked counterparty, then a
+whitespace-normalized payee. Conflicting nonempty details fail validation.
+Customer receipts and credit-card or processor-settled lines are excluded.
+Each included transaction contributes its full debit total, counted once even
+with split debit legs. JSON includes `threshold` and `vendors` with
 payee/details, payment count, total, and `meets_threshold`. CSV carries all vendor
 fields, currency, period, and threshold. Monetary fields use minor units, with
 JSON decimal displays. Trace using `txn list --filter-metadata 'payee=Name'`.
@@ -2622,8 +2626,8 @@ required grant produces `FORBIDDEN` (exit 7), naming that grant without secrets.
 New-ledger `init` rejects supplied tokens. To overwrite an enforced ledger,
 first disable enforcement with an admin token; `init --force` checks the actual
 `--path`/`--db` destination with the existing passphrase. Unreadable ledgers are
-not overwritten. `loan schedule` without an existing database remains a
-standalone calculation; otherwise it follows the read policy.
+not overwritten. `loan schedule` is a standalone calculation and does not open
+a ledger.
 
 Stdio MCP filters tools by token grants at startup; HTTP filters discovery by
 the current request's token and policy. Both recheck policy and grants on every call. `--read-only` removes all writes even with broader grants. Restart stdio MCP to refresh discovery after a policy change.
