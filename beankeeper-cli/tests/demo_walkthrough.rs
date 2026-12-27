@@ -98,6 +98,17 @@ fn readme_demo_reports_show_seeded_features() -> TestResult {
     Err("the date changed during both walkthrough runs".into())
 }
 
+fn assert_demo_1099(report: &Value) -> TestResult {
+    let vendors = report["vendors"].as_array().ok_or("1099 vendors")?;
+    let [studio] = vendors.as_slice() else {
+        return Err(format!("only the contractor belongs in the 1099 report: {report}").into());
+    };
+    assert_eq!(studio["payee"], "Example Design Studio (fictional)");
+    assert_eq!(studio["total"], 150_000);
+    assert_eq!(studio["payment_count"], 2);
+    Ok(())
+}
+
 fn readme_walkthrough(anchor: DemoAnchor) -> TestResult {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("demo.db");
@@ -137,9 +148,7 @@ fn readme_walkthrough(anchor: DemoAnchor) -> TestResult {
             "tax summary has no {category}: {categories}"
         );
     }
-    let vendors = results.get("report.1099").ok_or("1099 report")?;
-    assert_eq!(vendors["vendors"][0]["total"], 150_000);
-    assert_eq!(vendors["vendors"][0]["payment_count"], 2);
+    assert_demo_1099(results.get("report.1099").ok_or("1099 report")?)?;
 
     let lots = results.get("investment.lots").ok_or("lots report")?;
     assert_eq!(lots.as_array().map(Vec::len), Some(2));

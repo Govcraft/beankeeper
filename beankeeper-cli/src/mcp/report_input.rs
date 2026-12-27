@@ -141,13 +141,16 @@ impl TryFrom<ReportOptions> for ReportQuery {
             }
             ReportOptions::Vendor1099(input) => {
                 let scope = scope(input.from, input.to, input.currency)?;
+                let dates: crate::commands::report_dates::DateRange = scope.try_into()?;
                 let threshold = input
                     .threshold
                     .map(|amount| amount.into_inner().try_into())
                     .transpose()?
-                    .unwrap_or_default();
+                    .unwrap_or_else(|| {
+                        crate::commands::report_tax::FilingYear::from_period_end(dates.to()).into()
+                    });
                 Self::Vendor1099 {
-                    dates: scope.try_into()?,
+                    dates,
                     currency: scope.into(),
                     threshold,
                 }

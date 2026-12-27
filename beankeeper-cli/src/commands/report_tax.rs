@@ -45,7 +45,7 @@ pub struct TaxArgs {
 pub struct VendorArgs {
     #[command(flatten)]
     pub period: TaxArgs,
-    /// Minimum total in major currency units. Defaults to 600. Use 0 to list every payee.
+    /// Minimum total in major currency units. Defaults to the IRS threshold for the report year: 600 through 2025, 2000 from 2026. Use 0 to list every payee.
     #[arg(long, allow_hyphen_values = true)]
     pub threshold: Option<VendorMinimum>,
 }
@@ -75,9 +75,28 @@ impl std::str::FromStr for VendorMinimum {
     }
 }
 
-impl Default for VendorMinimum {
-    fn default() -> Self {
-        Self(MajorAmount::from(600u32))
+/// Calendar year that selects the IRS Form 1099 reporting threshold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FilingYear(i32);
+
+impl FilingYear {
+    /// Use the inclusive end date of the report period as the filing year.
+    #[must_use]
+    pub fn from_period_end(date: chrono::NaiveDate) -> Self {
+        use chrono::Datelike;
+        Self(date.year())
+    }
+
+    /// Statutory threshold in major units: $600 through 2025, $2,000 from 2026.
+    #[must_use]
+    pub const fn statutory_threshold_major(self) -> u32 {
+        if self.0 >= 2026 { 2_000 } else { 600 }
+    }
+}
+
+impl From<FilingYear> for VendorMinimum {
+    fn from(year: FilingYear) -> Self {
+        Self(MajorAmount::from(year.statutory_threshold_major()))
     }
 }
 
@@ -87,15 +106,20 @@ impl std::fmt::Display for VendorMinimum {
     }
 }
 
-struct TaxEntry {
-    transaction_id: i64,
-    metadata: Option<String>,
-    account_code: String,
-    account_name: String,
-    account_type: beankeeper::types::AccountType,
-    tax_category: Option<String>,
-    direction: DebitOrCredit,
-    amount: i64,
+pub(super) struct TaxEntry {
+    pub(super) transaction_id: i64,
+    pub(super) metadata: Option<String>,
+    pub(super) account_code: String,
+    pub(super) account_name: String,
+    pub(super) account_type: beankeeper::types::AccountType,
+    pub(super) tax_category: Option<String>,
+    pub(super) direction: DebitOrCredit,
+    pub(super) amount: i64,
+    /// Whether the account is classified as cash or a cash equivalent.
+    pub(super) is_cash: bool,
+    /// The linked party, when its role lets the company buy from it.
+    pub(super) vendor_party_id: Option<String>,
+    pub(super) vendor_party_name: Option<String>,
 }
 
 /// A read-only tax book summary with explicit dates and a single currency.
@@ -252,9 +276,13 @@ fn load_entries(
     currency: Currency,
 ) -> Result<Vec<TaxEntry>, CliError> {
     let mut stmt = reader.prepare(
-        "SELECT t.id, t.metadata, a.code, a.name, a.type, e.tax_category, e.direction, e.amount
+        "SELECT t.id, t.metadata, a.code, a.name, a.type, e.tax_category, e.direction, e.amount,
+                a.cash_class IN ('cash', 'cash_equivalent'), c.id, c.name
          FROM posted_transactions t JOIN entries e ON e.transaction_id = t.id AND e.company_slug = t.company_slug
          JOIN accounts a ON a.company_slug = e.company_slug AND a.code = e.account_code
+         LEFT JOIN transaction_counterparties p ON p.company_slug = t.company_slug AND p.transaction_id = t.id
+         LEFT JOIN counterparties c ON c.company_slug = t.company_slug AND c.id = p.counterparty_id
+              AND c.role IN ('vendor', 'both')
          WHERE t.company_slug = ?1 AND t.currency = ?2 AND t.date >= ?3 AND t.date <= ?4
          ORDER BY t.id, e.id",
     )?;
@@ -275,6 +303,9 @@ fn load_entries(
                 tax_category: row.get(5)?,
                 direction: row.get(6)?,
                 amount: row.get(7)?,
+                is_cash: row.get(8)?,
+                vendor_party_id: row.get(9)?,
+                vendor_party_name: row.get(10)?,
             })
         },
     )?;

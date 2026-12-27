@@ -89,6 +89,9 @@ pub(super) fn check(
     )?;
     match &review.source {
         EvidenceSource::BillSettlement => {
+            if review.method == PaymentMethod::Direct {
+                require_cash_movement(company, review.posting_id, None)?;
+            }
             let cash_proof = review.method != PaymentMethod::Direct
                 || cash_outflow(company, review.posting_id, None, false)?
                     >= review.amount_minor.minor_units();
@@ -105,10 +108,62 @@ pub(super) fn check(
                 review.method,
                 PaymentMethod::PaymentCard | PaymentMethod::ThirdPartyNetwork
             );
+            if review.method == PaymentMethod::Direct {
+                require_cash_account(company, account)?;
+            }
             let actual = cash_outflow(company, review.posting_id, Some(account), processor)?;
             Ok(actual == review.amount_minor.minor_units() * sign)
         }
     }
+}
+
+fn require_cash_account(company: &Company<'_>, account: &AccountCode) -> Result<(), CliError> {
+    let row = crate::db::accounts::get_account(company, account.as_str())?;
+    if row.account_type != beankeeper::types::AccountType::Asset {
+        return Err(CliError::Validation(format!(
+            "direct contractor payments must leave an asset account; '{account}' is {}",
+            row.account_type.code()
+        )));
+    }
+    if !row.cash_class.is_cash() {
+        return Err(CliError::Validation(format!(
+            "account '{account}' is not classified as cash. Run `bk account classify {account} cash` or `cash_equivalent` before reviewing a direct payment"
+        )));
+    }
+    Ok(())
+}
+
+fn require_cash_movement(
+    company: &Company<'_>,
+    posting: TransactionId,
+    account: Option<&AccountCode>,
+) -> Result<(), CliError> {
+    if let Some(account) = account {
+        return require_cash_account(company, account);
+    }
+    let unclassified: i64 = company.read().query_row(
+        "SELECT COUNT(*) FROM entries e
+         JOIN accounts a ON a.company_slug=?1 AND a.code=e.account_code
+         WHERE e.transaction_id=?2 AND a.type='asset' AND a.cash_class NOT IN ('cash','cash_equivalent')",
+        params![company.slug(), posting],
+        |row| row.get(0),
+    )?;
+    let cash: i64 = company.read().query_row(
+        "SELECT COUNT(*) FROM accounts WHERE company_slug=?1 AND type='asset' AND cash_class IN ('cash','cash_equivalent')",
+        [company.slug()],
+        |row| row.get(0),
+    )?;
+    if cash == 0 {
+        return Err(CliError::Validation(
+            "no cash accounts are classified. Run `bk account classify CODE cash` on the bank or checking account before reviewing a direct payment".into(),
+        ));
+    }
+    if unclassified > 0 && cash_outflow(company, posting, None, false)? == 0 {
+        return Err(CliError::Validation(
+            "this payment moved an asset that is not classified as cash. Classify the bank account with `bk account classify CODE cash` before reviewing a direct payment".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn cash_outflow(

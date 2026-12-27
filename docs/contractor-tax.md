@@ -1,6 +1,7 @@
 # US contractor payment worksheet
 
-Use this worksheet to prepare ordinary USD payments for Form 1099-NEC Box 1.
+Use this worksheet to prepare ordinary USD payments for Form 1099-NEC Box 1
+and Form 1099-MISC Box 1 rent.
 It applies the IRS aggregate threshold for the selected year: $600 for 2025
 and $2,000 for 2026. Direct payments for business services can qualify. Payment
 card and qualifying third-party network payments belong to the processor's
@@ -20,12 +21,15 @@ to the stated calendar year.
    workflow. Accrued bills and their credits do not establish cash payments.
 3. Review each eligible source using the posting ID, party ID, exact USD
    cents, method and purpose. A direct withdrawal must match the amount
-   posted on a cash or cash-equivalent account. A payment card or qualifying
-   third-party processor review can use its liability account. A refund
-   must identify the original reviewed payment. A ledger-linked reversal
-   appears automatically. For cross-year refunds, follow your preparer's
-   instructions and set `confirm_cross_year` only when the adjustment
-   belongs in the actual refund year.
+   posted on a cash or cash-equivalent account. Classify the bank with
+   `bk account classify CODE cash` first; an unclassified asset fails with
+   that instruction. A payment card or qualifying third-party processor
+   review can use its liability account. Use `service_use: rent` for
+   Form 1099-MISC Box 1. Rent paid to a corporation is excluded, as the IRS
+   does not require a form for it. A refund must identify the original reviewed
+   payment. A ledger-linked reversal appears automatically. For cross-year
+   refunds, follow your preparer's instructions and set `confirm_cross_year`
+   only when the adjustment belongs in the actual refund year.
 4. Run the worksheet and resolve rows before sharing it. An included amount
    is qualifying evidence. The threshold flag shows whether the vendor's
    included total reaches the ordinary reporting threshold.
@@ -53,6 +57,20 @@ uses the posted payment date rather than the bill date or the date the
 review was entered. Preview only identifies annotated legacy candidates.
 The existing Schedule C and 1099 estimates retain their existing contracts.
 
+## Classify a vendor without a full TIN
+
+When a W-9 is missing or only a masked copy is available, record the
+classification without storing a taxpayer ID. This does not require an
+encrypted ledger or `ledger/tax-details`.
+
+```sh
+bk --company acme contractor-tax profile '<party TypeID>' \
+  --classification individual --w9-status missing
+```
+
+The worksheet can then include eligible payments and set `missing_w9`.
+A verified nine-digit TIN still uses `contractor-tax w9`.
+
 ## Verify identity and export
 
 Check the original W-9 against the vendor's structured record. Choose the
@@ -71,8 +89,9 @@ bk --company acme contractor-tax w9 '<party TypeID>' \
 bk --company acme contractor-tax export --year 2025 --output preparer.json
 ```
 
-The MCP tools `contractor_tax_review`, `contractor_tax_worksheet` and
-`contractor_tax_preview` use the same redacted workflow. For
+The MCP tools `contractor_tax_review`, `contractor_tax_profile`,
+`contractor_tax_worksheet` and `contractor_tax_preview` use the same redacted
+workflow. For
 `contractor_tax_w9` and `contractor_tax_export`, the host sets
 `BEANKEEPER_CONTRACTOR_FILES` to an absolute private directory. Under
 it, the operator creates a directory for the registered ledger (use

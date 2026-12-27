@@ -1,9 +1,10 @@
 # Tax-oriented book exports
 
 **Not tax advice. These are summaries of your books, not filed IRS forms or
-e-file submissions.** No deduction limits, eligibility tests, payment-method
-exclusions, or tax adjustments are applied. Have your accountant review the
-categories, unmatched activity, and vendor annotations before using the exports.
+e-file submissions.** No deduction limits, eligibility tests, or tax adjustments
+are applied. `report 1099` excludes customer receipts and credit-card or
+third-party-network settlements. Have your accountant review the categories,
+unmatched activity, and vendor annotations before using the exports.
 
 Both reports use existing entry tags and transaction metadata. No schema
 migration is needed. They complement `report tax-summary`, which continues to
@@ -126,9 +127,15 @@ bk --company llc txn post -d "Contractor payment" --date 2026-06-01 \
 bk --company llc txn list --filter-metadata 'payee=Jordan Key' --json
 ```
 
-- `payee`: required, nonempty string. Grouping uses the exact string, including
-  case and surrounding spaces; whitespace-only strings are omitted. Missing,
-  null, and non-string payees are omitted.
+- `vendor_id`: optional nonempty string. When present, payments group by this
+  identifier even if statement descriptions differ.
+- Linked counterparties: when `vendor_id` is absent, a transaction associated
+  with a counterparty groups by that party ID. A party whose only role is
+  `customer` is not used.
+- `payee`: nonempty string used when neither `vendor_id` nor a counterparty is
+  set. Grouping collapses surrounding and repeated whitespace. Missing, null,
+  and non-string payees are omitted unless a vendor ID or counterparty is
+  present.
 - `tin`: optional nonempty string, preserved exactly, including leading zeros.
   There is no tax-ID format validation. Empty/whitespace strings or null are
   treated as absent; other JSON types fail validation.
@@ -136,10 +143,15 @@ bk --company llc txn list --filter-metadata 'payee=Jordan Key' --json
 
 Each eligible posted transaction contributes its **total debit amount** in the
 selected period/currency. Split debit legs add to the total but count as one
-payment. The report does not infer cash movement, exclude credit-card payments,
-net refunds, or detect accruals. A payee annotation on a refund, accrual, or
-non-payment transaction counts its debits positively too; annotate and review
-accordingly. Missing payees do not affect Schedule C or `tax-summary` inclusion.
+payment. When a transaction uses an account classified as cash, it is included
+only if more cash left than arrived. Otherwise it is included when it credits an
+asset and is not a revenue deposit. That second rule cannot tell a customer
+paying an invoice from a purchase, so classify bank accounts with
+`bk account classify CODE cash` first. Credit-card and other
+liability-settled purchases are excluded, as are rows whose metadata
+`payment_method` or `method` is `payment_card`, `third_party_network`, `card`,
+or `tpso`. Refunds and accruals that do not credit an asset are omitted.
+Missing payees do not affect Schedule C or `tax-summary` inclusion.
 
 The `vendors` array contains `payee`, nullable `tin` and `payee_address`,
 `payment_count`, `total`, and `meets_threshold`, sorted by exact payee string.
@@ -150,13 +162,14 @@ validation error rather than silently choosing a value. Correct annotations with
 without printing conflicting TIN/address values.
 
 `--threshold` is a nonnegative decimal in major units of the report currency,
-with no more than that currency's supported decimal places. The default is
-**600**, a configurable bookkeeping convention, not a determination of the
-applicable legal reporting threshold for a filing year. Only vendors whose total
-is **greater than or equal to** the threshold are returned, so returned rows
-have `meets_threshold: true`. Use `--threshold 0` to list everyone. JSON includes
-the effective integer `threshold` and `threshold_display`; CSV repeats the
-threshold on each row. `1099-nec` is an alias for `1099`.
+with no more than that currency's supported decimal places. When omitted, the
+default follows the report end date's calendar year: **600** through 2025 and
+**2000** from 2026, matching the IRS information-return amounts used by
+`contractor-tax`. Only vendors whose total is **greater than or equal to** the
+threshold are returned, so returned rows have `meets_threshold: true`. Use
+`--threshold 0` to list everyone. JSON includes the effective integer
+`threshold` and `threshold_display`; CSV repeats the threshold on each row.
+`1099-nec` is an alias for `1099`.
 
 ## MCP
 

@@ -917,16 +917,13 @@ impl MoveAccounts {
                 if source.account.code() == to_account {
                     return Err(RecategorizeBlock::SameAccount.into());
                 }
-                let (account, _) = active_destination(company, to_account)?;
+                let (account, default_tax) = active_destination(company, to_account)?;
                 let target = Target {
                     account,
                     direction: source.direction,
                     amount: source.amount,
                     memo: source.memo.clone(),
-                    tax_category: request
-                        .tax_category
-                        .clone()
-                        .or_else(|| source.tax_category.clone()),
+                    tax_category: request.tax_category.clone().or(default_tax),
                 };
                 Ok(Self {
                     source,

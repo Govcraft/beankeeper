@@ -474,11 +474,10 @@ fn prepare_local_dispatch(cli: &Cli) -> Result<(), CliError> {
             | Command::Recover { .. }
             | Command::Setup(_)
     ) {
-        // Preserve standalone loan calculation without an existing ledger.
+        // `loan schedule` is a pure calculation and must not open, create, or
+        // migrate a ledger, even when `./beankeeper.db` is present.
         let standalone = matches!(&cli.command, Command::Loan(args) if matches!(args.command, crate::cli::LoanCommand::Schedule(_)))
-            && cli.prepared_ledger().is_none()
-            && !cli.db_path()?.try_exists()?
-            && cli.agent_token.is_none();
+            && cli.prepared_ledger().is_none();
         if !standalone {
             cli.command_db()?;
         }
