@@ -107,6 +107,9 @@ convert! {
     fixed_asset_preview(FixedAssetAt) => FixedAsset(input => input.preview()),
     fixed_asset_depreciate(FixedAssetAt) => FixedAsset(input => input.depreciate()),
     fixed_asset_dispose(FixedAssetDispose) => FixedAsset(input => input.into()),
+    fixed_asset_tax_show(FixedAssetTaxShow) => FixedAsset(input => input.into()),
+    fixed_asset_tax_worksheet(FixedAssetTaxWorksheet) => FixedAsset(input => input.into()),
+    fixed_asset_tax_post(FixedAssetTaxPost) => FixedAsset(input => input.into()),
     expense_claim_receipt_show(ExpenseReceiptInput) => Expense(input => input.into()),
     expense_claim_create(ExpenseCreateInput) => Expense(input => input.into()),
     expense_claim_amend(ExpenseAmendInput) => Expense(input => input.into()),
@@ -233,6 +236,7 @@ convert! {
 try_convert! {
     txn_show(TxnShow) => Transaction(input => input.try_into()?),
     fixed_asset_register(FixedAssetRegister) => FixedAsset(input => input.try_into()?),
+    fixed_asset_tax_set(FixedAssetTaxSet) => FixedAsset(input => input.try_into()?),
     expense_claim_receipt_intake(ExpenseIntakeInput) => Expense(input => input.try_into()?),
     payroll_preview(PayrollPreview) => Payroll(input => input.try_into()?),
     payroll_import(PayrollImport) => Payroll(input => input.try_into()?),

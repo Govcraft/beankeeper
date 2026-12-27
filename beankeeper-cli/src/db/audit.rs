@@ -187,6 +187,8 @@ audit_labels! {
     AuditEntity, "entity" {
         FixedAsset => "fixed_asset",
         FixedAssetMovement => "fixed_asset_movement",
+        FixedAssetTaxRecord => "fixed_asset_tax_record",
+        FixedAssetTaxCharge => "fixed_asset_tax_charge",
         Period => "period",
         StatementReconciliation => "statement_reconciliation",
         Proposal => "proposal",
@@ -254,6 +256,8 @@ impl AuditEntity {
             Self::Key | Self::Agent | Self::Policy | Self::SpendLimit | Self::Audit => false,
             Self::FixedAsset
             | Self::FixedAssetMovement
+            | Self::FixedAssetTaxRecord
+            | Self::FixedAssetTaxCharge
             | Self::Period
             | Self::StatementReconciliation
             | Self::Proposal
@@ -396,6 +400,8 @@ audit_labels! {
 pub(crate) enum Creation {
     FixedAsset,
     FixedAssetMovement,
+    FixedAssetTaxRecord,
+    FixedAssetTaxCharge,
     ReceiptIntake,
     ExpenseClaimRevision,
     Security,
@@ -415,6 +421,8 @@ impl Creation {
         let entity = match self {
             Self::FixedAsset => AuditEntity::FixedAsset,
             Self::FixedAssetMovement => AuditEntity::FixedAssetMovement,
+            Self::FixedAssetTaxRecord => AuditEntity::FixedAssetTaxRecord,
+            Self::FixedAssetTaxCharge => AuditEntity::FixedAssetTaxCharge,
             Self::ReceiptIntake => AuditEntity::ReceiptIntake,
             Self::ExpenseClaimRevision => AuditEntity::ExpenseClaimRevision,
             Self::Security => AuditEntity::Security,

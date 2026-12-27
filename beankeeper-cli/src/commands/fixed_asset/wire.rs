@@ -51,10 +51,15 @@ pub(crate) struct FixedAssetRegister {
     /// integer in minor units. Defaults to 0, and must be 0 when `offset_account` is used.
     #[serde(default)]
     opening_depreciation_minor: i64,
-    /// Useful life in whole months, from 1 to 1200, such as 60 for five years. Depreciation is
-    /// straight-line over this life.
+    /// Useful life in whole months, from 1 to 1200, such as 60 for five years. Book depreciation
+    /// is straight-line over this life. Required unless `tax_basis` is true.
     #[schemars(range(min = 1, max = 1200))]
-    life_months: u16,
+    life_months: Option<u16>,
+    /// true keeps the asset on the federal tax basis: the ledger carries tax depreciation posted
+    /// with `fixed_asset_tax_post` and there is no book life, so omit `life_months` and
+    /// `salvage_minor`. Defaults to false.
+    #[serde(default)]
+    tax_basis: bool,
     /// Asset account code that carries the asset's cost, as listed by `account_list`. It must be
     /// an active asset account in the functional currency.
     cost_account: Text<AccountCode>,
@@ -89,7 +94,8 @@ impl TryFrom<FixedAssetRegister> for FixedAssetRequest {
             cost_minor: wire.cost_minor,
             salvage_minor: wire.salvage_minor,
             opening_depreciation_minor: wire.opening_depreciation_minor,
-            life_months: wire.life_months.try_into()?,
+            life_months: wire.life_months.map(TryInto::try_into).transpose()?,
+            tax_basis: wire.tax_basis,
             cost_account: wire.cost_account.into_inner(),
             accumulated_account: wire.accumulated_account.into_inner(),
             expense_account: wire.expense_account.into_inner(),
@@ -165,8 +171,10 @@ pub(crate) struct FixedAssetDispose {
     /// Fixed asset ID (`asset_...`) to dispose of, returned by `fixed_asset_register` and listed
     /// by `fixed_asset_list`.
     id: Text<FixedAssetId>,
-    /// Disposal date as YYYY-MM-DD, on or after the in-service date. Depreciation through the
-    /// preceding month end must already be posted with `fixed_asset_depreciate`.
+    /// Disposal date as YYYY-MM-DD, on or after the in-service date. For an asset with a book
+    /// life, depreciation through the preceding month end must already be posted with
+    /// `fixed_asset_depreciate`. For an asset on the tax basis, earlier tax years must be posted
+    /// with `fixed_asset_tax_post`.
     date: CalendarDateArg,
     /// Sale proceeds as a nonnegative integer in the asset currency's minor units, such as
     /// 500000 for 5,000.00 USD. Defaults to 0, meaning the asset was scrapped for nothing.

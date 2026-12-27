@@ -69,6 +69,9 @@ pub(crate) use crate::commands::expense_claim::wire::{
     ExpenseReceiptInput, ExpenseRejectInput, ExpenseRevisionInput, ExpenseShowInput,
     ExpenseVoidInput,
 };
+pub(crate) use crate::commands::fixed_asset::tax::{
+    FixedAssetTaxPost, FixedAssetTaxSet, FixedAssetTaxShow, FixedAssetTaxWorksheet,
+};
 pub(crate) use crate::commands::fixed_asset::wire::{
     FixedAssetAt, FixedAssetDispose, FixedAssetList, FixedAssetRegister,
 };

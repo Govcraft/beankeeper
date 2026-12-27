@@ -10,9 +10,10 @@ use crate::error::CliError;
 const INITIAL_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(1);
 const RESTORE_VERSION_NUMBER: i64 = 38;
 const STATEMENT_CORRECTIONS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(53);
-const LATEST_VERSION: i64 = 61;
+const LATEST_VERSION: i64 = 62;
 const RULE_STATEMENT_CONDITIONS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(60);
 const INVESTMENT_CORRECTIONS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(61);
+pub(super) const TAX_DEPRECIATION_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(62);
 pub(super) const PERIOD_CERTIFICATE_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(59);
 const MAINTENANCE_PROPOSALS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(55);
 /// Split recategorization receipts and proposals that older readers cannot decode.
@@ -589,7 +590,31 @@ fn apply_late_migrations(conn: &Connection, version: SchemaVersion) -> Result<()
             apply_investment_corrections_schema,
         )?;
     }
+    if version < TAX_DEPRECIATION_SCHEMA_VERSION {
+        migrate_with_writer(
+            conn,
+            TAX_DEPRECIATION_SCHEMA_VERSION,
+            apply_tax_depreciation_schema,
+        )?;
+    }
     Ok(())
+}
+
+fn apply_tax_depreciation_schema(conn: &Connection) -> Result<(), CliError> {
+    super::audit::atomically(conn, || {
+        conn.pragma_update(None, "defer_foreign_keys", true)?;
+        conn.execute_batch("DROP TRIGGER protect_cash_class_update; DROP VIEW bookkeeping_audit;")?;
+        migrate_hold_audit(
+            conn,
+            AuditTable::TaxDepreciation,
+            TAX_DEPRECIATION_SCHEMA_VERSION,
+        )?;
+        install_cash_class_guard(conn)?;
+        conn.execute_batch(include_str!("schema/fixed_asset_tax.sql"))?;
+        super::verification::verify_foreign_keys(ReadConn::physical(conn))?;
+        conn.pragma_update(None, "defer_foreign_keys", false)?;
+        Ok(())
+    })
 }
 
 fn apply_investment_corrections_schema(conn: &Connection) -> Result<(), CliError> {
@@ -2587,6 +2612,10 @@ fn take_audit_dependents(conn: &Connection, table: AuditTable) -> Result<Vec<Str
             "protect_statement_undo",
         ]);
     }
+    if table >= AuditTable::TaxDepreciation {
+        // Earlier rebuilds ran before period closes required a certificate.
+        dependents.push("require_period_close_certificate");
+    }
     let mut definitions = Vec::with_capacity(dependents.len());
     for name in dependents {
         let definition: String = conn.query_row(
@@ -2635,6 +2664,7 @@ enum AuditTable {
     Disbursements,
     Collection,
     StripeAgentEvidence,
+    TaxDepreciation,
 }
 
 impl From<AuditTable> for AuditHistory {
@@ -2654,7 +2684,8 @@ impl From<AuditTable> for AuditHistory {
             | AuditTable::Inventory
             | AuditTable::Disbursements
             | AuditTable::Collection
-            | AuditTable::StripeAgentEvidence => Self::Bookkeeping,
+            | AuditTable::StripeAgentEvidence
+            | AuditTable::TaxDepreciation => Self::Bookkeeping,
             AuditTable::Periods
             | AuditTable::Demo
             | AuditTable::ClientHints
@@ -2768,6 +2799,9 @@ fn audit_extensions(table: AuditTable) -> (String, String) {
         let _ = write!(action, ",'{}'", AuditAction::AccountClassify);
     }
     append_subledger_audit_extensions(table, &mut entity, &mut action);
+    if table >= AuditTable::TaxDepreciation {
+        append_tax_depreciation_audit_extensions(&mut entity);
+    }
     (entity, action)
 }
 
@@ -2870,6 +2904,18 @@ fn append_subledger_audit_extensions(table: AuditTable, entity: &mut String, act
     }
     if table >= AuditTable::Disbursements {
         let _ = write!(entity, ",'{}'", AuditEntity::Disbursement);
+    }
+}
+
+fn append_tax_depreciation_audit_extensions(entity: &mut String) {
+    use super::audit::AuditEntity;
+    use std::fmt::Write as _;
+
+    for value in [
+        AuditEntity::FixedAssetTaxRecord,
+        AuditEntity::FixedAssetTaxCharge,
+    ] {
+        let _ = write!(entity, ",'{value}'");
     }
 }
 
@@ -3239,6 +3285,65 @@ mod tests {
     }
 
     #[test]
+    fn tax_depreciation_upgrade_keeps_every_audit_guard_and_hash() -> Result<(), CliError> {
+        use crate::db::{Actor, Db, audit, create_company, periods, verification::VerifiedLedger};
+
+        let directory = tempfile::tempdir()?;
+        let db = Db::open(&directory.path().join("books.db"), None)?;
+        let owner = Actor::new("owner".parse()?);
+        let company = "acme".parse()?;
+        Granted::<Admin>::with_db(&db, &owner, |grant| {
+            create_company(grant, &company, &"Acme".parse()?, None)
+        })?;
+        let conn = db.conn();
+        with_admin_fixture(conn, &owner, |grant| {
+            audit::change_period(
+                grant,
+                &company,
+                periods::PeriodChange::Close("2026-01-31".parse()?),
+            )
+        })?;
+        let objects = || -> Result<Vec<(String, String)>, CliError> {
+            Ok(conn
+                .prepare(
+                    "SELECT type || ' ' || name, COALESCE(sql, '') FROM sqlite_master ORDER BY 1",
+                )?
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?)
+        };
+        let before = objects()?;
+        let original = VerifiedLedger::read(&db)?;
+
+        conn.execute_batch(
+            "DROP TABLE fixed_asset_tax_charges; DROP TABLE fixed_asset_tax_records;",
+        )?;
+        conn.execute(
+            "DELETE FROM schema_version WHERE version >= ?1",
+            [TAX_DEPRECIATION_SCHEMA_VERSION],
+        )?;
+        ensure_schema(conn)?;
+        assert_eq!(objects()?, before);
+        assert_eq!(
+            VerifiedLedger::read(&db)?.audit_head(),
+            original.audit_head()
+        );
+
+        let uncertified = conn.execute(
+            "INSERT INTO audit_log(actor,company_slug,entity,entity_id,action,after,prev_hash,row_hash)
+             SELECT 'owner','acme','period','acme','period_close',
+                    '{\"closed_through\":\"2026-02-28\"}',row_hash,row_hash
+             FROM audit_log ORDER BY id DESC LIMIT 1",
+            [],
+        );
+        assert!(
+            uncertified
+                .err()
+                .is_some_and(|error| error.to_string().contains("requires a certificate"))
+        );
+        Ok(())
+    }
+
+    #[test]
     fn bulk_corrections_gate_upgrades_v55_and_v56_books() -> Result<(), CliError> {
         use crate::db::{Actor, Db, create_company};
 
@@ -3278,6 +3383,7 @@ mod tests {
                 PERIOD_CERTIFICATE_SCHEMA_VERSION,
                 RULE_STATEMENT_CONDITIONS_SCHEMA_VERSION,
                 INVESTMENT_CORRECTIONS_SCHEMA_VERSION,
+                TAX_DEPRECIATION_SCHEMA_VERSION,
             ]
             .into_iter()
             .filter(|version| *version > from)
@@ -4416,6 +4522,7 @@ mod tests {
                 PERIOD_CERTIFICATE_SCHEMA_VERSION,
                 RULE_STATEMENT_CONDITIONS_SCHEMA_VERSION,
                 INVESTMENT_CORRECTIONS_SCHEMA_VERSION,
+                TAX_DEPRECIATION_SCHEMA_VERSION,
             ]
             .map(i64::from)
         );

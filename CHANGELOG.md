@@ -6,6 +6,15 @@ releases use `beankeeper-cli-vX.Y.Z`; library releases have independent versions
 
 ## [Unreleased]
 
+### Added
+
+- `bk fixed-asset tax-set`, `tax-show`, `tax-worksheet` and `tax-post`, with matching MCP tools, calculate US federal tax depreciation (MACRS) for 2025 and 2026 from the IRS Publication 946 tables. They cover the half-year, mid-quarter and mid-month conventions, section 179, the special depreciation allowance, passenger automobile limits, business and rental use, Form 4562 amounts by line, and Form 4797 gain character on disposals.
+- `bk fixed-asset register --tax-basis` keeps an asset on the tax basis: the ledger carries its tax depreciation instead of a book life, and `dispose` posts the final year's amount.
+
+### Changed
+
+- Ledger schema v62 stores fixed asset tax facts and tax depreciation journals. Make and verify a backup before upgrading.
+
 ## [0.47.0] - 2026-12-26
 
 This release advances the ledger schema to v61. CSV statement import accepts

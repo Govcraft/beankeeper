@@ -38,6 +38,7 @@ mod legacy_schema;
 
 #[path = "mcp_stdio/expense_claims.rs"]
 mod expense_claims;
+#[path = "mcp_stdio/fixed_assets.rs"]
 mod fixed_assets;
 #[path = "mcp_stdio/fx.rs"]
 mod fx;
@@ -930,6 +931,10 @@ const LEDGER_TOOLS: &[&str] = &[
     "fixed_asset_preview",
     "fixed_asset_depreciate",
     "fixed_asset_dispose",
+    "fixed_asset_tax_set",
+    "fixed_asset_tax_show",
+    "fixed_asset_tax_worksheet",
+    "fixed_asset_tax_post",
     "expense_claim_receipt_intake",
     "expense_claim_receipt_show",
     "expense_claim_create",
@@ -1733,7 +1738,7 @@ fn read_only_router_omits_writes_and_rejects_direct_write_calls() -> TestResult 
     client.initialize()?;
     let listed = client.request("tools/list", &json!({}))?;
     let names = tool_names(&listed)?;
-    assert_eq!(names.len(), 70);
+    assert_eq!(names.len(), 72);
     assert_collection_read_only_tools(&names);
     assert!(names.contains("tax_list"));
     assert!(names.contains("tax_report"));
@@ -3444,7 +3449,7 @@ fn enforced_read_session_filters_tools_and_rechecks_revocation() -> TestResult {
     let mut client = identity_client(&path, &passphrase_file, Some(token), false)?;
     let listed = client.request("tools/list", &json!({}))?;
     let names = tool_names(&listed)?;
-    assert_eq!(names.len(), 70);
+    assert_eq!(names.len(), 72);
     assert!(names.contains("payroll_preview"));
     assert!(names.contains("payroll_show"));
     assert!(!names.contains("payroll_import"));
@@ -3644,7 +3649,7 @@ fn enforced_post_session_and_process_read_only_ceiling_remain_independent() -> T
     let mut reader = identity_client(&path, &passphrase_file, Some(token), true)?;
     let listed = reader.request("tools/list", &json!({}))?;
     let names = tool_names(&listed)?;
-    assert_eq!(names.len(), 70);
+    assert_eq!(names.len(), 72);
     assert!(names.contains("payroll_preview"));
     assert!(names.contains("payroll_show"));
     assert!(!names.contains("payroll_import"));
