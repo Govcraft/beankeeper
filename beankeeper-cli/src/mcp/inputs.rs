@@ -2513,6 +2513,41 @@ pub(crate) struct ContractorTaxReviewInput {
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct OwnerBasisSetupInput {
+    pub company: Company,
+    /// Owners, opening tax balances and account treatments: an object with `entity`, `first_year`, `owners` and optional `accounts` and `excluded_transactions`. It replaces the recorded setup as a whole.
+    #[serde(deserialize_with = "deserialize_structured")]
+    pub setup: Box<crate::db::owner_basis::BasisSetup>,
+    /// Receipt ID of the recorded setup, when replacing it. Omit for a first setup.
+    pub expected_receipt: Option<crate::db::ids::ReceiptId>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OwnerBasisYearInput {
+    pub company: Company,
+    /// Tax facts for one year: an object with `year` and optional `adjustments`, `liabilities`, `allocations`, `owners` and `earnings_and_profits_first`. It replaces the facts recorded for that year as a whole.
+    #[serde(deserialize_with = "deserialize_structured")]
+    pub facts: Box<crate::db::owner_basis::BasisYearFacts>,
+    /// Receipt ID of the facts recorded for this year, when replacing them. Omit for a year's first facts.
+    pub expected_receipt: Option<crate::db::ids::ReceiptId>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OwnerBasisWorksheetInput {
+    pub company: Company,
+    pub year: crate::db::owner_basis::BasisYear,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OwnerBasisShowInput {
+    pub company: Company,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct DocumentDraftInput {
     pub company: Company,
     /// Complete terms of the draft: an object with `kind`, `number`, `counterparty_id`, `control_account`, optional `due_date` and priced `lines`.

@@ -81,6 +81,7 @@ enum Check {
     OpenItems,
     Vat,
     ContractorTax,
+    OwnerBasis,
     Projects,
     Disbursements,
     PaymentCollections,
@@ -117,6 +118,7 @@ impl Check {
             Self::OpenItems => "open_items",
             Self::Vat => "vat",
             Self::ContractorTax => "contractor_tax",
+            Self::OwnerBasis => "owner_basis",
             Self::Projects => "projects",
             Self::Disbursements => "disbursements",
             Self::PaymentCollections => "payment_collections",
@@ -215,6 +217,11 @@ fn verify_commercial_subledgers(
         version >= schema::CONTRACTOR_TAX_SCHEMA_VERSION,
         checks,
         || audit::contractor_tax::verify(reader),
+    )?;
+    Check::OwnerBasis.when(
+        version >= schema::OWNER_BASIS_SCHEMA_VERSION,
+        checks,
+        || audit::owner_basis::verify(reader),
     )?;
     Check::Projects.when(version >= schema::PROJECT_SCHEMA_VERSION, checks, || {
         audit::projects::verify(reader)

@@ -21,6 +21,7 @@ pub mod init;
 pub mod inventory;
 pub mod investment;
 pub mod loan;
+pub mod owner_basis;
 pub mod payroll;
 pub mod period;
 pub mod policy;
@@ -91,6 +92,7 @@ pub fn operation(cmd: &Command) -> Operation {
         Command::Rule(args) => args.command.operation(),
         Command::Counterparty(args) => args.command.operation(),
         Command::ContractorTax(command) => command.operation(),
+        Command::OwnerBasis(command) => command.operation(),
         Command::Document(args) => args.command.operation(),
         Command::Tax(command) => command.operation(),
         Command::ExpenseClaim(args) => args.command.operation(),
@@ -329,11 +331,9 @@ fn dispatch_ledger(
         Command::Txn(args) => match args.command.as_ref() {
             TxnCommand::Import(_) | TxnCommand::Attach(_) => None,
             command => {
-                let company = if matches!(command, TxnCommand::Reconcile) {
-                    None
-                } else {
-                    Some(require_company(cli)?)
-                };
+                let company = (!matches!(command, TxnCommand::Reconcile))
+                    .then(|| require_company(cli))
+                    .transpose()?;
                 Some(LedgerRequest::Transaction(txn::TxnRequest::try_from_cli(
                     company, command,
                 )?))
@@ -354,6 +354,7 @@ fn dispatch_ledger(
         )),
         Command::Tax(command) => Some(tax::ledger_request(cli, command)?),
         Command::ContractorTax(command) => contractor_tax::ledger_request(cli, command)?,
+        Command::OwnerBasis(command) => Some(owner_basis::ledger_request(cli, command)?),
         Command::Inventory(args) => Some(LedgerRequest::Inventory(
             (require_company(cli)?, &args.command).try_into()?,
         )),
@@ -567,6 +568,7 @@ fn dispatch_local(cli: &Cli, meta: Option<Meta>) -> Result<(), CliError> {
         | Command::Counterparty(_)
         | Command::Document(_)
         | Command::Tax(_)
+        | Command::OwnerBasis(_)
         | Command::ExpenseClaim(_)
         | Command::Project(_)
         | Command::Inventory(_)

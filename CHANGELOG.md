@@ -10,10 +10,13 @@ releases use `beankeeper-cli-vX.Y.Z`; library releases have independent versions
 
 - `bk fixed-asset tax-set`, `tax-show`, `tax-worksheet` and `tax-post`, with matching MCP tools, calculate US federal tax depreciation (MACRS) for 2025 and 2026 from the IRS Publication 946 tables. They cover the half-year, mid-quarter and mid-month conventions, section 179, the special depreciation allowance, passenger automobile limits, business and rental use, Form 4562 amounts by line, and Form 4797 gain character on disposals.
 - `bk fixed-asset register --tax-basis` keeps an asset on the tax basis: the ledger carries its tax depreciation instead of a book life, and `dispose` posts the final year's amount.
+- `bk owner-basis setup`, `year`, `worksheet` and `show`, with MCP tools `owner_basis_setup`, `owner_basis_year`, `owner_basis_worksheet` and `owner_basis_show`, track the tax basis of S corporation shareholders and partners for 2025 and 2026. Shareholders get Form 7203 stock and loan basis, an S corporation gets Schedule M-2 with the dividend part of its distributions, and partners get outside basis with their share of partnership liabilities. Suspended losses carry forward by item. See [owner basis](docs/owner-basis.md).
+- `bk verify` checks owner basis records against the audit history as `owner_basis`.
 
 ### Changed
 
 - Ledger schema v62 stores fixed asset tax facts and tax depreciation journals. Make and verify a backup before upgrading.
+- Ledger schema v63 stores owner basis setups and yearly facts. Restore a pre-upgrade backup before opening the ledger with an older binary.
 
 ## [0.47.0] - 2026-12-26
 

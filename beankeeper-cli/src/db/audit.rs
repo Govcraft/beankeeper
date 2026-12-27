@@ -81,6 +81,7 @@ pub(crate) mod grant;
 pub(crate) mod identity_write;
 pub(crate) mod inventory;
 pub(super) mod investment;
+pub(crate) mod owner_basis;
 pub mod payment_collection;
 pub mod payroll;
 pub(crate) mod period_certificate;
@@ -213,6 +214,8 @@ audit_labels! {
         BankFeed => "bank_feed",
         ContractorTaxProfile => "contractor_tax_profile",
         ContractorReview => "contractor_review",
+        OwnerBasisSetup => "owner_basis_setup",
+        OwnerBasisYear => "owner_basis_year",
         Document => "document",
         InventoryItem => "inventory_item",
         StockMovement => "stock_movement",
@@ -280,6 +283,8 @@ impl AuditEntity {
             | Self::BankFeed
             | Self::ContractorTaxProfile
             | Self::ContractorReview
+            | Self::OwnerBasisSetup
+            | Self::OwnerBasisYear
             | Self::Document
             | Self::InventoryItem
             | Self::StockMovement
@@ -348,6 +353,7 @@ audit_labels! {
         BankFeedChange => "bank_feed_change",
         ContractorReviewed => "contractor_reviewed",
         ContractorW9Recorded => "contractor_w9_recorded",
+        OwnerBasisRecorded => "owner_basis_recorded",
         Reverse => "reverse",
         BudgetSet => "budget_set" | "budget-set",
         BudgetDelete => "budget_delete" | "budget-delete",

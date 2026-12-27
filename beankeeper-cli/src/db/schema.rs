@@ -10,10 +10,11 @@ use crate::error::CliError;
 const INITIAL_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(1);
 const RESTORE_VERSION_NUMBER: i64 = 38;
 const STATEMENT_CORRECTIONS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(53);
-const LATEST_VERSION: i64 = 62;
+const LATEST_VERSION: i64 = 63;
 const RULE_STATEMENT_CONDITIONS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(60);
 const INVESTMENT_CORRECTIONS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(61);
 pub(super) const TAX_DEPRECIATION_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(62);
+pub(super) const OWNER_BASIS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(63);
 pub(super) const PERIOD_CERTIFICATE_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(59);
 const MAINTENANCE_PROPOSALS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(55);
 /// Split recategorization receipts and proposals that older readers cannot decode.
@@ -597,6 +598,9 @@ fn apply_late_migrations(conn: &Connection, version: SchemaVersion) -> Result<()
             apply_tax_depreciation_schema,
         )?;
     }
+    if version < OWNER_BASIS_SCHEMA_VERSION {
+        migrate_with_writer(conn, OWNER_BASIS_SCHEMA_VERSION, apply_owner_basis_schema)?;
+    }
     Ok(())
 }
 
@@ -611,6 +615,19 @@ fn apply_tax_depreciation_schema(conn: &Connection) -> Result<(), CliError> {
         )?;
         install_cash_class_guard(conn)?;
         conn.execute_batch(include_str!("schema/fixed_asset_tax.sql"))?;
+        super::verification::verify_foreign_keys(ReadConn::physical(conn))?;
+        conn.pragma_update(None, "defer_foreign_keys", false)?;
+        Ok(())
+    })
+}
+
+fn apply_owner_basis_schema(conn: &Connection) -> Result<(), CliError> {
+    super::audit::atomically(conn, || {
+        conn.pragma_update(None, "defer_foreign_keys", true)?;
+        conn.execute_batch("DROP TRIGGER protect_cash_class_update; DROP VIEW bookkeeping_audit;")?;
+        migrate_hold_audit(conn, AuditTable::OwnerBasis, OWNER_BASIS_SCHEMA_VERSION)?;
+        install_cash_class_guard(conn)?;
+        conn.execute_batch(include_str!("schema/owner_basis.sql"))?;
         super::verification::verify_foreign_keys(ReadConn::physical(conn))?;
         conn.pragma_update(None, "defer_foreign_keys", false)?;
         Ok(())
@@ -2665,6 +2682,7 @@ enum AuditTable {
     Collection,
     StripeAgentEvidence,
     TaxDepreciation,
+    OwnerBasis,
 }
 
 impl From<AuditTable> for AuditHistory {
@@ -2685,7 +2703,8 @@ impl From<AuditTable> for AuditHistory {
             | AuditTable::Disbursements
             | AuditTable::Collection
             | AuditTable::StripeAgentEvidence
-            | AuditTable::TaxDepreciation => Self::Bookkeeping,
+            | AuditTable::TaxDepreciation
+            | AuditTable::OwnerBasis => Self::Bookkeeping,
             AuditTable::Periods
             | AuditTable::Demo
             | AuditTable::ClientHints
@@ -2902,8 +2921,24 @@ fn append_subledger_audit_extensions(table: AuditTable, entity: &mut String, act
     if table >= AuditTable::StripeAgentEvidence {
         let _ = write!(entity, ",'{}'", AuditEntity::StripeEvidenceReview);
     }
+    append_recent_audit_extensions(table, entity, action);
+}
+
+fn append_recent_audit_extensions(table: AuditTable, entity: &mut String, action: &mut String) {
+    use super::audit::{AuditAction, AuditEntity};
+    use std::fmt::Write as _;
+
     if table >= AuditTable::Disbursements {
         let _ = write!(entity, ",'{}'", AuditEntity::Disbursement);
+    }
+    if table >= AuditTable::OwnerBasis {
+        let _ = write!(
+            entity,
+            ",'{}','{}'",
+            AuditEntity::OwnerBasisSetup,
+            AuditEntity::OwnerBasisYear
+        );
+        let _ = write!(action, ",'{}'", AuditAction::OwnerBasisRecorded);
     }
 }
 
@@ -3384,6 +3419,7 @@ mod tests {
                 RULE_STATEMENT_CONDITIONS_SCHEMA_VERSION,
                 INVESTMENT_CORRECTIONS_SCHEMA_VERSION,
                 TAX_DEPRECIATION_SCHEMA_VERSION,
+                OWNER_BASIS_SCHEMA_VERSION,
             ]
             .into_iter()
             .filter(|version| *version > from)
@@ -4523,6 +4559,7 @@ mod tests {
                 RULE_STATEMENT_CONDITIONS_SCHEMA_VERSION,
                 INVESTMENT_CORRECTIONS_SCHEMA_VERSION,
                 TAX_DEPRECIATION_SCHEMA_VERSION,
+                OWNER_BASIS_SCHEMA_VERSION,
             ]
             .map(i64::from)
         );

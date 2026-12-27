@@ -74,6 +74,8 @@ table_set!(RestorableTable {
     ContractorTaxProfiles => "contractor_tax_profiles",
     ContractorW9Details => "contractor_w9_details",
     ContractorReviews => "contractor_reviews",
+    OwnerBasisSetups => "owner_basis_setups",
+    OwnerBasisYears => "owner_basis_years",
     Projects => "projects",
     ProjectTime => "project_time_entries",
     ProjectDistributions => "project_distributions",

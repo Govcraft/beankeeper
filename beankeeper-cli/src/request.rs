@@ -33,6 +33,7 @@ use crate::{
         fx::{FxRequest, FxResponse},
         group_report::{GroupReportRequest, GroupReportResponse},
         investment::{InvestmentRequest, InvestmentResponse},
+        owner_basis::{OwnerBasisRequest, OwnerBasisResponse},
         payroll::{PayrollRequest, PayrollResponse},
         period::{PeriodRequest, PeriodResponse},
         project::{ProjectRequest, ProjectResponse},
@@ -72,6 +73,7 @@ pub enum LedgerRequest {
     Company(CompanyRequest),
     Counterparty(CounterpartyRequest),
     ContractorTax(ContractorTaxRequest),
+    OwnerBasis(OwnerBasisRequest),
     Document(DocumentRequest),
     Tax(TaxRequest),
     Expense(ExpenseRequest),
@@ -108,6 +110,7 @@ pub enum LedgerResponse {
     Company(CompanyResponse),
     Counterparty(Operation, CompanySlug, CounterpartyResponse),
     ContractorTax(Operation, CompanySlug, ContractorTaxResponse),
+    OwnerBasis(OwnerBasisResponse),
     Document(Operation, CompanySlug, DocumentResponse),
     Tax(Operation, CompanySlug, TaxResponse),
     Expense(ExpenseResponse),
@@ -160,6 +163,7 @@ impl LedgerRequest {
             Self::Company(request) => request.operation(),
             Self::Counterparty(request) => request.operation(),
             Self::ContractorTax(request) => request.operation(),
+            Self::OwnerBasis(request) => request.operation(),
             Self::Document(request) => request.operation(),
             Self::Tax(request) => request.operation(),
             Self::Expense(request) => request.operation(),
@@ -270,6 +274,7 @@ impl LedgerRequest {
                 let response = request.execute(db, actor)?;
                 Ok(LedgerResponse::ContractorTax(operation, company, response))
             }
+            Self::OwnerBasis(request) => request.execute(db, actor).map(LedgerResponse::OwnerBasis),
             Self::Project(request) => {
                 let company = request.company().clone();
                 let response = request.execute(db, actor)?;
@@ -358,6 +363,7 @@ impl LedgerResponse {
             Self::ContractorTax(operation, company, response) => {
                 response.render(cli, *operation, company)
             }
+            Self::OwnerBasis(response) => response.render(cli),
             Self::Project(operation, company, response) => {
                 response.render(cli, *operation, company)
             }
