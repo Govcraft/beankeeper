@@ -1,122 +1,21 @@
 //! Validated basis facts that a company's journal cannot supply by itself.
 
-use std::{collections::BTreeSet, fmt, str::FromStr};
+use std::collections::BTreeSet;
 
 use beankeeper::types::AccountCode;
 use chrono::NaiveDate;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{db::ids::TransactionId, error::CliError};
+use crate::{
+    db::{
+        ids::TransactionId,
+        tax_facts::{FactKey, FactYear, cents::MAX_MINOR, invalid, require_amount, require_text},
+    },
+    error::CliError,
+};
 
-/// Largest single amount accepted, so that exact proration cannot overflow.
-pub(super) const MAX_MINOR: i64 = 10_000_000_000_000_000;
 const MAX_UNITS: u64 = 1_000_000_000;
-
-pub(super) fn invalid(message: impl Into<String>) -> CliError {
-    CliError::Validation(message.into())
-}
-
-/// Calendar tax year whose basis rules were checked against IRS sources: 2025
-/// or 2026.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
-)]
-#[serde(try_from = "u16", into = "u16")]
-pub struct BasisYear(#[schemars(range(min = 2025, max = 2026))] u16);
-
-impl BasisYear {
-    pub(super) const LAST: u16 = 2026;
-
-    /// First and last day of the calendar tax year.
-    pub(super) fn range(self) -> Result<(NaiveDate, NaiveDate), CliError> {
-        let year = i32::from(self.0);
-        NaiveDate::from_ymd_opt(year, 1, 1)
-            .zip(NaiveDate::from_ymd_opt(year, 12, 31))
-            .ok_or_else(|| invalid("tax year is outside the calendar range"))
-    }
-
-    /// Every supported year from this one through `last`.
-    pub(super) fn through(self, last: Self) -> impl Iterator<Item = Self> {
-        (self.0..=last.0).map(Self)
-    }
-}
-
-impl TryFrom<u16> for BasisYear {
-    type Error = CliError;
-
-    fn try_from(raw: u16) -> Result<Self, Self::Error> {
-        if (2025..=Self::LAST).contains(&raw) {
-            Ok(Self(raw))
-        } else {
-            Err(invalid(format!(
-                "owner basis supports tax years 2025 and 2026, not {raw}"
-            )))
-        }
-    }
-}
-
-impl From<BasisYear> for u16 {
-    fn from(year: BasisYear) -> Self {
-        year.0
-    }
-}
-
-impl FromStr for BasisYear {
-    type Err = CliError;
-
-    fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        raw.parse::<u16>()
-            .map_err(|_| invalid("tax year must be four digits"))?
-            .try_into()
-    }
-}
-
-impl fmt::Display for BasisYear {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(formatter)
-    }
-}
-
-/// Short lowercase key of an owner or loan, such as alice or note-1: 1 to 40
-/// letters, digits or hyphens, starting with a letter or digit.
-#[derive(
-    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
-)]
-#[serde(try_from = "String", into = "String")]
-#[schemars(with = "String")]
-pub struct BasisKey(String);
-
-impl TryFrom<String> for BasisKey {
-    type Error = CliError;
-
-    fn try_from(raw: String) -> Result<Self, Self::Error> {
-        let valid = (1..=40).contains(&raw.len())
-            && !raw.starts_with('-')
-            && raw
-                .bytes()
-                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-');
-        if valid {
-            Ok(Self(raw))
-        } else {
-            Err(invalid(format!(
-                "key {raw:?} must be 1 to 40 lowercase letters, digits or hyphens"
-            )))
-        }
-    }
-}
-
-impl From<BasisKey> for String {
-    fn from(key: BasisKey) -> Self {
-        key.0
-    }
-}
-
-impl fmt::Display for BasisKey {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(formatter)
-    }
-}
 
 /// Which item of the owner's Schedule K-1 an amount belongs to. `book_only`
 /// is accepted for account treatments alone and leaves the account out of the
@@ -170,26 +69,6 @@ impl BasisItem {
 fn require_real_item(item: BasisItem, place: &str) -> Result<(), CliError> {
     if item == BasisItem::BookOnly {
         return Err(invalid(format!("{place} cannot use book_only")));
-    }
-    Ok(())
-}
-
-fn require_amount(amount: i64, minimum: i64, name: &str) -> Result<(), CliError> {
-    if (minimum..=MAX_MINOR).contains(&amount) {
-        return Ok(());
-    }
-    Err(invalid(if minimum < 0 {
-        format!("{name} is outside the supported range")
-    } else {
-        format!("{name} must be zero or more cents, within the supported range")
-    }))
-}
-
-fn require_text(text: &str, name: &str) -> Result<(), CliError> {
-    if text.trim().is_empty() || text.chars().count() > 200 || text.chars().any(char::is_control) {
-        return Err(invalid(format!(
-            "{name} must be 1 to 200 printable characters"
-        )));
     }
     Ok(())
 }
@@ -270,7 +149,7 @@ pub enum LoanKind {
 #[serde(deny_unknown_fields)]
 pub struct ShareholderLoan {
     /// Key of this loan, such as note-1, unique for the owner.
-    pub id: BasisKey,
+    pub id: FactKey,
     /// `formal_note` for a written note, or `open_account` for undocumented
     /// advances.
     pub kind: LoanKind,
@@ -296,7 +175,7 @@ pub struct ShareholderLoan {
 #[serde(deny_unknown_fields)]
 pub struct BasisOwner {
     /// Key used for this owner in later calls, such as partner-a.
-    pub id: BasisKey,
+    pub id: FactKey,
     /// Name shown on the worksheet.
     pub name: String,
     /// Units held over time, oldest first. Start with the owner's first day,
@@ -337,7 +216,7 @@ pub struct BasisOwner {
     /// section 1.1367-1(g) to deduct losses before nondeductible expenses
     /// reduce basis. Omit when no election was filed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub losses_first_from: Option<BasisYear>,
+    pub losses_first_from: Option<FactYear>,
 }
 
 /// Tax treatment of one ledger account. Revenue and expense accounts that are
@@ -368,7 +247,7 @@ pub struct BasisSetup {
     pub entity: BasisEntity,
     /// First calendar tax year to compute, 2025 or 2026. Every opening figure
     /// is as of January 1 of this year.
-    pub first_year: BasisYear,
+    pub first_year: FactYear,
     /// Every shareholder or partner.
     #[schemars(length(min = 1))]
     pub owners: Vec<BasisOwner>,
@@ -385,7 +264,7 @@ pub struct BasisSetup {
 }
 
 impl BasisSetup {
-    pub(super) fn owner(&self, id: &BasisKey) -> Option<&BasisOwner> {
+    pub(super) fn owner(&self, id: &FactKey) -> Option<&BasisOwner> {
         self.owners.iter().find(|owner| &owner.id == id)
     }
 
@@ -569,7 +448,7 @@ pub struct YearAdjustment {
 #[serde(deny_unknown_fields)]
 pub struct RiskShare {
     /// Key of the partner who would have to pay.
-    pub owner: BasisKey,
+    pub owner: FactKey,
     /// Relative part of the loss this partner bears. A sole guarantor has 1 and
     /// is the only one listed.
     #[schemars(range(min = 1, max = 1_000_000_000))]
@@ -615,7 +494,7 @@ pub struct PartnershipLiability {
 #[serde(deny_unknown_fields)]
 pub struct AllocatedAmount {
     /// Key of the partner.
-    pub owner: BasisKey,
+    pub owner: FactKey,
     /// This partner's amount in cents, with the same sign rule as
     /// adjustments: positive is income, negative a deduction, loss or expense.
     pub amount_minor: i64,
@@ -639,7 +518,7 @@ pub struct SpecialAllocation {
 #[serde(deny_unknown_fields)]
 pub struct OwnerAdjustment {
     /// Key of the owner.
-    pub owner: BasisKey,
+    pub owner: FactKey,
     /// Cents of basis from stock or a partnership interest acquired this year
     /// outside the business, such as the price paid to another owner. Defaults
     /// to 0.
@@ -665,7 +544,7 @@ pub struct OwnerAdjustment {
 #[serde(deny_unknown_fields)]
 pub struct BasisYearFacts {
     /// Calendar tax year these facts belong to, 2025 or 2026.
-    pub year: BasisYear,
+    pub year: FactYear,
     /// Business-level tax figures missing from the ledger. Defaults to none.
     #[serde(default)]
     pub adjustments: Vec<YearAdjustment>,
@@ -689,7 +568,7 @@ pub struct BasisYearFacts {
 }
 
 impl BasisYearFacts {
-    pub(super) const fn empty(year: BasisYear) -> Self {
+    pub(super) const fn empty(year: FactYear) -> Self {
         Self {
             year,
             adjustments: Vec::new(),
@@ -700,7 +579,7 @@ impl BasisYearFacts {
         }
     }
 
-    pub(super) fn owner(&self, id: &BasisKey) -> Option<&OwnerAdjustment> {
+    pub(super) fn owner(&self, id: &FactKey) -> Option<&OwnerAdjustment> {
         self.owners.iter().find(|row| &row.owner == id)
     }
 
@@ -718,7 +597,7 @@ impl BasisYearFacts {
             require_amount(row.amount_minor, -MAX_MINOR, "adjustment")?;
             require_text(&row.note, "adjustment note")?;
         }
-        let known = |id: &BasisKey| {
+        let known = |id: &FactKey| {
             setup
                 .owner(id)
                 .map(|_| ())
@@ -752,7 +631,7 @@ impl BasisYearFacts {
 
     fn validate_liabilities(
         &self,
-        known: impl Fn(&BasisKey) -> Result<(), CliError>,
+        known: impl Fn(&FactKey) -> Result<(), CliError>,
     ) -> Result<(), CliError> {
         let mut accounts = BTreeSet::new();
         for row in &self.liabilities {
@@ -793,7 +672,7 @@ impl BasisYearFacts {
 
     fn validate_allocations(
         &self,
-        known: impl Fn(&BasisKey) -> Result<(), CliError>,
+        known: impl Fn(&FactKey) -> Result<(), CliError>,
     ) -> Result<(), CliError> {
         let mut items = BTreeSet::new();
         for row in &self.allocations {

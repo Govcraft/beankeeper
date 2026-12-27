@@ -12,6 +12,9 @@ releases use `beankeeper-cli-vX.Y.Z`; library releases have independent versions
 - `bk fixed-asset register --tax-basis` keeps an asset on the tax basis: the ledger carries its tax depreciation instead of a book life, and `dispose` posts the final year's amount.
 - `bk owner-basis setup`, `year`, `worksheet` and `show`, with MCP tools `owner_basis_setup`, `owner_basis_year`, `owner_basis_worksheet` and `owner_basis_show`, track the tax basis of S corporation shareholders and partners for 2025 and 2026. Shareholders get Form 7203 stock and loan basis, an S corporation gets Schedule M-2 with the dividend part of its distributions, and partners get outside basis with their share of partnership liabilities. Suspended losses carry forward by item. See [owner basis](docs/owner-basis.md).
 - `bk verify` checks owner basis records against the audit history as `owner_basis`.
+- `bk passive-loss setup`, `year`, `worksheet` and `show`, with MCP tools `passive_loss_setup`, `passive_loss_year`, `passive_loss_worksheet` and `passive_loss_show`, limit losses of rentals and other passive activities for 2025 and 2026. The worksheet lists income and costs by Schedule E line, divides shared costs by rented and personal days, and completes Form 8582 with the $25,000 special allowance. It recognizes short stays, use as a home, real estate professionals and full disposals. Unallowed losses carry forward by property. See [passive losses](docs/passive-losses.md).
+- `bk verify` checks passive loss records against the audit history as `passive_loss`.
+- `bk fixed-asset tax-set` and MCP `fixed_asset_tax_set` accept business use as days, such as `120/134`, so a rental share is not rounded to a percentage.
 - `bk contractor-tax profile` and MCP `contractor_tax_profile` record a vendor classification with `missing` or `masked` W-9 status without storing a full taxpayer ID. The worksheet can classify those vendors and flags `missing_w9`.
 - `bk txn import` and MCP `ledger_setup_statement_import` read bank and card statements in PDF. No bank's layout is built in. The rows must add up from the printed opening balance to the closing balance, or nothing is imported and the error lists the lines that were not read. `txn import --allow-unverified` imports the rows that were read and reports the rest. Scanned PDFs are refused.
 - Contractor-tax reviews accept `service_use: rent` and the worksheet totals Form 1099-MISC Box 1 rent separately from 1099-NEC. Rent paid to a corporation is excluded.
@@ -28,7 +31,7 @@ releases use `beankeeper-cli-vX.Y.Z`; library releases have independent versions
 ### Changed
 
 - Ledger schema v62 stores fixed asset tax facts and tax depreciation journals. Make and verify a backup before upgrading.
-- Ledger schema v63 stores owner basis setups and yearly facts. Restore a pre-upgrade backup before opening the ledger with an older binary.
+- Ledger schema v63 stores owner basis setups and yearly facts, and v64 stores passive loss setups and yearly facts. Restore a pre-upgrade backup before opening the ledger with an older binary.
 
 ## [0.47.0] - 2026-12-26
 

@@ -165,11 +165,14 @@ forward, so a correction in 2025 also changes 2026. Nothing computed is stored.
 ## Not covered
 
 Work these out separately and record the effect as an owner adjustment where it
-changes basis: at-risk and passive activity limits, the section 163(j) interest
+changes basis: at-risk limits, the section 163(j) interest
 limit and excess business interest, closing-of-the-books elections of an S
 corporation, redemptions, deemed dividends, previously taxed income, oil and gas
 depletion, and gain or loss on the sale of an interest. Property distributions
 use the amount posted.
+
+Losses that basis allows can still be limited as passive. Basis comes first, then
+[passive loss limits](passive-losses.md) on the owner's own return.
 
 ## MCP
 

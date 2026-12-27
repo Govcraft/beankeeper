@@ -10,11 +10,12 @@ use crate::error::CliError;
 const INITIAL_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(1);
 const RESTORE_VERSION_NUMBER: i64 = 38;
 const STATEMENT_CORRECTIONS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(53);
-const LATEST_VERSION: i64 = 63;
+const LATEST_VERSION: i64 = 64;
 const RULE_STATEMENT_CONDITIONS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(60);
 const INVESTMENT_CORRECTIONS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(61);
 pub(super) const TAX_DEPRECIATION_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(62);
 pub(super) const OWNER_BASIS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(63);
+pub(super) const PASSIVE_LOSS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(64);
 pub(super) const PERIOD_CERTIFICATE_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(59);
 const MAINTENANCE_PROPOSALS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(55);
 /// Split recategorization receipts and proposals that older readers cannot decode.
@@ -601,33 +602,48 @@ fn apply_late_migrations(conn: &Connection, version: SchemaVersion) -> Result<()
     if version < OWNER_BASIS_SCHEMA_VERSION {
         migrate_with_writer(conn, OWNER_BASIS_SCHEMA_VERSION, apply_owner_basis_schema)?;
     }
+    if version < PASSIVE_LOSS_SCHEMA_VERSION {
+        migrate_with_writer(conn, PASSIVE_LOSS_SCHEMA_VERSION, apply_passive_loss_schema)?;
+    }
     Ok(())
 }
 
 fn apply_tax_depreciation_schema(conn: &Connection) -> Result<(), CliError> {
-    super::audit::atomically(conn, || {
-        conn.pragma_update(None, "defer_foreign_keys", true)?;
-        conn.execute_batch("DROP TRIGGER protect_cash_class_update; DROP VIEW bookkeeping_audit;")?;
-        migrate_hold_audit(
-            conn,
-            AuditTable::TaxDepreciation,
-            TAX_DEPRECIATION_SCHEMA_VERSION,
-        )?;
-        install_cash_class_guard(conn)?;
-        conn.execute_batch(include_str!("schema/fixed_asset_tax.sql"))?;
-        super::verification::verify_foreign_keys(ReadConn::physical(conn))?;
-        conn.pragma_update(None, "defer_foreign_keys", false)?;
-        Ok(())
-    })
+    apply_audited_tables(
+        conn,
+        (AuditTable::TaxDepreciation, TAX_DEPRECIATION_SCHEMA_VERSION),
+        include_str!("schema/fixed_asset_tax.sql"),
+    )
 }
 
 fn apply_owner_basis_schema(conn: &Connection) -> Result<(), CliError> {
+    apply_audited_tables(
+        conn,
+        (AuditTable::OwnerBasis, OWNER_BASIS_SCHEMA_VERSION),
+        include_str!("schema/owner_basis.sql"),
+    )
+}
+
+fn apply_passive_loss_schema(conn: &Connection) -> Result<(), CliError> {
+    apply_audited_tables(
+        conn,
+        (AuditTable::PassiveLoss, PASSIVE_LOSS_SCHEMA_VERSION),
+        include_str!("schema/passive_loss.sql"),
+    )
+}
+
+/// Let the audit history accept a feature's entries, then add its tables.
+fn apply_audited_tables(
+    conn: &Connection,
+    (table, version): (AuditTable, SchemaVersion),
+    tables: &str,
+) -> Result<(), CliError> {
     super::audit::atomically(conn, || {
         conn.pragma_update(None, "defer_foreign_keys", true)?;
         conn.execute_batch("DROP TRIGGER protect_cash_class_update; DROP VIEW bookkeeping_audit;")?;
-        migrate_hold_audit(conn, AuditTable::OwnerBasis, OWNER_BASIS_SCHEMA_VERSION)?;
+        migrate_hold_audit(conn, table, version)?;
         install_cash_class_guard(conn)?;
-        conn.execute_batch(include_str!("schema/owner_basis.sql"))?;
+        conn.execute_batch(tables)?;
         super::verification::verify_foreign_keys(ReadConn::physical(conn))?;
         conn.pragma_update(None, "defer_foreign_keys", false)?;
         Ok(())
@@ -2683,6 +2699,7 @@ enum AuditTable {
     StripeAgentEvidence,
     TaxDepreciation,
     OwnerBasis,
+    PassiveLoss,
 }
 
 impl From<AuditTable> for AuditHistory {
@@ -2704,7 +2721,8 @@ impl From<AuditTable> for AuditHistory {
             | AuditTable::Collection
             | AuditTable::StripeAgentEvidence
             | AuditTable::TaxDepreciation
-            | AuditTable::OwnerBasis => Self::Bookkeeping,
+            | AuditTable::OwnerBasis
+            | AuditTable::PassiveLoss => Self::Bookkeeping,
             AuditTable::Periods
             | AuditTable::Demo
             | AuditTable::ClientHints
@@ -2939,6 +2957,15 @@ fn append_recent_audit_extensions(table: AuditTable, entity: &mut String, action
             AuditEntity::OwnerBasisYear
         );
         let _ = write!(action, ",'{}'", AuditAction::OwnerBasisRecorded);
+    }
+    if table >= AuditTable::PassiveLoss {
+        let _ = write!(
+            entity,
+            ",'{}','{}'",
+            AuditEntity::PassiveLossSetup,
+            AuditEntity::PassiveLossYear
+        );
+        let _ = write!(action, ",'{}'", AuditAction::PassiveLossRecorded);
     }
 }
 
@@ -3420,6 +3447,7 @@ mod tests {
                 INVESTMENT_CORRECTIONS_SCHEMA_VERSION,
                 TAX_DEPRECIATION_SCHEMA_VERSION,
                 OWNER_BASIS_SCHEMA_VERSION,
+                PASSIVE_LOSS_SCHEMA_VERSION,
             ]
             .into_iter()
             .filter(|version| *version > from)
@@ -4560,6 +4588,7 @@ mod tests {
                 INVESTMENT_CORRECTIONS_SCHEMA_VERSION,
                 TAX_DEPRECIATION_SCHEMA_VERSION,
                 OWNER_BASIS_SCHEMA_VERSION,
+                PASSIVE_LOSS_SCHEMA_VERSION,
             ]
             .map(i64::from)
         );

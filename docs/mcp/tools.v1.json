@@ -453,6 +453,7 @@
             "contractor_reviewed",
             "contractor_w9_recorded",
             "owner_basis_recorded",
+            "passive_loss_recorded",
             "reverse",
             "budget_set",
             "budget_delete",
@@ -558,6 +559,8 @@
             "contractor_review",
             "owner_basis_setup",
             "owner_basis_year",
+            "passive_loss_setup",
+            "passive_loss_year",
             "document",
             "inventory_item",
             "stock_movement",
@@ -4075,7 +4078,7 @@
             "additionalProperties": false,
             "properties": {
               "percent": {
-                "pattern": "^(100(\\.0{1,2})?|[0-9]{1,2}(\\.[0-9]{1,2})?)$",
+                "pattern": "^(100(\\.0{1,2})?|[0-9]{1,2}(\\.[0-9]{1,2})?|[0-9]{1,3}/[0-9]{1,3})$",
                 "type": "string"
               },
               "year": {
@@ -4094,7 +4097,7 @@
           "type": "array"
         },
         "business_use_percent": {
-          "pattern": "^(100(\\.0{1,2})?|[0-9]{1,2}(\\.[0-9]{1,2})?)$",
+          "pattern": "^(100(\\.0{1,2})?|[0-9]{1,2}(\\.[0-9]{1,2})?|[0-9]{1,3}/[0-9]{1,3})$",
           "type": [
             "string",
             "null"
@@ -6577,6 +6580,447 @@
           },
           "required": [
             "year"
+          ],
+          "type": "object"
+        }
+      },
+      "required": [
+        "company",
+        "facts"
+      ],
+      "type": "object"
+    },
+    "passive_loss_setup": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "company": {
+          "pattern": "^[a-z0-9][a-z0-9-]{0,63}$",
+          "type": "string"
+        },
+        "expected_receipt": {
+          "format": "int64",
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "setup": {
+          "additionalProperties": false,
+          "properties": {
+            "activities": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "accounts": {
+                    "default": [],
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "account": {
+                          "type": "string"
+                        },
+                        "item": {
+                          "enum": [
+                            "rents",
+                            "other_income",
+                            "advertising",
+                            "auto_travel",
+                            "cleaning_maintenance",
+                            "commissions",
+                            "insurance",
+                            "professional_fees",
+                            "management_fees",
+                            "mortgage_interest",
+                            "other_interest",
+                            "repairs",
+                            "supplies",
+                            "taxes",
+                            "utilities",
+                            "depreciation",
+                            "other_expenses",
+                            "property_sale"
+                          ],
+                          "type": "string"
+                        },
+                        "rental_only": {
+                          "type": "boolean"
+                        }
+                      },
+                      "required": [
+                        "account",
+                        "item"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
+                  "home_carryover": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "depreciation_minor": {
+                        "default": 0,
+                        "format": "int64",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "operating_minor": {
+                        "default": 0,
+                        "format": "int64",
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "type": "object"
+                  },
+                  "id": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": [
+                      "rental_real_estate",
+                      "other_rental",
+                      "business"
+                    ],
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "suspended": {
+                    "default": [],
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "active_participation": {
+                          "type": "boolean"
+                        },
+                        "amount_minor": {
+                          "format": "int64",
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        "source": {
+                          "default": "operations",
+                          "enum": [
+                            "operations",
+                            "property_sale"
+                          ],
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "amount_minor",
+                        "active_participation"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "id",
+                  "name",
+                  "kind"
+                ],
+                "type": "object"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            "excluded_transactions": {
+              "default": [],
+              "items": {
+                "format": "int64",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "type": "array"
+            },
+            "first_year": {
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "outside_accounts": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "first_year",
+            "activities"
+          ],
+          "type": "object"
+        }
+      },
+      "required": [
+        "company",
+        "setup"
+      ],
+      "type": "object"
+    },
+    "passive_loss_show": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "company": {
+          "pattern": "^[a-z0-9][a-z0-9-]{0,63}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "company"
+      ],
+      "type": "object"
+    },
+    "passive_loss_worksheet": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "company": {
+          "pattern": "^[a-z0-9][a-z0-9-]{0,63}$",
+          "type": "string"
+        },
+        "year": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "company",
+        "year"
+      ],
+      "type": "object"
+    },
+    "passive_loss_year": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "company": {
+          "pattern": "^[a-z0-9][a-z0-9-]{0,63}$",
+          "type": "string"
+        },
+        "expected_receipt": {
+          "format": "int64",
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "facts": {
+          "additionalProperties": false,
+          "properties": {
+            "activities": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "activity": {
+                    "type": "string"
+                  },
+                  "adjustments": {
+                    "default": [],
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "amount_minor": {
+                          "format": "int64",
+                          "type": "integer"
+                        },
+                        "item": {
+                          "enum": [
+                            "rents",
+                            "other_income",
+                            "advertising",
+                            "auto_travel",
+                            "cleaning_maintenance",
+                            "commissions",
+                            "insurance",
+                            "professional_fees",
+                            "management_fees",
+                            "mortgage_interest",
+                            "other_interest",
+                            "repairs",
+                            "supplies",
+                            "taxes",
+                            "utilities",
+                            "depreciation",
+                            "other_expenses",
+                            "property_sale"
+                          ],
+                          "type": "string"
+                        },
+                        "note": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "item",
+                        "amount_minor",
+                        "note"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
+                  "customer_use": {
+                    "anyOf": [
+                      {
+                        "oneOf": [
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "kind": {
+                                "const": "long_term",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "kind"
+                            ],
+                            "type": "object"
+                          },
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "days": {
+                                "format": "uint32",
+                                "minimum": 1,
+                                "type": "integer"
+                              },
+                              "kind": {
+                                "const": "stays",
+                                "type": "string"
+                              },
+                              "services": {
+                                "default": "ordinary",
+                                "enum": [
+                                  "ordinary",
+                                  "significant",
+                                  "extraordinary"
+                                ],
+                                "type": "string"
+                              },
+                              "stays": {
+                                "format": "uint32",
+                                "minimum": 1,
+                                "type": "integer"
+                              }
+                            },
+                            "required": [
+                              "kind",
+                              "days",
+                              "stays"
+                            ],
+                            "type": "object"
+                          }
+                        ]
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "dwelling_days": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "itemized_minor": {
+                        "format": "int64",
+                        "minimum": 0,
+                        "type": [
+                          "integer",
+                          "null"
+                        ]
+                      },
+                      "personal": {
+                        "format": "uint16",
+                        "maximum": 366,
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "rented": {
+                        "format": "uint16",
+                        "maximum": 366,
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "rented",
+                      "personal"
+                    ],
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
+                  "entirely_disposed": {
+                    "type": "boolean"
+                  },
+                  "nonpassive_income_reason": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "participation": {
+                    "enum": [
+                      "none",
+                      "active",
+                      "material"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "activity",
+                  "participation"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "filing_status": {
+              "enum": [
+                "single",
+                "head_of_household",
+                "married_joint",
+                "surviving_spouse",
+                "married_separate_apart",
+                "married_separate_together"
+              ],
+              "type": "string"
+            },
+            "other_modified_agi_minor": {
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "real_estate_professional": {
+              "default": false,
+              "type": "boolean"
+            },
+            "year": {
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "year",
+            "filing_status",
+            "activities"
           ],
           "type": "object"
         }

@@ -6,23 +6,21 @@ use beankeeper::types::{AccountCode, AccountType};
 use chrono::NaiveDate;
 use rusqlite::params;
 
-use super::{
-    proration::{Cents, cents},
-    terms::{BasisSetup, BasisYear},
-};
+use super::terms::BasisSetup;
 use crate::{
-    db::{calendar_date, companies::Company, ids::TransactionId, recategorized},
+    db::{
+        calendar_date,
+        companies::Company,
+        ids::TransactionId,
+        recategorized,
+        tax_facts::{
+            FactYear,
+            cents::{Cents, cents},
+            ledger::{self, AccountNet, encode},
+        },
+    },
     error::CliError,
 };
-
-/// Net activity or a balance, with credits positive and debits negative.
-#[derive(Debug, Clone)]
-pub(super) struct AccountNet {
-    pub(super) code: AccountCode,
-    pub(super) name: String,
-    pub(super) kind: AccountType,
-    pub(super) net: Cents,
-}
 
 /// One transaction's net effect on an owner's account, credits positive.
 #[derive(Debug, Clone, Copy)]
@@ -45,74 +43,19 @@ pub(super) struct LedgerYear {
     pub(super) foreign: Vec<AccountCode>,
 }
 
-const NET: &str = "SUM(CASE WHEN e.direction='credit' THEN e.amount ELSE -e.amount END)";
-
 pub(super) fn read(
     company: &Company<'_>,
     setup: &BasisSetup,
-    year: BasisYear,
+    year: FactYear,
 ) -> Result<LedgerYear, CliError> {
     let (start, end) = year.range()?;
     let excluded = encode(&setup.excluded_transactions)?;
-    let activity = nets(
-        company,
-        "AND substr(t.date,1,10)>=?2 AND t.id NOT IN (SELECT value FROM json_each(?4))",
-        (start, end, &excluded),
-    )?;
-    let liabilities = nets(
-        company,
-        "AND a.type='liability' AND ?2 IS NOT NULL AND ?4 IS NOT NULL",
-        (start, end, &excluded),
-    )?;
-    let mut query = company.read().prepare(
-        "SELECT DISTINCT e.account_code FROM posted_transactions t
-         JOIN entries e ON e.company_slug=t.company_slug AND e.transaction_id=t.id
-         JOIN accounts a ON a.company_slug=e.company_slug AND a.code=e.account_code
-         WHERE t.company_slug=?1 AND t.currency<>'USD' AND a.type<>'asset'
-           AND substr(t.date,1,10) BETWEEN ?2 AND ?3
-         ORDER BY e.account_code",
-    )?;
-    let foreign = query
-        .query_map(params![company.slug(), start, end], |row| row.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
     Ok(LedgerYear {
-        activity,
+        activity: ledger::activity(company, (start, end), &setup.excluded_transactions)?,
         movements: movements(company, setup, (start, end), &excluded)?,
-        liabilities,
-        foreign,
+        liabilities: ledger::balances(company, end, AccountType::Liability)?,
+        foreign: ledger::foreign(company, (start, end))?,
     })
-}
-
-fn encode(value: &impl serde::Serialize) -> Result<String, CliError> {
-    serde_json::to_string(value)
-        .map_err(|_| CliError::Database("cannot encode an owner basis query".into()))
-}
-
-fn nets(
-    company: &Company<'_>,
-    condition: &str,
-    (start, end, excluded): (NaiveDate, NaiveDate, &str),
-) -> Result<Vec<AccountNet>, CliError> {
-    let mut query = company.read().prepare(&format!(
-        "SELECT a.code,a.name,a.type,{NET} FROM posted_transactions t
-         JOIN entries e ON e.company_slug=t.company_slug AND e.transaction_id=t.id
-         JOIN accounts a ON a.company_slug=e.company_slug AND a.code=e.account_code
-         WHERE t.company_slug=?1 AND t.currency='USD' AND substr(t.date,1,10)<=?3 {condition}
-         GROUP BY a.code ORDER BY a.code"
-    ))?;
-    let rows = query.query_map(params![company.slug(), start, end, excluded], |row| {
-        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get::<_, i64>(3)?))
-    })?;
-    rows.map(|row| {
-        let (code, name, kind, net) = row?;
-        Ok(AccountNet {
-            code,
-            name,
-            kind,
-            net: cents(net)?,
-        })
-    })
-    .collect()
 }
 
 /// Read the owner accounts line by line. A recategorized or reversed line and
