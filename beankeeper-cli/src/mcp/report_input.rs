@@ -139,6 +139,7 @@ impl TryFrom<ReportOptions> for ReportQuery {
                     currency: scope.into(),
                 }
             }
+            ReportOptions::Form1065(input) => Self::Form1065(input.year),
             ReportOptions::Vendor1099(input) => {
                 let scope = scope(input.from, input.to, input.currency)?;
                 let dates: crate::commands::report_dates::DateRange = scope.try_into()?;

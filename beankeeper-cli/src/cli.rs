@@ -2987,6 +2987,23 @@ EXAMPLES:\n  \
     /// Summarise Schedule C tags, including unmapped and untagged activity.
     ScheduleC(crate::commands::report_tax::TaxArgs),
 
+    /// Prepare Form 1065 and each partner's Schedule K-1 (not a filed form).
+    #[command(
+        name = "form-1065",
+        alias = "1065",
+        after_help = "\
+Reads the partnership recorded with `owner-basis setup` and its yearly facts.\n\n\
+EXAMPLES:\n  \
+    $ bk --company acme report form-1065 --year 2025\n  \
+    $ bk --company acme --format csv report form-1065 --year 2025\
+"
+    )]
+    Form1065 {
+        /// Calendar tax year, 2025 or 2026.
+        #[arg(long)]
+        year: crate::db::owner_basis::BasisYear,
+    },
+
     /// Summarise vendor payments from payee metadata (not a filed form).
     #[command(name = "1099", alias = "1099-nec")]
     Vendor1099(crate::commands::report_tax::VendorArgs),

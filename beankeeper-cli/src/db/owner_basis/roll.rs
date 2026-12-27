@@ -171,18 +171,11 @@ impl<'a> YearRoll<'a> {
         ledger: &'a LedgerYear,
     ) -> Result<Self, CliError> {
         let (january, end) = facts.year.range()?;
-        // A business formed during the year has a short first tax year.
-        let formed = setup.owners.iter().flat_map(|owner| &owner.interests);
-        let start = formed
-            .map(|interest| interest.from)
-            .min()
-            .filter(|date| *date <= end)
-            .map_or(january, |date| date.max(january));
         Ok(Self {
             setup,
             facts,
             ledger,
-            start,
+            start: setup.first_day(january, end),
             end,
             unresolved: Vec::new(),
             notices: Vec::new(),
@@ -315,7 +308,7 @@ impl<'a> YearRoll<'a> {
                 name: row.name.clone(),
                 kind: row.kind,
                 item,
-                assumed: treatment.is_none(),
+                assumed: treatment.is_none() && !self.setup.pays_guaranteed(&row.code),
                 net_minor: minor(row.net)?,
                 nondeductible_minor: minor(disallowed)?,
             });
@@ -964,7 +957,7 @@ fn item_name(item: BasisItem) -> Result<String, CliError> {
 }
 
 /// A share as a percentage with six decimals.
-fn percent(weight: i128, total: i128) -> String {
+pub(super) fn percent(weight: i128, total: i128) -> String {
     let millionths = ratio(weight, 100_000_000, total);
     format!("{}.{:06}", millionths / 1_000_000, millionths % 1_000_000)
 }

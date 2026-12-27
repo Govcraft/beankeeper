@@ -707,10 +707,10 @@ file or `-` for stdin in the CLI. Supply bounded content directly to MCP.
 ### Report kinds
 
 `report.kind` accepts `trial-balance`, `balance`,
-`income-statement`, `balance-sheet`, `tax-summary`, `schedule-c`, `1099`, `ledger`, `budget-variance`,
+`income-statement`, `balance-sheet`, `tax-summary`, `schedule-c`, `form-1065`, `1099`, `ledger`, `budget-variance`,
 `cash-flow`, `cash-forecast`, `aging`, `reconciliation`, or `trend`, including their period/comparison and
-metadata options. These are the 13 canonical CLI report kinds; `1099-nec` is an
-alias for `1099`. Trial balance, account balance, balance sheet, and
+metadata options. These are the 15 canonical CLI report kinds; `1099-nec` is an
+alias for `1099`, and `1065` for `form-1065`. `form-1065` takes only `year`. Trial balance, account balance, balance sheet, and
 reconciliation take `as_of` as an alias for `to` (CLI: `--as-of` for `--to`).
 Aging takes `as_of`. Use `from` and `to` for other date-range reports.
 
@@ -1851,6 +1851,21 @@ totals, and net. Income lines 1/6 are credit-positive; other lines debit-positiv
 CSV has a `section` column and includes unmatched rows. JSON/CSV use integer
 minor units; JSON adds decimal display strings. No deduction limits are applied.
 See [the supported line table and full contract](../../tax-exports.md).
+
+### `bk report form-1065`
+
+```sh
+bk --company acme report form-1065 --year 2025 --json
+bk --company acme --format csv report form-1065 --year 2025
+```
+
+Alias: `1065`. `--year` is 2025 or 2026 and required. Global `--format` and
+`--json` choose the output. Needs an `owner-basis setup` for a partnership, with
+a `line` on each ordinary account and each partner's `role` and
+`guaranteed_payments`. JSON `data` includes `complete`, `unresolved`, `notices`,
+`page_1`, `page_1_sources`, `schedule_k`, `self_employment`, `schedule_m1`,
+`schedule_m2` and `partners`. Rely on the figures only when `complete` is true.
+See [Form 1065 and Schedule K-1](../../form-1065.md).
 
 ### `bk report 1099`
 

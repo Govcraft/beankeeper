@@ -22,7 +22,7 @@ you can use them independently of Desktop.
 | Bank feeds and payments | Review staged Plaid transactions, collect invoices through Stripe, and reconcile approved vendor payments through Wise. [Bank feeds](docs/bank-feeds.md) · [Stripe collections](docs/payment-collection.md) · [Vendor disbursements](docs/disbursements.md) |
 | Cash reporting | Run cash-basis income statements and compare cash forecasts built from postings, open items, and schedules. [Cash basis and forecasts](docs/beankeeper/references/commands.md#cash-basis-and-cash-forecast) |
 | Operating records | Track project costs and billable time, reconcile employee expenses, depreciate fixed assets, and value FIFO stock. [Projects](docs/beankeeper/references/commands.md#project-accounting) · [Expense claims](docs/expense-claims.md) · [Fixed assets](docs/fixed-assets.md) · [Inventory](docs/inventory.md) |
-| Payroll and tax | Import reviewed aggregate payroll, reconcile UK VAT on GBP documents, prepare a 2025 US contractor worksheet, and track S corporation shareholder and partner basis. [Payroll](docs/beankeeper/references/commands.md#import-finalized-payroll) · [UK VAT](docs/document-vat.md) · [Contractor worksheet](docs/contractor-tax.md) · [Owner basis](docs/owner-basis.md) |
+| Payroll and tax | Import reviewed aggregate payroll, reconcile UK VAT on GBP documents, prepare a 2025 US contractor worksheet, track S corporation shareholder and partner basis, and prepare Form 1065 with Schedules K-1. [Payroll](docs/beankeeper/references/commands.md#import-finalized-payroll) · [UK VAT](docs/document-vat.md) · [Contractor worksheet](docs/contractor-tax.md) · [Owner basis](docs/owner-basis.md) · [Form 1065](docs/form-1065.md) |
 
 The CLI and MCP tool catalog expose these workflows with their applicable
 grants. Provider credentials and private evidence files are configured on the
@@ -707,8 +707,8 @@ operation catalog. Input schemas describe nested fields inline. Send objects and
 arrays directly. Clients that encode a structured field as JSON text can send
 the same arguments and receive the same validation. Capability enforcement can
 restrict discovery further. Company-scoped tools require a `company` argument.
-`report` takes a `kind` and its options, with all 14 CLI report kinds available, including `schedule-c`,
-`1099` and `trend`. See the [report-kind list](docs/beankeeper/references/commands.md#report-kinds).
+`report` takes a `kind` and its options, with all 15 CLI report kinds available, including `schedule-c`,
+`form-1065`, `1099` and `trend`. See the [report-kind list](docs/beankeeper/references/commands.md#report-kinds).
 For `trial-balance`, `balance`, `balance-sheet`, and `reconciliation`, use
 `as_of` or `to` in MCP and `--as-of` or `--to` in the CLI. Use `as_of` for
 `aging`. For date-range reports such as `income-statement`, use `from` and `to`.

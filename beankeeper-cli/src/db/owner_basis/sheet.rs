@@ -49,6 +49,16 @@ pub enum FindingKind {
     DisproportionateDistributions,
     /// Losses deducted before nondeductible expenses by election.
     OrderingElection,
+    /// Ordinary income or a deduction without a Form 1065 line.
+    LineUnassigned,
+    /// A partner without a role for self-employment tax.
+    PartnerRole,
+    /// An owner adjustment that does not say how tax capital changes.
+    CapitalChange,
+    /// Tax capital assumed to equal the opening basis less liabilities.
+    OpeningCapital,
+    /// Opening liability shares without a recourse and nonrecourse split.
+    OpeningLiabilities,
 }
 
 /// One fact to fix, or to know, before relying on the figures.
@@ -148,10 +158,11 @@ pub struct Line {
     pub amount_minor: i64,
 }
 
-struct Lines(Vec<Line>);
+#[derive(Default)]
+pub(super) struct Lines(pub(super) Vec<Line>);
 
 impl Lines {
-    fn add(
+    pub(super) fn add(
         &mut self,
         line: &'static str,
         title: &'static str,
@@ -166,7 +177,7 @@ impl Lines {
     }
 
     /// Add a detail line only when it holds an amount.
-    fn detail(
+    pub(super) fn detail(
         &mut self,
         line: &'static str,
         title: &'static str,

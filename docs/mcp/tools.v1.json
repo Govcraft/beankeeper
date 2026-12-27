@@ -6013,6 +6013,41 @@
                     ],
                     "type": "string"
                   },
+                  "line": {
+                    "anyOf": [
+                      {
+                        "oneOf": [
+                          {
+                            "enum": [
+                              "1a",
+                              "1b",
+                              "2",
+                              "4",
+                              "5",
+                              "6",
+                              "7",
+                              "9",
+                              "11",
+                              "12",
+                              "13",
+                              "14",
+                              "15",
+                              "16a",
+                              "17",
+                              "18",
+                              "19",
+                              "20",
+                              "21"
+                            ],
+                            "type": "string"
+                          }
+                        ]
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
                   "nondeductible_percent": {
                     "format": "uint8",
                     "maximum": 99,
@@ -6110,6 +6145,30 @@
                     },
                     "type": "array"
                   },
+                  "guaranteed_payments": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "account": {
+                          "type": "string"
+                        },
+                        "kind": {
+                          "enum": [
+                            "services",
+                            "capital",
+                            "health_insurance"
+                          ],
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "account",
+                        "kind"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
                   "id": {
                     "type": "string"
                   },
@@ -6193,11 +6252,30 @@
                     "minimum": 0,
                     "type": "integer"
                   },
+                  "opening_capital_minor": {
+                    "format": "int64",
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
                   "opening_liabilities_minor": {
                     "default": 0,
                     "format": "int64",
                     "minimum": 0,
                     "type": "integer"
+                  },
+                  "role": {
+                    "enum": [
+                      "general",
+                      "limited",
+                      "not_individual",
+                      null
+                    ],
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   },
                   "suspended": {
                     "default": [],
@@ -6359,6 +6437,41 @@
                       "book_only"
                     ],
                     "type": "string"
+                  },
+                  "line": {
+                    "anyOf": [
+                      {
+                        "oneOf": [
+                          {
+                            "enum": [
+                              "1a",
+                              "1b",
+                              "2",
+                              "4",
+                              "5",
+                              "6",
+                              "7",
+                              "9",
+                              "11",
+                              "12",
+                              "13",
+                              "14",
+                              "15",
+                              "16a",
+                              "17",
+                              "18",
+                              "19",
+                              "20",
+                              "21"
+                            ],
+                            "type": "string"
+                          }
+                        ]
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   },
                   "note": {
                     "type": "string"
@@ -6536,6 +6649,13 @@
                     "format": "int64",
                     "minimum": 0,
                     "type": "integer"
+                  },
+                  "capital_minor": {
+                    "format": "int64",
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
                   },
                   "note": {
                     "type": "string"
@@ -7792,6 +7912,25 @@
         },
         {
           "properties": {
+            "kind": {
+              "const": "form-1065",
+              "type": "string"
+            },
+            "year": {
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "year"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
             "currency": {
               "default": null,
               "type": [
@@ -8303,6 +8442,7 @@
             "income-statement",
             "balance-sheet",
             "schedule-c",
+            "form-1065",
             "1099",
             "tax-summary",
             "ledger",

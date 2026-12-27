@@ -68,6 +68,7 @@ macro_rules! ledger_operations {
 - income-statement: from, to, currency, period, compare, explain_change.
 - balance-sheet: to or as_of, currency, compare, explain_change.
 - schedule-c and tax-summary: from, to, currency.
+- form-1065 (alias 1065): year (required, 2025 or 2026). Form 1065 page 1, Schedules K, M-1 and M-2, self-employment earnings and each partner's Schedule K-1 with tax capital. Needs owner_basis_setup for a partnership; rely on the figures only when complete is true.
 - 1099 (alias 1099-nec): from, to, currency, threshold.
 - ledger: account, from, to, currency, filter_metadata.
 - budget-variance: year (required), month or from/to (month numbers), account_type, currency, include_unbudgeted.
@@ -90,6 +91,7 @@ Use only one of as_of and to. For date-range reports without as_of, use from and
             ReportLedger => ("report.ledger", Read, grouped(Report, "report.ledger")),
             ReportReconciliation => ("report.reconciliation", Read, grouped(Report, "report.reconciliation")),
             ReportScheduleC => ("report.schedule-c", Read, grouped(Report, "report.schedule-c")),
+            ReportForm1065 => ("report.form-1065", Read, grouped(Report, "report.form-1065")),
             ReportVendor1099 => ("report.1099", Read, grouped(Report, "report.1099")),
             ReportTaxSummary => ("report.tax-summary", Read, grouped(Report, "report.tax-summary")),
             ReportTrend => ("report.trend", Read, grouped(Report, "report.trend")),
