@@ -315,7 +315,7 @@ fn optional_text<'a>(metadata: &'a Value, key: &str) -> Option<&'a str> {
         .filter(|value| !value.is_empty())
 }
 
-fn normalize_payee(value: &str) -> String {
+pub(super) fn normalize_payee(value: &str) -> String {
     value.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 

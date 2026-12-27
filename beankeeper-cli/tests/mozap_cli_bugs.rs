@@ -567,6 +567,15 @@ fn contractor_tax_reports_vendors_with_unknown_classification() -> TestResult {
 #[test]
 fn report_1099_leaves_out_card_payments_through_clearing() -> TestResult {
     let books = Books::with_clearing()?;
+    for (vendor, amount) in [("Fastenal", "1000.75"), ("Verizon", "250")] {
+        books.post(
+            vendor,
+            "2025-02-10",
+            &format!("5000:{amount}"),
+            &format!("2100:{amount}"),
+            &["--meta", &format!("payee={vendor}")],
+        )?;
+    }
     // The year's last autopay reaches the card in the next year.
     for (withdrawn, received, amount) in [
         ("2025-03-18", "2025-03-20", "1250.75"),
@@ -607,6 +616,47 @@ fn report_1099_keeps_named_vendors_paid_through_clearing() -> TestResult {
     books.post("Casey", "2025-03-18", "1050:700", "1000:700", &vendor)?;
     books.post("Bill paid", "2025-03-18", "2100:700", "1050:700", &[])?;
     assert_eq!(books.vendors("2025")?, ["Casey Builder"]);
+    Ok(())
+}
+
+#[test]
+fn report_1099_keeps_prepaid_vendors_whose_bill_is_settled_from_the_advance() -> TestResult {
+    let named = ["--meta", "payee=Jane Doe"];
+    // Each case weakens the evidence that the advance paid a vendor's bill.
+    for (bill_debit, bill_meta, applied_meta) in [
+        ("5000:3000", &named[..], &named[..]),
+        ("5000:3000", &named[..], &[][..]),
+        (
+            "5000:3000",
+            &["--meta", "payee=J. Doe Consulting"][..],
+            &[][..],
+        ),
+        ("1200:3000", &["--meta", "payee=JANE  DOE"][..], &[][..]),
+        ("1200:3000", &named[..], &named[..]),
+    ] {
+        let books = Books::with_clearing()?;
+        books.post("Advance", "2025-03-03", "1050:3000", "1000:3000", &named)?;
+        books.post("Bill", "2025-03-05", bill_debit, "2100:3000", bill_meta)?;
+        books.post(
+            "Advance applied",
+            "2025-03-06",
+            "2100:3000",
+            "1050:3000",
+            applied_meta,
+        )?;
+        let report = books.report_1099("2025")?;
+        assert_eq!(report["vendors"][0]["payee"], "Jane Doe", "{bill_meta:?}");
+        assert_eq!(report["vendors"][0]["total"], 300_000);
+        assert_eq!(report["vendors"].as_array().map(Vec::len), Some(1));
+    }
+
+    // The vendor stays when only the settlement names her.
+    let books = Books::with_clearing()?;
+    let funding = ["--meta", "payee=ONLINE TRANSFER"];
+    books.post("Funding", "2025-03-03", "1050:3000", "1000:3000", &funding)?;
+    books.post("Bill", "2025-03-05", "5000:3000", "2100:3000", &named)?;
+    books.post("Paid", "2025-03-06", "2100:3000", "1050:3000", &named)?;
+    assert!(books.vendors("2025")?.contains(&"Jane Doe".to_owned()));
     Ok(())
 }
 
