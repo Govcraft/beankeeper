@@ -73,7 +73,7 @@ impl fmt::Display for FuturePeriodCutoff {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
-            "The books can only close through today ({}). Choose that date or an earlier date instead of {}.",
+            "The books can only close through today ({}). Choose that date or an earlier date instead of {}. To close ahead on purpose, pass --allow-future to period close (allow_future in MCP).",
             self.today, self.requested,
         )
     }
@@ -81,7 +81,7 @@ impl fmt::Display for FuturePeriodCutoff {
 
 impl std::error::Error for FuturePeriodCutoff {}
 
-/// A requested cutoff that can advance the current lock as of the local day.
+/// A requested cutoff that can advance the current lock.
 pub(super) struct CloseCutoff(PeriodDate);
 
 impl TryFrom<(PeriodDate, Option<PeriodDate>)> for CloseCutoff {
@@ -95,6 +95,16 @@ impl TryFrom<(PeriodDate, Option<PeriodDate>)> for CloseCutoff {
                 today,
             }));
         }
+        Self::ahead(requested, previous)
+    }
+}
+
+impl CloseCutoff {
+    /// Accept a cutoff that advances the lock, even past the local day.
+    pub(super) fn ahead(
+        requested: PeriodDate,
+        previous: Option<PeriodDate>,
+    ) -> Result<Self, CliError> {
         if previous.is_some_and(|old| requested <= old) {
             return Err(CliError::Validation(
                 "close must advance the cutoff; use period reopen to unlock it".into(),
@@ -154,11 +164,13 @@ fn missing_reason() -> CliError {
     CliError::Validation("period reopen requires a nonempty reason".into())
 }
 
-/// The two ways to write a period change.
+/// The ways to write a period change.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PeriodChange {
-    /// Close through a specific calendar date.
+    /// Close through a specific calendar date, no later than the local day.
     Close(PeriodDate),
+    /// Close through a calendar date the caller explicitly allowed to be after the local day.
+    CloseAhead(PeriodDate),
     /// Reopen the entire interval with an audited explanation.
     Reopen(ReopenReason),
 }

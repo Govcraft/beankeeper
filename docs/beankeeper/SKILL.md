@@ -672,7 +672,10 @@ MCP equivalents are `period_close`, `period_reopen`, and `period_list`, with
 `company`, and respectively `through`, `reason`, or no additional arguments.
 Read-only MCP retains listing and verification. Choose today or an earlier
 date in the bookkeeper's local time zone. A later date returns
-`FUTURE_PERIOD_CUTOFF`.
+`FUTURE_PERIOD_CUTOFF`. When the owner asks to close ahead, such as finishing
+December's books a few days early, pass `--allow-future` (`allow_future: true`
+in MCP). Tell them that postings dated today stay blocked until that date has
+passed, unless they reopen the period.
 
 After reopening and closing again, lead with `close_diff.summary` and relay the
 relevant `changes[].message` in plain words. Use the exact amounts by currency

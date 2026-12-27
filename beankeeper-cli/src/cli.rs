@@ -522,6 +522,9 @@ pub enum PeriodCommand {
         /// Inclusive cutoff date (YYYY-MM-DD).
         #[arg(long)]
         through: String,
+        /// Allow a cutoff after today. Postings dated today stay blocked until that date has passed.
+        #[arg(long)]
+        allow_future: bool,
     },
     /// Clear the entire company cutoff, recording who reopened it and why.
     Reopen {

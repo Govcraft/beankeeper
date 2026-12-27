@@ -274,7 +274,7 @@ rejected. See the [HTTP client example](../../../README.md#streamable-http) and
 | `ledger_setup_statement_preview` | Freeze bounded statement content with a setup generation and request reference |
 | `ledger_setup_statement_commit` | Approve the exact batch with `company`, `batch_id`, and `preview_sha256` |
 | `ledger_setup_statement_receipt` | Read audited import provenance with `company` and `batch_id` |
-| `period_close`, `period_reopen`, `period_list` | `company`; close requires `through` (YYYY-MM-DD), reopen requires nonempty `reason`; close/reopen require `ledger/admin` under enforcement |
+| `period_close`, `period_reopen`, `period_list` | `company`; close requires `through` (YYYY-MM-DD) and accepts `allow_future`, reopen requires nonempty `reason`; close/reopen require `ledger/admin` under enforcement |
 | `reconcile_statement` | Match and lock a monthly statement using existing clearings. Provide `company`, `account`, `period_end` and `statement_ending_balance`. Returns an audited undo receipt. |
 | `reconcile_list` | List statement receipts and outstanding account months. Provide `company` and optionally filter by `account` or `currency`. |
 | `company_list`, `company_show` | List companies; show accepts `slug` |
@@ -792,7 +792,9 @@ bk --company acme period reopen --reason "Correct a missing January receipt"
 Each company closes independently. A close locks **all transaction dates on or
 before** the inclusive cutoff, across currencies. An active close can only advance
 the cutoff. An equal or earlier date is a validation error. A close later than
-today in the local time zone returns `FUTURE_PERIOD_CUTOFF`. Reopen clears the
+today in the local time zone returns `FUTURE_PERIOD_CUTOFF` unless you pass
+`--allow-future` (`allow_future: true` in MCP). Closing ahead blocks new postings
+dated today, too, until the cutoff has passed or you reopen. Reopen clears the
 company's entire cutoff and requires a nonempty reason. Both operations require
 `ledger/admin` when capability enforcement is on; listing requires `ledger/read`.
 No token is needed with enforcement off unless the caller supplies one.
