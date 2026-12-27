@@ -14,6 +14,8 @@ releases use `beankeeper-cli-vX.Y.Z`; library releases have independent versions
 - `bk verify` checks owner basis records against the audit history as `owner_basis`.
 - `bk contractor-tax profile` and MCP `contractor_tax_profile` record a vendor classification with `missing` or `masked` W-9 status without storing a full taxpayer ID. The worksheet can classify those vendors and flags `missing_w9`.
 - Contractor-tax reviews accept `service_use: rent` and the worksheet totals Form 1099-MISC Box 1 rent separately from 1099-NEC. Rent paid to a corporation is excluded.
+- `bk payroll preview` and `import`, with MCP `payroll_preview` and `payroll_import`, accept a `runs` array, so many payroll runs share one file, one review digest and one all-or-nothing import. Preview adds totals per account.
+- `bk payroll preview` and `import` accept a Gusto annual summary as `gusto_summary`. The export states the split: `equal` is refused unless every total divides exactly by the number of runs, and `listed` runs must add up to the annual totals.
 
 ### Fixed
 

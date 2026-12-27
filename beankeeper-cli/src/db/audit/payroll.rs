@@ -72,6 +72,19 @@ pub(crate) struct ImportResult {
     existing: bool,
 }
 
+/// The recorded result of each run in a batch, in export order.
+#[derive(Debug, Serialize)]
+pub(crate) struct BatchImport {
+    runs: Vec<BatchRun>,
+}
+
+#[derive(Debug, Serialize)]
+struct BatchRun {
+    key: RunKey,
+    #[serde(flatten)]
+    result: ImportResult,
+}
+
 pub(crate) struct PlannedRun {
     pub(crate) source: FinalizedRun,
     pub(crate) entries: Vec<PostEntryParams>,
@@ -87,6 +100,18 @@ impl PlannedRun {
     fn source_key(&self) -> Result<Sha256Hex, CliError> {
         source_key(&self.source.key)
     }
+}
+
+/// Digest of every run plan, in order.
+pub(crate) fn batch_digest(
+    company: &CompanySlug,
+    plans: &[PlannedRun],
+) -> Result<Sha256Hex, CliError> {
+    let digests = plans
+        .iter()
+        .map(|plan| plan.digest(company).map(|digest| digest.to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
+    digest(&(1, digests))
 }
 
 fn digest(value: &impl Serialize) -> Result<Sha256Hex, CliError> {
@@ -125,6 +150,56 @@ pub(crate) fn apply(
     })
 }
 
+/// Import every run in one savepoint: a refused run leaves the ledger unchanged.
+pub(crate) fn apply_batch(
+    db: &Db,
+    actor: &Actor,
+    company: &CompanySlug,
+    expected: &Sha256Hex,
+    prepare: impl FnOnce(ReadConn<'_>) -> Result<Vec<PlannedRun>, CliError>,
+) -> Result<BatchImport, CliError> {
+    PostingGrant::with_db(db, actor, |grant| match grant {
+        PostingGrant::Direct(grant) => grant.mutate("sp_payroll_import", |tx, actor| {
+            apply_batch_in_scope(tx, actor, company, expected, prepare, post)
+        }),
+        PostingGrant::Proposal(grant) => grant.mutate("sp_payroll_proposal", |tx, actor| {
+            apply_batch_in_scope(tx, actor, company, expected, prepare, propose)
+        }),
+    })
+}
+
+fn apply_batch_in_scope(
+    tx: &AuditedTx<'_>,
+    actor: &Actor,
+    company: &CompanySlug,
+    expected: &Sha256Hex,
+    prepare: impl FnOnce(ReadConn<'_>) -> Result<Vec<PlannedRun>, CliError>,
+    dispatch: impl Fn(&AuditedTx<'_>, &PostTransactionParams<'_>) -> Result<Target, CliError>,
+) -> Result<BatchImport, CliError> {
+    let plans = prepare(tx.read())?;
+    require_reviewed(&batch_digest(company, &plans)?, expected)?;
+    let runs = plans
+        .into_iter()
+        .map(|plan| {
+            let result = record(tx, actor, company, &plan, &plan.digest(company)?, &dispatch)?;
+            Ok(BatchRun {
+                key: plan.source.key,
+                result,
+            })
+        })
+        .collect::<Result<Vec<_>, CliError>>()?;
+    Ok(BatchImport { runs })
+}
+
+fn require_reviewed(actual: &Sha256Hex, expected: &Sha256Hex) -> Result<(), CliError> {
+    if actual != expected {
+        return Err(CliError::Validation(
+            "payroll export or account mapping differs from the reviewed preview".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn apply_in_scope(
     tx: &AuditedTx<'_>,
     actor: &Actor,
@@ -135,17 +210,25 @@ fn apply_in_scope(
 ) -> Result<ImportResult, CliError> {
     let plan = prepare(tx.read())?;
     let fingerprint = plan.digest(company)?;
-    if &fingerprint != expected {
-        return Err(CliError::Validation(
-            "payroll export or account mapping differs from the reviewed preview".into(),
-        ));
-    }
+    require_reviewed(&fingerprint, expected)?;
+    record(tx, actor, company, &plan, &fingerprint, dispatch)
+}
+
+fn record(
+    tx: &AuditedTx<'_>,
+    actor: &Actor,
+    company: &CompanySlug,
+    plan: &PlannedRun,
+    fingerprint: &Sha256Hex,
+    dispatch: impl FnOnce(&AuditedTx<'_>, &PostTransactionParams<'_>) -> Result<Target, CliError>,
+) -> Result<ImportResult, CliError> {
     let key = plan.source_key()?;
     if let Some(existing) = existing(tx.read(), company, &key)? {
-        if existing.fingerprint != fingerprint {
-            return Err(CliError::Validation(
-                "this provider payroll run already has a different reviewed import; submit a distinct correction".into(),
-            ));
+        if existing.fingerprint != *fingerprint {
+            return Err(CliError::Validation(format!(
+                "provider payroll run {} already has a different reviewed import; submit a distinct correction",
+                plan.source.key.run
+            )));
         }
         return Ok(ImportResult {
             payroll_id: existing.id,
@@ -157,7 +240,7 @@ fn apply_in_scope(
         .source
         .reverses
         .as_ref()
-        .map(|key| checked_original(tx.read(), company, key, &plan))
+        .map(|key| checked_original(tx.read(), company, key, plan))
         .transpose()?;
     let payroll_id = PayrollRunId::generate();
     let reference = format!("payroll:{key}");
@@ -181,7 +264,7 @@ fn apply_in_scope(
         &payroll_id,
         &Evidence {
             source_key: &key,
-            fingerprint: &fingerprint,
+            fingerprint,
             currency: parameters.currency,
             date: parameters.date,
             reverses: reverses.as_ref(),

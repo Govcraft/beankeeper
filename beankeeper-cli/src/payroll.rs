@@ -1,6 +1,11 @@
 //! Exact journal planning for finalized, aggregate payroll runs.
 
-use std::{collections::BTreeMap, error::Error, fmt, str::FromStr};
+use std::{
+    collections::{BTreeMap, HashSet},
+    error::Error,
+    fmt,
+    str::FromStr,
+};
 
 use beankeeper::types::{AccountCode, AccountType, Amount, Currency, DebitOrCredit};
 use chrono::NaiveDate;
@@ -33,6 +38,12 @@ impl<'de> Deserialize<'de> for ProviderKey {
         String::deserialize(deserializer)?
             .parse()
             .map_err(serde::de::Error::custom)
+    }
+}
+
+impl fmt::Display for ProviderKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
     }
 }
 
@@ -110,7 +121,7 @@ pub(crate) struct PayPeriod {
 }
 
 /// The organization and stable run ID from the payroll system.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RunKey {
     pub(crate) provider: ProviderKey,
@@ -130,6 +141,60 @@ pub(crate) struct FinalizedRun {
     pub(crate) total_minor: PositiveMinorUnits,
     pub(crate) components: Vec<AggregateComponent>,
     pub(crate) reverses: Option<RunKey>,
+    /// Set when the amounts are an equal share of an annual total, not the
+    /// provider's own figures for this run. Journal memos disclose it.
+    #[serde(skip)]
+    pub(crate) share: Option<AnnualShare>,
+}
+
+/// One run's equal share of a provider's annual total.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AnnualShare {
+    pub(crate) year: i32,
+    pub(crate) runs: usize,
+}
+
+impl fmt::Display for AnnualShare {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "1/{} of {} annual total", self.runs, self.year)
+    }
+}
+
+/// Distinct payroll runs in one currency, reviewed and imported together.
+#[derive(Debug)]
+pub(crate) struct RunBatch {
+    runs: Vec<FinalizedRun>,
+    currency: Currency,
+}
+
+impl RunBatch {
+    #[must_use]
+    pub(crate) const fn currency(&self) -> Currency {
+        self.currency
+    }
+
+    #[must_use]
+    pub(crate) fn into_runs(self) -> Vec<FinalizedRun> {
+        self.runs
+    }
+}
+
+impl TryFrom<Vec<FinalizedRun>> for RunBatch {
+    type Error = PayrollError;
+
+    fn try_from(runs: Vec<FinalizedRun>) -> Result<Self, Self::Error> {
+        let currency = runs.first().ok_or(PayrollError::EmptyBatch)?.currency;
+        let mut keys = HashSet::new();
+        for run in &runs {
+            if run.currency != currency {
+                return Err(PayrollError::MixedCurrencies);
+            }
+            if !keys.insert(&run.key) {
+                return Err(PayrollError::DuplicateRun(run.key.run.clone()));
+            }
+        }
+        Ok(Self { runs, currency })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -146,6 +211,9 @@ pub(crate) enum PayrollError {
     InvalidKey,
     InvalidPeriod,
     InvalidCorrection,
+    EmptyBatch,
+    MixedCurrencies,
+    DuplicateRun(ProviderKey),
     MissingAccount(Component),
     DuplicateComponent(Component),
     Unbalanced {
@@ -166,6 +234,9 @@ impl fmt::Display for PayrollError {
             Self::InvalidCorrection => formatter.write_str(
                 "a reversal needs a distinct original run in the same provider organization",
             ),
+            Self::EmptyBatch => formatter.write_str("a payroll batch needs at least one run"),
+            Self::MixedCurrencies => formatter.write_str("a payroll batch must use one currency"),
+            Self::DuplicateRun(run) => write!(formatter, "payroll run {run} appears twice in this batch"),
             Self::MissingAccount(component) => write!(formatter, "map {component} to a ledger account"),
             Self::DuplicateComponent(component) => write!(formatter, "duplicate payroll component {component}"),
             Self::Unbalanced { expected, debit, credit } => write!(
@@ -222,7 +293,10 @@ pub(crate) fn plan(
                     .to_string(),
                 direction,
                 amount,
-                memo: Some(component.to_string()),
+                memo: Some(run.share.map_or_else(
+                    || component.to_string(),
+                    |share| format!("{component} ({share})"),
+                )),
                 tax_category: None,
             })
         })
