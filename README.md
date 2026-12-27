@@ -1539,7 +1539,8 @@ bk --company acme txn import --file card.pdf --account 2100 --suspense 9000 --po
 No bank's layout is built in. A row is a line that starts with a date and has an
 amount. Column headings, section titles such as "Deposits and Additions", minus
 signs, and CR or DR marks give its direction. Dates without a year take it from
-the statement period.
+the printed statement period or statement date. If that leaves the year in doubt,
+the row counts as unread.
 
 **Missing rows stop the import.** The rows must add up from the statement's
 opening balance to its closing balance, for an asset or a liability account. If

@@ -1,7 +1,7 @@
 //! Dates as banks print them, including rows that leave out the year.
 
 use beankeeper::types::Currency;
-use chrono::{Datelike, Months, NaiveDate};
+use chrono::{Datelike, Days, NaiveDate};
 
 use super::{PdfStatementError, text::Word};
 
@@ -31,6 +31,30 @@ const DAY_FIRST: [&str; 8] = [
     "%d/%m/%Y", "%d/%m/%y", "%d-%m-%Y", "%d-%m-%y", "%d.%m.%Y", "%d.%m.%y", "%d/%m", "%d-%m",
 ];
 
+/// The longest statement period, a quarter with some room.
+const LONGEST_PERIOD: u64 = 100;
+/// The period assumed before a statement date that is printed alone.
+const USUAL_PERIOD: u64 = 31;
+/// How long before a period a purchase can be made and still post in it.
+const LATE_POSTING: u64 = 60;
+/// Words that say a range of dates is the statement's own.
+const PERIOD_LABELS: [&str; 7] = [
+    "statement",
+    "billing",
+    "cycle",
+    "closing",
+    "opening/closing",
+    "activity",
+    "beginning",
+];
+
+/// The dates one statement covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Period {
+    start: NaiveDate,
+    end: NaiveDate,
+}
+
 /// The date formats that apply to one statement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct DateFormats(Vec<String>);
@@ -40,13 +64,22 @@ pub(super) struct DateFormats(Vec<String>);
 pub(super) struct PrintedDate {
     pub(super) words: usize,
     value: PrintedValue,
+    /// The same date when the word read as its year may belong to the
+    /// description, as in "Mar 03 2027 ELM ST CAFE".
+    without_year: Option<Yearless>,
+}
+
+/// Text and format of a date without a year.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Yearless {
+    text: String,
+    format: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PrintedValue {
     Full(NaiveDate),
-    /// Text and format of a date without a year.
-    Yearless(String, String),
+    Yearless(Yearless),
 }
 
 impl DateFormats {
@@ -101,79 +134,203 @@ impl DateFormats {
         let printed = |format: &String| {
             let count = format.split_whitespace().count();
             let text = super::text::join(words.get(..count)?);
-            let text = text.trim_end_matches([',', ':', ';']);
+            let text = text
+                .trim_start_matches('(')
+                .trim_end_matches([',', ':', ';', ')']);
             let value = if format.contains("%y") || format.contains("%Y") {
                 PrintedValue::Full(parse(text, format)?)
             } else {
                 // Any leap year accepts every calendar day.
                 parse(&format!("{text} 2000"), &format!("{format} %Y"))?;
-                PrintedValue::Yearless(text.to_owned(), format.clone())
+                PrintedValue::Yearless(Yearless {
+                    text: text.to_owned(),
+                    format: format.clone(),
+                })
             };
-            Some(PrintedDate {
-                words: count,
-                value,
-            })
+            Some((count, value))
         };
-        let mut yearless = None;
-        for date in self.0.iter().filter_map(printed) {
-            match date.value {
-                PrintedValue::Full(_) => return Some(date),
-                PrintedValue::Yearless(..) => yearless = yearless.or(Some(date)),
+        let (mut full, mut yearless) = (None, None);
+        for (words, value) in self.0.iter().filter_map(printed) {
+            match value {
+                PrintedValue::Full(_) => full = full.or(Some((words, value))),
+                PrintedValue::Yearless(date) => yearless = yearless.or(Some((words, date))),
             }
         }
-        yearless
+        match (full, yearless) {
+            (Some((words, value)), yearless) => Some(PrintedDate {
+                words,
+                value,
+                without_year: yearless.map(|(_, date)| date),
+            }),
+            (None, Some((words, date))) => Some(PrintedDate {
+                words,
+                value: PrintedValue::Yearless(date),
+                without_year: None,
+            }),
+            (None, None) => None,
+        }
     }
 
-    /// The closing date of a printed period such as "October 1 - October 31, 2026".
-    pub(super) fn period_end(&self, words: &[Word]) -> Option<NaiveDate> {
+    /// The statement period a line prints, such as "October 1 - October 31,
+    /// 2026" or "Statement Date: 10/31/2026". A range that is not labeled as
+    /// the statement's, or is longer than a statement covers, is a notice.
+    pub(super) fn period(&self, words: &[Word]) -> Option<Period> {
+        let words = split_ranges(words);
+        self.range(&words).or_else(|| self.statement_date(&words))
+    }
+
+    fn range(&self, words: &[Word]) -> Option<Period> {
         words.iter().enumerate().find_map(|(index, word)| {
-            let text = word.text.to_lowercase();
-            let rest = &words[index + 1..];
-            match text.as_str() {
-                "-" | "–" | "—" | "to" | "through" | "thru" => self.full(rest),
-                _ => None,
+            if !matches!(
+                word.text.to_lowercase().as_str(),
+                "-" | "–" | "—" | "to" | "through" | "thru"
+            ) {
+                return None;
             }
+            let end = self.full(&words[index + 1..])?;
+            let (first, start) = (0..index).find_map(|first| {
+                let date = self.read(&words[first..index])?;
+                (first + date.words == index).then_some((first, date))
+            })?;
+            let start = match start.value {
+                PrintedValue::Full(date) => date,
+                PrintedValue::Yearless(date) => date.latest(end)?,
+            };
+            let label = words[..first].iter().map(label).collect::<Vec<_>>();
+            let labeled = matches!(
+                label.iter().map(String::as_str).collect::<Vec<_>>()[..],
+                [] | ["for" | "from" | "period"]
+            ) || label
+                .iter()
+                .any(|name| PERIOD_LABELS.contains(&name.as_str()));
+            (labeled && start <= end && end <= start.checked_add_days(Days::new(LONGEST_PERIOD))?)
+                .then_some(Period { start, end })
         })
     }
 
-    /// The date a line labels as the statement's own date.
-    pub(super) fn statement_date(&self, words: &[Word]) -> Option<NaiveDate> {
-        let label = words.iter().position(|word| {
-            let text = word.text.to_lowercase();
-            ["closing", "statement", "ending"].contains(&text.as_str())
-        })?;
-        (label + 1..words.len())
-            .take(4)
-            .find_map(|index| self.full(&words[index..]))
+    /// Read "Statement Date" or "Closing Date" with nothing between the label
+    /// and the date. Without the word "statement" the label must start the line.
+    fn statement_date(&self, words: &[Word]) -> Option<Period> {
+        (1..words.len()).find_map(|index| {
+            let end = self.full(&words[index..])?;
+            let names = words[..index].iter().map(label).collect::<Vec<_>>();
+            let phrase = names
+                .iter()
+                .rev()
+                .take_while(|name| {
+                    matches!(
+                        name.as_str(),
+                        "statement" | "closing" | "ending" | "end" | "period" | "date" | "billing"
+                    )
+                })
+                .count();
+            let phrase = &names[index - phrase..];
+            let has = |wanted: &str| phrase.iter().any(|name| name == wanted);
+            ((has("statement") && phrase.len() > 1)
+                || (has("closing") && has("date") && phrase.len() == index))
+                .then_some(Period {
+                    start: end.checked_sub_days(Days::new(USUAL_PERIOD))?,
+                    end,
+                })
+        })
     }
 
     fn full(&self, words: &[Word]) -> Option<NaiveDate> {
         match self.read(words)?.value {
             PrintedValue::Full(date) => Some(date),
-            PrintedValue::Yearless(..) => None,
+            PrintedValue::Yearless(_) => None,
         }
     }
 }
 
 impl PrintedDate {
-    /// The calendar date, taking a missing year from the statement period:
-    /// the latest such day that is not after the period ends.
-    pub(super) fn resolve(&self, period_end: Option<NaiveDate>) -> Option<NaiveDate> {
+    /// The calendar date. A missing year must follow from the statement
+    /// periods without doubt, because no balance can reveal a wrong one.
+    ///
+    /// # Errors
+    ///
+    /// Says why the year is not certain.
+    pub(super) fn resolve(&self, periods: &[Period]) -> Result<NaiveDate, &'static str> {
         match &self.value {
-            PrintedValue::Full(date) => Some(*date),
-            PrintedValue::Yearless(text, format) => {
-                let end = period_end?;
-                [end.year(), end.year() - 1]
-                    .into_iter()
-                    .filter_map(|year| parse(&format!("{text} {year}"), &format!("{format} %Y")))
-                    .find(|date| *date <= end)
-                    .filter(|date| {
-                        end.checked_sub_months(Months::new(12))
-                            .is_some_and(|start| *date > start)
-                    })
-            }
+            PrintedValue::Yearless(date) => date.resolve(periods),
+            PrintedValue::Full(date) => match &self.without_year {
+                Some(yearless)
+                    if yearless
+                        .resolve(periods)
+                        .is_ok_and(|resolved| resolved != *date) =>
+                {
+                    Err("its year does not fit the statement period")
+                }
+                _ => Ok(*date),
+            },
         }
     }
+}
+
+impl Yearless {
+    fn resolve(&self, periods: &[Period]) -> Result<NaiveDate, &'static str> {
+        if periods.is_empty() {
+            return Err("its date has no year and the statement period was not found");
+        }
+        let mut dates = periods.iter().filter_map(|period| {
+            let earliest = period.start.checked_sub_days(Days::new(LATE_POSTING))?;
+            self.latest(period.end).filter(|date| *date >= earliest)
+        });
+        let date = dates
+            .next()
+            .ok_or("its date has no year and is outside the statement period")?;
+        if dates.all(|other| other == date) {
+            Ok(date)
+        } else {
+            Err("its date has no year and fits statement periods in different years")
+        }
+    }
+
+    /// The latest such day that is not after the given date.
+    fn latest(&self, end: NaiveDate) -> Option<NaiveDate> {
+        [end.year(), end.year() - 1]
+            .into_iter()
+            .filter_map(|year| {
+                parse(
+                    &format!("{} {year}", self.text),
+                    &format!("{} %Y", self.format),
+                )
+            })
+            .find(|date| *date <= end)
+    }
+}
+
+/// A word without the punctuation around it, for comparing with labels.
+fn label(word: &Word) -> String {
+    word.text
+        .trim_matches(|character: char| !character.is_alphanumeric())
+        .to_lowercase()
+}
+
+/// Separate a range printed without spaces, such as "09/19/26-10/18/26".
+fn split_ranges(words: &[Word]) -> Vec<Word> {
+    words
+        .iter()
+        .flat_map(|word| {
+            let parts = word
+                .text
+                .split_once(['–', '—'])
+                .or_else(|| {
+                    word.text
+                        .split_once('-')
+                        .filter(|_| word.text.contains('/'))
+                })
+                .filter(|(start, end)| !start.is_empty() && !end.is_empty());
+            let texts = parts.map_or_else(
+                || vec![word.text.as_str()],
+                |(start, end)| vec![start, "-", end],
+            );
+            texts.into_iter().map(|text| Word {
+                text: text.to_owned(),
+                ..word.clone()
+            })
+        })
+        .collect()
 }
 
 /// Parse a date, refusing two-digit years read as the first century.
@@ -205,6 +362,10 @@ mod tests {
     #[test]
     fn dates_are_read_in_the_forms_banks_print() -> Result<(), PdfStatementError> {
         let formats = detect(Currency::USD, &[])?;
+        let october = [formats.period(&words("October 1 - October 31, 2026"))]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
         for (text, count) in [
             ("2026-10-05 STORE", 1),
             ("10/05/2026 STORE", 1),
@@ -220,7 +381,7 @@ mod tests {
             let date = formats.read(&words(text));
             assert_eq!(date.as_ref().map(|date| date.words), Some(count), "{text}");
             assert_eq!(
-                date.and_then(|date| date.resolve(NaiveDate::from_ymd_opt(2026, 10, 31))),
+                date.and_then(|date| date.resolve(&october).ok()),
                 NaiveDate::from_ymd_opt(2026, 10, 5),
                 "{text}"
             );
@@ -231,26 +392,60 @@ mod tests {
         Ok(())
     }
 
+    fn periods(formats: &DateFormats, lines: &[&str]) -> Vec<Period> {
+        lines
+            .iter()
+            .filter_map(|line| formats.period(&words(line)))
+            .collect()
+    }
+
     #[test]
-    fn a_missing_year_comes_from_the_period_end() -> Result<(), PdfStatementError> {
+    fn a_missing_year_comes_from_the_statement_periods() -> Result<(), PdfStatementError> {
         let formats = detect(Currency::USD, &[])?;
-        let end = formats.period_end(&words(
-            "Statement period December 19, 2026 to January 18, 2027",
-        ));
-        assert_eq!(end, NaiveDate::from_ymd_opt(2027, 1, 18));
-        let resolve = |text| {
+        let resolve = |text: &str, lines: &[&str]| {
             formats
                 .read(&words(text))
-                .and_then(|date| date.resolve(end))
+                .and_then(|date| date.resolve(&periods(&formats, lines)).ok())
         };
-        assert_eq!(resolve("12/24"), NaiveDate::from_ymd_opt(2026, 12, 24));
-        assert_eq!(resolve("01/02"), NaiveDate::from_ymd_opt(2027, 1, 2));
-        assert_eq!(
-            formats
-                .read(&words("12/24"))
-                .and_then(|date| date.resolve(None)),
-            None
-        );
+        let day = NaiveDate::from_ymd_opt;
+        for line in [
+            "Statement period December 19, 2026 to January 18, 2027",
+            "December 19 - January 18, 2027",
+            "Opening/Closing Date 12/19/26-01/18/27",
+            "for December 19, 2026 to January 18, 2027 Account 12",
+            "Account 12 Statement Closing Date: 01/18/2027",
+        ] {
+            assert_eq!(resolve("12/24", &[line]), day(2026, 12, 24), "{line}");
+            assert_eq!(resolve("01/02", &[line]), day(2027, 1, 2), "{line}");
+            assert_eq!(resolve("07/02", &[line]), None, "{line}");
+        }
+        let consecutive = ["11/19/26 - 12/18/26", "12/19/26 - 01/18/27"];
+        assert_eq!(resolve("12/01", &consecutive), day(2026, 12, 1));
+        assert_eq!(resolve("01/02", &consecutive), day(2027, 1, 2));
+        assert_eq!(resolve("12/24", &[]), None);
+
+        let years = ["02/19/26 - 03/18/26", "02/19/27 - 03/18/27"];
+        assert_eq!(resolve("03/03", &years), None);
+        assert_eq!(resolve("Mar 03 2027 ELM ST CAFE", &years[..1]), None);
+        assert_eq!(resolve("Mar 03 2026 CAFE", &years[..1]), day(2026, 3, 3));
+        Ok(())
+    }
+
+    #[test]
+    fn dates_in_notices_are_not_statement_periods() -> Result<(), PdfStatementError> {
+        let formats = detect(Currency::USD, &[])?;
+        for line in [
+            "0% intro APR on balance transfers through 06/30/2027",
+            "Offer valid from April 1, 2026 to May 31, 2027",
+            "Offer valid from March 1, 2027 to March 31, 2027",
+            "Promotional period 03/01/2027 - 03/31/2027",
+            "Offer closing date 03/31/2027",
+            "Get a $50 statement credit by 03/31/2027",
+            "New statement balance due 03/31/2027",
+            "Rates ending 03/31/2027",
+        ] {
+            assert_eq!(formats.period(&words(line)), None, "{line}");
+        }
         Ok(())
     }
 
@@ -260,7 +455,7 @@ mod tests {
         let resolve = |formats: &DateFormats, text| {
             formats
                 .read(&words(text))
-                .and_then(|date| date.resolve(None))
+                .and_then(|date| date.resolve(&[]).ok())
         };
         let formats = detect(Currency::GBP, &["05/10/2026", "23/10/2026"])?;
         assert_eq!(resolve(&formats, "05/10/2026"), october);

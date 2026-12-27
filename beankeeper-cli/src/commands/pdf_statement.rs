@@ -19,7 +19,7 @@ use serde::{Serialize, Serializer};
 
 use self::{
     amounts::{Mark, PrintedAmount},
-    dates::{DateFormats, PrintedDate},
+    dates::{DateFormats, Period, PrintedDate},
     layout::{BalanceKind, ColumnKind, Flow, Header},
     text::{Document, Line, Word},
 };
@@ -333,7 +333,7 @@ struct LastRow {
 struct Reader<'a> {
     options: &'a ReadOptions<'a>,
     formats: DateFormats,
-    period_end: Option<NaiveDate>,
+    periods: Vec<Period>,
     header: Option<Header>,
     reference_found: bool,
     section: Option<Flow>,
@@ -351,13 +351,13 @@ impl<'a> Reader<'a> {
             .filter(|line| !amounts::read(&line.words, options.currency).is_empty())
             .flat_map(|line| date_starts(&line.words));
         let formats = DateFormats::detect(options.date_format, options.currency, starts)?;
-        let period_end = lines()
-            .find_map(|line| formats.period_end(&line.words))
-            .or_else(|| lines().find_map(|line| formats.statement_date(&line.words)));
+        let periods = lines()
+            .filter_map(|line| formats.period(&line.words))
+            .collect();
         Ok(Self {
             options,
             formats,
-            period_end,
+            periods,
             header: None,
             reference_found: false,
             section: None,
@@ -429,8 +429,8 @@ impl<'a> Reader<'a> {
             body += posted.words;
         }
         let problem = match self.read_row(line, start, body, &amounts) {
-            Ok(Outcome::Row(row)) => match date.resolve(self.period_end) {
-                Some(date) => {
+            Ok(Outcome::Row(row)) => match date.resolve(&self.periods) {
+                Ok(date) => {
                     self.last_row = line.words.get(body).map(|word| LastRow {
                         description_left: word.left,
                         baseline: line.baseline,
@@ -438,7 +438,7 @@ impl<'a> Reader<'a> {
                     self.rows.push(ReadRow { date, ..row });
                     return;
                 }
-                None => Some("its date has no year and the statement period was not found"),
+                Err(problem) => Some(problem),
             },
             Ok(Outcome::Balance(kind, amount)) => {
                 self.note_balance(kind, amount);
@@ -578,7 +578,7 @@ impl<'a> Reader<'a> {
             })
     }
 
-    /// Read a line without amounts: a period, a section, or a wrapped description.
+    /// Read a line without amounts: a section title or a wrapped description.
     fn read_text(&mut self, line: &Line) {
         let left = line.words.first().map_or(0.0, |word| word.left);
         if let (Some(last), Some(row)) = (self.last_row, self.rows.last_mut())
@@ -594,9 +594,6 @@ impl<'a> Reader<'a> {
             return;
         }
         self.last_row = None;
-        if let Some(end) = self.formats.period_end(&line.words) {
-            self.period_end = Some(end);
-        }
         if let Some(section) = layout::section(&line.words) {
             self.section = section.flow();
         }

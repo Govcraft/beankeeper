@@ -329,6 +329,52 @@ Trans Date  Post Date  Description                Amount
 }
 
 #[test]
+fn a_date_in_a_notice_does_not_change_the_year() -> TestResult {
+    let period = "Opening/Closing Date 02/19/2026 - 03/18/2026\n";
+    let balances = "Previous Balance  $0.00\nNew Balance      $60.00\n";
+    let table = "\
+Date    Description    Amount
+02/20   COFFEE          10.00
+03/03   BOOKS           20.00
+03/15   LUNCH           30.00
+";
+    for notice in [
+        "0% intro APR on balance transfers through 06/30/2027\n",
+        "Offer valid from April 1, 2026 to May 31, 2027\n",
+    ] {
+        for page in [
+            format!("{period}{balances}{notice}{table}"),
+            format!("{period}{notice}{balances}{table}"),
+            format!("{notice}{period}{balances}{table}"),
+        ] {
+            let ledger = Ledger::new()?;
+            let pdf = pdf::statement(&[&page]);
+            ledger.success(&pdf, "2100", &["--positive-amount", "outflow"])?;
+            assert_eq!(
+                ledger.lines("2100")?,
+                [
+                    line("2026-02-20", "COFFEE", -1_000),
+                    line("2026-03-03", "BOOKS", -2_000),
+                    line("2026-03-15", "LUNCH", -3_000),
+                ],
+                "{page}"
+            );
+        }
+    }
+
+    // Two periods a year apart leave the year open, although the balances match.
+    let ledger = Ledger::new()?;
+    let page = format!("{period}Statement period 02/19/2027 - 03/18/2027\n{balances}{table}");
+    let message = ledger.refusal(
+        &pdf::statement(&[&page]),
+        "2100",
+        &["--positive-amount", "outflow"],
+    )?;
+    assert!(message.contains("periods in different years"), "{message}");
+    Ok(())
+}
+
+#[test]
 fn pages_without_text_are_reported_not_skipped() -> TestResult {
     let ledger = Ledger::new()?;
     let scan = pdf::document(&[SCAN.to_owned()]);
