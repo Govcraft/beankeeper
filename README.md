@@ -22,7 +22,7 @@ you can use them independently of Desktop.
 | Bank feeds and payments | Review staged Plaid transactions, collect invoices through Stripe, and reconcile approved vendor payments through Wise. [Bank feeds](docs/bank-feeds.md) · [Stripe collections](docs/payment-collection.md) · [Vendor disbursements](docs/disbursements.md) |
 | Cash reporting | Run cash-basis income statements and compare cash forecasts built from postings, open items, and schedules. [Cash basis and forecasts](docs/beankeeper/references/commands.md#cash-basis-and-cash-forecast) |
 | Operating records | Track project costs and billable time, reconcile employee expenses, depreciate fixed assets, and value FIFO stock. [Projects](docs/beankeeper/references/commands.md#project-accounting) · [Expense claims](docs/expense-claims.md) · [Fixed assets](docs/fixed-assets.md) · [Inventory](docs/inventory.md) |
-| Payroll and tax | Import reviewed aggregate payroll, reconcile UK VAT on GBP documents, prepare a 2025 US contractor worksheet, and track S corporation shareholder and partner basis. [Payroll](docs/beankeeper/references/commands.md#import-finalized-payroll) · [UK VAT](docs/document-vat.md) · [Contractor worksheet](docs/contractor-tax.md) · [Owner basis](docs/owner-basis.md) |
+| Payroll and tax | Import reviewed aggregate payroll, reconcile UK VAT on GBP documents, prepare a 2025 US contractor worksheet, track S corporation shareholder and partner basis, and limit rental losses. [Payroll](docs/beankeeper/references/commands.md#import-finalized-payroll) · [UK VAT](docs/document-vat.md) · [Contractor worksheet](docs/contractor-tax.md) · [Owner basis](docs/owner-basis.md) · [Passive losses](docs/passive-losses.md) |
 
 The CLI and MCP tool catalog expose these workflows with their applicable
 grants. Provider credentials and private evidence files are configured on the
@@ -618,6 +618,8 @@ Use the [contractor worksheet](docs/contractor-tax.md) to review actual payments
 | `contractor_tax_w9`, `contractor_tax_export` | Import checked identity details and export a protected local artifact using a signed tax-details grant |
 | `owner_basis_setup`, `owner_basis_year` | Record S corporation or partnership owners, opening tax figures and each year's tax facts |
 | `owner_basis_worksheet`, `owner_basis_show` | Compute shareholder or partner basis for 2025 or 2026, or read the recorded facts and receipts |
+| `passive_loss_setup`, `passive_loss_year` | Record rental properties and other passive activities, losses carried in and each year's facts |
+| `passive_loss_worksheet`, `passive_loss_show` | Limit rental and other passive losses with Form 8582 for 2025 or 2026, or read the recorded facts and receipts |
 | `document_draft`, `document_amend`, `document_issue`, `document_allocate`, `document_credit`, `document_revoke`, `document_approve`, `document_reject` | Draft, issue, settle and review invoices and bills |
 | `project_list`, `project_show`, `project_time`, `project_unbilled`, `project_report` | Read project history, budgets, profitability and unbilled work |
 | `project_create`, `project_archive`, `project_record`, `project_approve`, `project_split`, `project_budget`, `project_draft_invoice`, `project_cancel_invoice` | Set up projects, record and approve work, split journal entries, and prepare invoices |

@@ -5,9 +5,10 @@
 
 use std::collections::BTreeMap;
 
-use super::{
-    proration::{Cents, ratio, split},
-    terms::{BasisItem, BasisKey, LoanKind},
+use super::terms::{BasisItem, LoanKind};
+use crate::db::tax_facts::{
+    FactKey,
+    cents::{Cents, ratio, split},
 };
 
 /// Undocumented advances above this year-end balance are treated as a written
@@ -19,7 +20,7 @@ pub(super) type Losses = BTreeMap<BasisItem, Cents>;
 /// Debt terms and amounts carried from the prior year.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct LoanState {
-    pub(super) id: BasisKey,
+    pub(super) id: FactKey,
     pub(super) kind: LoanKind,
     /// Open account debt that ended an earlier year above the limit.
     pub(super) converted: bool,
@@ -57,7 +58,7 @@ pub(super) struct ShareholderYear {
 /// Form 7203 Part II for one loan.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct LoanResult {
-    pub(super) id: BasisKey,
+    pub(super) id: FactKey,
     pub(super) kind: LoanKind,
     pub(super) treated_as_note: bool,
     pub(super) opening_balance: Cents,

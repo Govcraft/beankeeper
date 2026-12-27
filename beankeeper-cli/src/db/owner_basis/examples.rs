@@ -8,11 +8,13 @@ use chrono::NaiveDate;
 use super::{
     corporate::{self, CorporateState, CorporateYear, Distribution},
     partner::{self, PartnerYear},
-    proration::Cents,
     shareholder::{self, LoanResult, LoanState, LoanYear, ShareholderResult, ShareholderYear},
-    terms::{BasisItem, BasisKey, LoanKind},
+    terms::{BasisItem, LoanKind},
 };
-use crate::error::CliError;
+use crate::{
+    db::tax_facts::{FactKey, cents::Cents},
+    error::CliError,
+};
 
 fn items(rows: &[(BasisItem, Cents)]) -> BTreeMap<BasisItem, Cents> {
     rows.iter().copied().collect()
@@ -25,7 +27,7 @@ fn ordinary(amount: Cents) -> BTreeMap<BasisItem, Cents> {
 fn loan(kind: LoanKind, balance: Cents, basis: Cents) -> Result<LoanYear, CliError> {
     Ok(LoanYear {
         state: LoanState {
-            id: BasisKey::try_from("debt".to_owned())?,
+            id: FactKey::try_from("debt".to_owned())?,
             kind,
             converted: false,
             balance,

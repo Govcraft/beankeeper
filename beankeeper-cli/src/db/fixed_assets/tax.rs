@@ -306,6 +306,52 @@ pub(super) fn charges(
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// What one asset with tax facts deducts in a year, for other tax worksheets.
+#[derive(Debug, Clone)]
+pub(in crate::db) struct AssetYear {
+    pub(in crate::db) name: String,
+    /// Account that receives the asset's depreciation.
+    pub(in crate::db) expense_account: AccountCode,
+    pub(in crate::db) business_use: UsePercent,
+    /// Tax depreciation calculated but not yet in a ledger on the tax basis.
+    pub(in crate::db) unposted: i64,
+    /// Whether the ledger carries a book life instead of tax depreciation.
+    pub(in crate::db) book_life: bool,
+}
+
+/// Every asset with tax facts that was held during a year.
+pub(in crate::db) fn year_by_asset(
+    company: &Company<'_>,
+    year: u16,
+) -> Result<Vec<AssetYear>, CliError> {
+    let portfolio = Portfolio::load(company)?;
+    let calendar = i32::from(year);
+    let mut assets = Vec::new();
+    for holding in portfolio
+        .holdings
+        .iter()
+        .filter(|item| item.held_in(calendar))
+    {
+        let Some(facts) = &holding.facts else {
+            continue;
+        };
+        let deductions = holding.deductions(portfolio.convention(facts))?;
+        let terms = &holding.asset.terms;
+        assets.push(AssetYear {
+            name: terms.name.to_string(),
+            expense_account: terms.accounts.expense.clone(),
+            business_use: facts.business_use.in_year(calendar),
+            unposted: if terms.is_tax_basis() {
+                deductions.accumulated(calendar) - holding.posted_through(calendar)
+            } else {
+                0
+            },
+            book_life: !terms.is_tax_basis(),
+        });
+    }
+    Ok(assets)
+}
+
 /// Save the tax facts for an asset. Repeating the current facts adds nothing.
 pub(crate) fn set(
     grant: Granted<'_, Post>,

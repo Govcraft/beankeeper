@@ -47,10 +47,12 @@ pub struct TaxSetArgs {
     /// Depreciable basis without land. Defaults to the registered cost.
     #[arg(long)]
     basis_minor: Option<PositiveMinorUnits>,
-    /// Business or rental use, such as 62.5.
+    /// Business or rental use as a percentage, such as 62.5, or as rented days
+    /// over days used, such as 120/134.
     #[arg(long, default_value_t)]
     business_use_percent: UsePercent,
-    /// Business use that differs in one tax year, such as 2026=60. Repeatable.
+    /// Business use that differs in one tax year, such as 2026=60 or
+    /// 2026=120/134. Repeatable.
     #[arg(long, value_name = "YEAR=PERCENT")]
     business_use_year: Vec<YearUse>,
     /// Section 179 deduction elected in the placed-in-service year.
@@ -266,7 +268,7 @@ impl TaxData {
 impl TextValue for UsePercent {
     const NAME: &'static str = "UsePercent";
     fn schema() -> Schema {
-        json_schema!({"type":"string", "pattern":"^(100(\\.0{1,2})?|[0-9]{1,2}(\\.[0-9]{1,2})?)$"})
+        json_schema!({"type":"string", "pattern":"^(100(\\.0{1,2})?|[0-9]{1,2}(\\.[0-9]{1,2})?|[0-9]{1,3}/[0-9]{1,3})$"})
     }
 }
 
@@ -277,8 +279,8 @@ pub(crate) struct YearUseInput {
     /// Calendar tax year, such as 2026.
     #[schemars(range(min = 1987, max = 2100))]
     year: u16,
-    /// Business or rental use in that year, as a percentage string from 0 to 100 with up to two
-    /// decimals, such as "62.5".
+    /// Business or rental use in that year: a percentage string from 0 to 100 with up to two
+    /// decimals, such as "62.5", or rented days over days used, such as "120/134".
     percent: Text<UsePercent>,
 }
 
@@ -308,8 +310,8 @@ pub(crate) struct FixedAssetTaxSet {
     /// applied. Defaults to the registered cost.
     #[schemars(with = "Option<i64>", range(min = 1))]
     basis_minor: Option<PositiveMinorUnits>,
-    /// Business or rental use as a percentage string from 0 to 100 with up to two decimals, such
-    /// as "62.5". Defaults to 100.
+    /// Business or rental use: a percentage string from 0 to 100 with up to two decimals, such as
+    /// "62.5", or rented days over days used, such as "120/134". Defaults to 100.
     business_use_percent: Option<Text<UsePercent>>,
     /// Tax years whose business use differs from `business_use_percent`.
     #[serde(default)]
