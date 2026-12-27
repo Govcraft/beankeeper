@@ -583,6 +583,23 @@ struct AdjustmentState<'a> {
 }
 
 impl AdjustmentState<'_> {
+    /// What the row's payment was for. An adjustment follows the payment it
+    /// changes, so both land in the same form's total.
+    fn service_use(&self, kind: &EvidenceKind) -> Option<ServiceUse> {
+        let original = match kind {
+            EvidenceKind::Payment(review) => return Some(review.service_use),
+            EvidenceKind::Refund { original, .. } | EvidenceKind::Reversal { original } => original,
+            EvidenceKind::RefundReversal { refund } => &self.refunds.get(refund)?.0,
+            EvidenceKind::Accrual | EvidenceKind::NeedsReview | EvidenceKind::Changed => {
+                return None;
+            }
+        };
+        match &self.originals.get(original)?.payment.kind {
+            EvidenceKind::Payment(review) => Some(review.service_use),
+            _ => None,
+        }
+    }
+
     fn refund(
         &mut self,
         payment: &PaymentEvidence,
@@ -669,11 +686,11 @@ pub(crate) fn classify_payments(
     let mut totals = Totals::default();
     let mut parties = BTreeMap::<_, Totals>::new();
     for payment in payments {
+        let service_use = adjustments.service_use(&payment.kind);
         let row = classify_row(payment, profiles, &mut adjustments);
         if !policy.contains(row.date) {
             continue;
         }
-        let service_use = row.review.as_ref().map(|review| review.service_use);
         totals.push(row.decision, row.reason, service_use, row.amount_minor)?;
         if let Some(party) = &row.party {
             parties.entry(party.clone()).or_default().push(
@@ -884,6 +901,59 @@ mod tests {
             classify_payments(&[rows[0].clone(), rows[0].clone()], &profiles, policy),
             Err(ContractorTaxError::AmbiguousEvidence)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn rent_adjustments_change_the_rent_total() -> Result<(), CliError> {
+        let party = CounterpartyId::generate();
+        let profiles = BTreeMap::from([(
+            party.clone(),
+            profile(&party, TaxClassification::Individual),
+        )]);
+        let rent = |cents, id| -> Result<PaymentReview, CliError> {
+            Ok(PaymentReview {
+                service_use: ServiceUse::Rent,
+                ..review(&party, cents, id)?
+            })
+        };
+        let policy = ReportingYearPolicy::try_from("2025".parse::<TaxYear>()?)?;
+        let first = payment(rent(90_000, 1)?, "2025-02-01")?;
+        let second = payment(rent(70_000, 2)?, "2025-03-01")?;
+        let reversal = PaymentEvidence {
+            posting_id: TransactionId::try_from(3)?,
+            date: at("2025-03-02")?,
+            kind: EvidenceKind::Reversal {
+                original: second.posting_id,
+            },
+            ..second.clone()
+        };
+        // The refund's own review may name another use; the payment decides.
+        let refund = PaymentEvidence {
+            kind: EvidenceKind::Refund {
+                review: review(&party, 5_000, 4)?,
+                original: first.posting_id,
+                confirmed: false,
+            },
+            ..payment(review(&party, 5_000, 4)?, "2025-04-01")?
+        };
+        let undo_refund = PaymentEvidence {
+            posting_id: TransactionId::try_from(5)?,
+            date: at("2025-05-01")?,
+            kind: EvidenceKind::RefundReversal {
+                refund: refund.posting_id,
+            },
+            ..refund.clone()
+        };
+        let mut rows = vec![first, second, reversal, refund];
+        let worksheet = classify_payments(&rows, &profiles, policy)?;
+        assert_eq!(worksheet.totals.misc_rent, 85_000);
+        assert_eq!(worksheet.totals.included, 0);
+        assert_eq!(worksheet.parties[0].totals.misc_rent, 85_000);
+        rows.push(undo_refund);
+        let worksheet = classify_payments(&rows, &profiles, policy)?;
+        assert_eq!(worksheet.totals.misc_rent, 90_000);
+        assert_eq!(worksheet.totals.included, 0);
         Ok(())
     }
 

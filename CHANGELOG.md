@@ -22,6 +22,7 @@ releases use `beankeeper-cli-vX.Y.Z`; library releases have independent versions
 - `report 1099` leaves out the company's own transfers: card payments that pass through a clearing account, payments into a card or loan account with a bank feed or reconciled statement, and transactions linked as a `transfer`. It also leaves out payments reviewed in `contractor-tax` as outside the 1099 boxes, such as a refundable deposit, or as settled by card or processor.
 - The contractor-tax worksheet counts payments to a vendor classified as `unknown` toward the reportable totals, because nothing shows that the vendor is exempt. They were left unresolved before. The evidence reason is still `unknown_classification`, and `other` still goes to the preparer.
 - Contractor-tax review names the cash-classification step when a direct payment leaves an unclassified bank account.
+- Reversing or refunding a reviewed rent payment lowers the contractor-tax worksheet's Form 1099-MISC rent total. A reversal lowered the Form 1099-NEC total before.
 - `fixed-asset register` accepts an acquisition whose cost debit was established by `txn recategorize`, following the live correction, and explains genuine rejections.
 - `bk loan schedule` never opens, creates, or migrates a ledger, and a closed stdout pipe exits cleanly.
 
