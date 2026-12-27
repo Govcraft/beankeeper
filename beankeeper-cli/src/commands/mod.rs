@@ -23,6 +23,7 @@ pub mod investment;
 pub mod loan;
 pub mod owner_basis;
 pub mod payroll;
+pub(crate) mod pdf_statement;
 pub mod period;
 pub mod policy;
 mod posting_output;

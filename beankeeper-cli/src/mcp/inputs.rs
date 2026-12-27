@@ -837,13 +837,13 @@ struct LedgerStatementSource {
     #[serde(deserialize_with = "deserialize_currency")]
     #[schemars(with = "Text<Currency>")]
     currency: Currency,
-    /// Format of the statement: csv or ofx. Send QFX files as ofx.
+    /// Format of the statement: csv, ofx or pdf. Send QFX files as ofx.
     format: StatementFormat,
     /// The statement contents. Supply this or `file`, not both.
     content: Option<StatementContent>,
     /// Name of a statement file the owner saved in the `imports` folder beside a local ledger, used instead of `content`. Remote connections accept only `content`.
     file: Option<StatementFileName>,
-    /// CSV column headers, date format and amount direction: an object. Omit for the defaults (`date`, `description` and `amount` columns, dates as YYYY-MM-DD, positive amounts are inflows).
+    /// CSV column headers, date format and amount direction: an object. Omit for the defaults (`date`, `description` and `amount` columns, dates as YYYY-MM-DD, positive amounts are inflows). For a PDF only `reference_col`, `date_format` and `positive_amount` apply, and its columns and dates are recognized when omitted.
     #[serde(default, deserialize_with = "deserialize_structured")]
     csv: Option<CsvMapping>,
 }

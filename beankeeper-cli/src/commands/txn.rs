@@ -105,7 +105,9 @@ fn run_import(
                 .ok_or(crate::commands::import_ofx::OfxImportError::MissingSuspenseFlag)?;
             crate::commands::import_ofx::run_import_ofx(cli, db_handle, company, acct, susp, args)
         }
-        crate::cli::ImportFormat::Csv | crate::cli::ImportFormat::Json => {
+        crate::cli::ImportFormat::Csv
+        | crate::cli::ImportFormat::Json
+        | crate::cli::ImportFormat::Pdf => {
             super::txn_import::run(cli, db_handle, company, args, effective_format)
         }
     }

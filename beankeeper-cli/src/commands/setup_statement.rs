@@ -37,7 +37,7 @@ struct StatementArgs {
     /// Currency of the statement.
     #[arg(long)]
     currency: Currency,
-    /// Source statement format. Use ofx for OFX or QFX files.
+    /// Source statement format. Use ofx for OFX or QFX files and pdf for a PDF with selectable text.
     #[arg(long, value_enum)]
     statement_format: StatementFormat,
     #[command(flatten)]
@@ -52,7 +52,7 @@ impl TryFrom<(&StatementArgs, StatementContent)> for StatementInput {
             company: args.company.clone(),
             accounts: (args.bank.clone(), args.suspense.clone()).try_into()?,
             currency: args.currency,
-            source: StatementSource::from((args.statement_format, content, args.csv.clone())),
+            source: StatementSource::try_from((args.statement_format, content, args.csv.clone()))?,
         })
     }
 }
@@ -93,7 +93,7 @@ impl TryFrom<&StatementPreviewArgs> for StatementRequest {
     }
 }
 
-/// Import a bounded CSV or OFX statement from a local file or standard input.
+/// Import a bounded CSV, OFX, or PDF statement from a local file or standard input.
 #[derive(Debug, Args)]
 pub struct StatementImportArgs {
     #[command(flatten)]

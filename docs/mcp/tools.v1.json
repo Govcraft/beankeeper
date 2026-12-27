@@ -95,7 +95,8 @@
         "format": {
           "enum": [
             "csv",
-            "ofx"
+            "ofx",
+            "pdf"
           ],
           "type": "string"
         },
@@ -198,7 +199,8 @@
         "format": {
           "enum": [
             "csv",
-            "ofx"
+            "ofx",
+            "pdf"
           ],
           "type": "string"
         },
@@ -5793,7 +5795,8 @@
         "format": {
           "enum": [
             "csv",
-            "ofx"
+            "ofx",
+            "pdf"
           ],
           "type": "string"
         },
@@ -5905,7 +5908,8 @@
         "format": {
           "enum": [
             "csv",
-            "ofx"
+            "ofx",
+            "pdf"
           ],
           "type": "string"
         },

@@ -187,7 +187,7 @@ pub struct StatementReceipt {
     pub company: CompanySlug,
     /// Stable request reference scoped to the setup generation.
     pub reference: String,
-    /// CSV or OFX/QFX statement format.
+    /// CSV, OFX/QFX, or PDF statement format.
     pub format: StatementFormat,
     /// SHA-256 digest of the original statement contents.
     #[serde(with = "hash_text")]

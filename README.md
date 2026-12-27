@@ -165,7 +165,7 @@ for the result fields and historical behavior.
 
 The agent can create or initialize books, add accounts, and apply a chart on
 its usual connection in either write mode. In direct mode it also posts opening
-balances and imports CSV or OFX/QFX statement contents immediately.
+balances and imports CSV, OFX/QFX or PDF statement contents immediately.
 The agent reports completed changes and offers one-step owner undo using the
 receipt ID, with an optional Desktop detail path. Statement undo reverses the
 postings that import created.
@@ -1310,8 +1310,8 @@ See [comparison examples and semantics](docs/comparisons.md).
 
 ### CSV Bank Statement and JSON Bulk Import
 
-`bk txn import` accepts CSV, JSON, OFX, and QFX files. File extensions select
-the input format automatically. For stdin, set `--input-format csv|json|ofx`;
+`bk txn import` accepts CSV, JSON, OFX, QFX, and PDF files. File extensions select
+the input format automatically. For stdin, set `--input-format csv|json|ofx|pdf`;
 `--file -` and an omitted `--file` both read stdin. The legacy local `--format`
 alias still selects the input format. Use global `--json` for JSON responses.
 
@@ -1521,6 +1521,42 @@ defaults to `per-change` and also supports `daily-digest` and `weekly-digest`.
 The agent saves changes directly, tells the owner what changed, and can restore
 prior values with the same set operation. Use `unset` to clear a bookkeeping
 instruction. See the [full CLI and MCP contract](docs/beankeeper/references/commands.md#standing-bookkeeping-and-inform-preferences).
+
+### PDF Bank Statement Import
+
+Import a bank or card statement when the bank offers only a PDF:
+
+```sh
+# Preview first: nothing is posted
+bk --company acme txn import --file card.pdf --account 2100 --suspense 9000 --dry-run
+
+# A card statement that prints purchases as positive amounts
+bk --company acme txn import --file card.pdf --account 2100 --suspense 9000 --positive-amount outflow
+```
+
+No bank's layout is built in. A row is a line that starts with a date and has an
+amount. Column headings, section titles such as "Deposits and Additions", minus
+signs, and CR or DR marks give its direction. Dates without a year take it from
+the statement period.
+
+**Missing rows stop the import.** The rows must add up from the statement's
+opening balance to its closing balance, for an asset or a liability account. If
+they do not, if either balance is not found, or if a dated line cannot be read,
+nothing is posted and the error lists the page and text of the lines that were
+not read. `--allow-unverified` imports the rows that were read anyway and repeats
+that list; use it with `--dry-run` first. With `--json`, `statement` reports the
+`balance_check`, both balances, and every `unread_lines` entry, totals included.
+
+- `--reference-col` names the PDF heading that holds each row's reference, such
+  as `TXN_ID`. Without it, a reference is derived from the row's content.
+- `--date-format` is needed only when day and month cannot be told apart.
+- `--positive-amount`, `--currency`, rules, and pending-hold matching work as
+  they do for CSV. The columns are recognized, so they cannot be mapped.
+
+The PDF needs selectable text. Scans, password-protected files, and currencies
+without decimal places are refused. An overlapping CSV or OFX export has other
+references, so import each period from one source, or give both the bank's own
+reference with `--reference-col`.
 
 ### OFX / QFX Bank Statement Import
 

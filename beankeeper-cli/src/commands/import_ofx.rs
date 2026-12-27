@@ -74,7 +74,7 @@ impl fmt::Display for OfxImportError {
             ),
             Self::CannotDetectFormat { path } => write!(
                 f,
-                "cannot detect import format from file '{path}'; specify --format explicitly"
+                "cannot detect import format from file '{path}'; specify --input-format explicitly"
             ),
         }
     }
@@ -233,6 +233,7 @@ pub fn detect_format(path: impl AsRef<Path>) -> Result<ImportFormat, OfxImportEr
         Some("ofx" | "qfx") => Ok(ImportFormat::Ofx),
         Some("csv") => Ok(ImportFormat::Csv),
         Some("json") => Ok(ImportFormat::Json),
+        Some("pdf") => Ok(ImportFormat::Pdf),
         _ => Err(OfxImportError::CannotDetectFormat {
             path: path.display().to_string(),
         }),
