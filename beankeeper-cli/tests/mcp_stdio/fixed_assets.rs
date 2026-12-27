@@ -65,6 +65,55 @@ fn fixed_assets_cli_and_mcp_share_read_and_write_results() -> TestResult {
 }
 
 #[test]
+fn opening_asset_registers_with_its_original_dates() -> TestResult {
+    let dir = tempdir()?;
+    let path = dir.path().join("books.db");
+    seed(&path)?;
+    let mut command = bk(&path)?;
+    command.args(["mcp", "serve"]);
+    let mut client = Client::spawn(command)?;
+    client.initialize()?;
+    for (code, name, kind) in [
+        ("1230", "Equipment", "asset"),
+        ("1231", "Accumulated depreciation", "asset"),
+        ("5230", "Depreciation", "expense"),
+    ] {
+        client.success(
+            "account_create",
+            &json!({"company":"acme","code":code,"name":name,"account_type":kind}),
+        )?;
+    }
+    let journal = client.success(
+        "txn_post",
+        &json!({
+            "company":"acme", "description":"Opening press", "date":"2025-12-31", "currency":"USD",
+        "debits":[{"account":"1230", "amount":"10.00"}],
+        "credits":[{"account":"1000", "amount":"10.00"}]
+        }),
+    )?;
+    let asset = client.success(
+        "fixed_asset_register",
+        &json!({
+            "company":"acme", "name":"Press", "currency":"USD",
+            "acquired_on":"2021-03-01", "in_service":"2021-04-01", "opening_date":"2025-12-31",
+            "cost_minor":1000, "life_months":2,
+            "cost_account":"1230", "accumulated_account":"1231", "expense_account":"5230",
+            "acquisition_transaction":journal["id"]
+        }),
+    )?;
+    assert_eq!(asset["as_of"], "2025-12-31");
+    assert_eq!(asset["asset"]["terms"]["acquired_on"], "2021-03-01");
+    let id = asset["asset"]["id"].as_str().ok_or("asset ID")?;
+    let preview = client.success(
+        "fixed_asset_preview",
+        &json!({"company":"acme","id":id,"date":"2026-12-31"}),
+    )?;
+    assert_eq!(preview[0]["date"], "2026-01-31");
+    assert_eq!(preview[0]["amount"], 500);
+    Ok(())
+}
+
+#[test]
 fn tax_depreciation_tools_match_the_command_line() -> TestResult {
     let dir = tempdir()?;
     let path = dir.path().join("books.db");

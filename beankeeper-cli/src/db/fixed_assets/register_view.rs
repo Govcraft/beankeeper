@@ -185,7 +185,7 @@ pub(super) fn read_assets(
     as_of: Option<NaiveDate>,
 ) -> Result<Vec<Asset>, CliError> {
     let mut query = company.read().prepare(
-        "SELECT id,acquisition_id,details FROM fixed_assets WHERE company_slug=?1 AND (?2 IS NULL OR acquired_on<=?2) ORDER BY acquired_on,id"
+        "SELECT id,acquisition_id,details FROM fixed_assets WHERE company_slug=?1 AND (?2 IS NULL OR COALESCE(json_extract(details,'$.opening_date'),acquired_on)<=?2) ORDER BY acquired_on,id"
     )?;
     Ok(query
         .query_map(params![company.slug(), as_of], asset_from_row)?

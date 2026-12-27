@@ -203,7 +203,7 @@ fn verify_disposal(
         + usize::from(arguments.1 > 0)
         + usize::from(arguments.2 > 0)
         + usize::from(arguments.3 != 0);
-    if movement.date < terms.in_service
+    if movement.date < terms.active_from()
         || entries.len() != expected_len
         || !has_line(
             entries,

@@ -88,6 +88,9 @@ pub struct RegisterArgs {
     currency: Currency,
     #[arg(long)]
     acquired_on: CalendarDateArg,
+    /// Date of the opening journal, for an asset acquired before the books start.
+    #[arg(long, conflicts_with = "offset_account")]
+    opening_date: Option<CalendarDateArg>,
     #[arg(long)]
     in_service: CalendarDateArg,
     #[arg(long)]
@@ -96,7 +99,8 @@ pub struct RegisterArgs {
     salvage_minor: i64,
     #[arg(long, default_value_t)]
     opening_depreciation_minor: i64,
-    /// Straight-line book life in whole months.
+    /// Straight-line book life in whole months. For an opening asset, the life left at its
+    /// opening date.
     #[arg(
         long,
         required_unless_present = "tax_basis",
@@ -199,6 +203,7 @@ impl RegisterArgs {
                 name: self.name,
                 currency: self.currency,
                 acquired_on: self.acquired_on.into(),
+                opening_date: self.opening_date.map(Into::into),
                 in_service: self.in_service.into(),
                 cost: self.cost_minor,
                 salvage_minor: self.salvage_minor,
