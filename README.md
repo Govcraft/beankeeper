@@ -243,7 +243,10 @@ If you want to edit your ledger in `$EDITOR`, the plain-text tools are excellent
 ## Fixed assets
 
 Register acquisitions, preview and post straight-line book depreciation, and
-record disposals with gains or losses. See the [fixed asset guide](docs/fixed-assets.md).
+record disposals with gains or losses. For US taxes, calculate MACRS
+depreciation for 2025 and 2026 from the IRS tables, including section 179, bonus
+depreciation and Form 4562 amounts, and carry it in the ledger if the books are
+kept on the tax basis. See the [fixed asset guide](docs/fixed-assets.md).
 
 ## Expense claims
 
@@ -645,6 +648,10 @@ Use the [contractor worksheet](docs/contractor-tax.md) to review actual payments
 | `fixed_asset_preview` | Preview unposted depreciation charges through a date |
 | `fixed_asset_depreciate` | Post pending full-month depreciation charges |
 | `fixed_asset_dispose` | Dispose of an asset and record the gain or loss |
+| `fixed_asset_tax_set` | Record an asset's MACRS class, elections, business use and prior depreciation |
+| `fixed_asset_tax_show` | Show an asset's tax facts and yearly deductions |
+| `fixed_asset_tax_worksheet` | Calculate Form 4562 and Form 4797 amounts for a tax year |
+| `fixed_asset_tax_post` | Post a tax year's depreciation for assets kept on the tax basis |
 | `expense_claim_receipt_intake` | Stage a local receipt and optional supplied OCR findings |
 | `expense_claim_receipt_show` | Read receipt evidence and unconfirmed OCR findings |
 | `expense_claim_create` | Create a draft from confirmed facts and staged evidence |

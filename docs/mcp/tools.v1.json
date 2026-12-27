@@ -527,6 +527,8 @@
           "enum": [
             "fixed_asset",
             "fixed_asset_movement",
+            "fixed_asset_tax_record",
+            "fixed_asset_tax_charge",
             "period",
             "statement_reconciliation",
             "proposal",
@@ -3940,7 +3942,10 @@
           "format": "uint16",
           "maximum": 1200,
           "minimum": 1,
-          "type": "integer"
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "name": {
           "examples": [
@@ -3972,6 +3977,10 @@
           "default": 0,
           "format": "int64",
           "type": "integer"
+        },
+        "tax_basis": {
+          "default": false,
+          "type": "boolean"
         }
       },
       "required": [
@@ -3981,7 +3990,6 @@
         "acquired_on",
         "in_service",
         "cost_minor",
-        "life_months",
         "cost_account",
         "accumulated_account",
         "expense_account"
@@ -4008,6 +4016,254 @@
         "company",
         "id",
         "date"
+      ],
+      "type": "object"
+    },
+    "fixed_asset_tax_post": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "company": {
+          "pattern": "^[a-z0-9][a-z0-9-]{0,63}$",
+          "type": "string"
+        },
+        "section_179_account": {
+          "pattern": "^[0-9.-]+$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "year": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "company",
+        "year"
+      ],
+      "type": "object"
+    },
+    "fixed_asset_tax_set": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "acquired_on": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "basis_minor": {
+          "format": "int64",
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "business_use_by_year": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "percent": {
+                "pattern": "^(100(\\.0{1,2})?|[0-9]{1,2}(\\.[0-9]{1,2})?)$",
+                "type": "string"
+              },
+              "year": {
+                "format": "uint16",
+                "maximum": 2100,
+                "minimum": 1987,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "year",
+              "percent"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "business_use_percent": {
+          "pattern": "^(100(\\.0{1,2})?|[0-9]{1,2}(\\.[0-9]{1,2})?)$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "class": {
+          "enum": [
+            "3-year",
+            "5-year",
+            "7-year",
+            "10-year",
+            "15-year",
+            "20-year",
+            "qualified-improvement",
+            "residential-rental",
+            "nonresidential-real",
+            "residential-rental-ads",
+            "nonresidential-real-ads"
+          ],
+          "type": "string"
+        },
+        "company": {
+          "pattern": "^[a-z0-9][a-z0-9-]{0,63}$",
+          "type": "string"
+        },
+        "id": {
+          "pattern": "^asset_[0-9a-z]{26}$",
+          "type": "string"
+        },
+        "placed_in_service": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "prior_convention": {
+          "enum": [
+            "half-year",
+            "mid-quarter",
+            null
+          ],
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "prior_depreciation_minor": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "prior_through_year": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "section_179_minor": {
+          "default": 0,
+          "format": "int64",
+          "type": "integer"
+        },
+        "special_allowance": {
+          "anyOf": [
+            {
+              "oneOf": [
+                {
+                  "const": "allowed",
+                  "type": "string"
+                },
+                {
+                  "const": "elect-out",
+                  "type": "string"
+                },
+                {
+                  "const": "elect-40",
+                  "type": "string"
+                },
+                {
+                  "const": "not-qualified",
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "straight_line": {
+          "default": false,
+          "type": "boolean"
+        },
+        "vehicle": {
+          "anyOf": [
+            {
+              "oneOf": [
+                {
+                  "const": "passenger-auto",
+                  "type": "string"
+                },
+                {
+                  "const": "heavy-suv",
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "company",
+        "id",
+        "class"
+      ],
+      "type": "object"
+    },
+    "fixed_asset_tax_show": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "company": {
+          "pattern": "^[a-z0-9][a-z0-9-]{0,63}$",
+          "type": "string"
+        },
+        "id": {
+          "pattern": "^asset_[0-9a-z]{26}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "company",
+        "id"
+      ],
+      "type": "object"
+    },
+    "fixed_asset_tax_worksheet": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "business_income_minor": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "company": {
+          "pattern": "^[a-z0-9][a-z0-9-]{0,63}$",
+          "type": "string"
+        },
+        "section_179_carryover_minor": {
+          "default": 0,
+          "format": "int64",
+          "type": "integer"
+        },
+        "year": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "company",
+        "year"
       ],
       "type": "object"
     },

@@ -8,6 +8,8 @@ releases use `beankeeper-cli-vX.Y.Z`; library releases have independent versions
 
 ### Added
 
+- `bk fixed-asset tax-set`, `tax-show`, `tax-worksheet` and `tax-post`, with matching MCP tools, calculate US federal tax depreciation (MACRS) for 2025 and 2026 from the IRS Publication 946 tables. They cover the half-year, mid-quarter and mid-month conventions, section 179, the special depreciation allowance, passenger automobile limits, business and rental use, Form 4562 amounts by line, and Form 4797 gain character on disposals.
+- `bk fixed-asset register --tax-basis` keeps an asset on the tax basis: the ledger carries its tax depreciation instead of a book life, and `dispose` posts the final year's amount.
 - `bk contractor-tax profile` and MCP `contractor_tax_profile` record a vendor classification with `missing` or `masked` W-9 status without storing a full taxpayer ID. The worksheet can classify those vendors and flags `missing_w9`.
 - Contractor-tax reviews accept `service_use: rent` and the worksheet totals Form 1099-MISC Box 1 rent separately from 1099-NEC. Rent paid to a corporation is excluded.
 
@@ -18,6 +20,10 @@ releases use `beankeeper-cli-vX.Y.Z`; library releases have independent versions
 - Contractor-tax review names the cash-classification step when a direct payment leaves an unclassified bank account.
 - `fixed-asset register` accepts an acquisition whose cost debit was established by `txn recategorize`, following the live correction, and explains genuine rejections.
 - `bk loan schedule` never opens, creates, or migrates a ledger, and a closed stdout pipe exits cleanly.
+
+### Changed
+
+- Ledger schema v62 stores fixed asset tax facts and tax depreciation journals. Make and verify a backup before upgrading.
 
 ## [0.47.0] - 2026-12-26
 

@@ -66,6 +66,8 @@ table_set!(RestorableTable {
     DocumentReviews => "document_review_requests",
     FixedAssets => "fixed_assets",
     FixedAssetMovements => "fixed_asset_movements",
+    FixedAssetTaxRecords => "fixed_asset_tax_records",
+    FixedAssetTaxCharges => "fixed_asset_tax_charges",
     VatCodes => "vat_codes",
     VatRateRevisions => "vat_rate_revisions",
     VatEvidence => "vat_evidence",

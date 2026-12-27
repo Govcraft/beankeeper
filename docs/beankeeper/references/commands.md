@@ -344,6 +344,10 @@ rejected. See the [HTTP client example](../../../README.md#streamable-http) and
 | `fixed_asset_preview` | Preview unposted depreciation charges through a date |
 | `fixed_asset_depreciate` | Post pending full-month depreciation charges |
 | `fixed_asset_dispose` | Dispose of an asset and record the gain or loss |
+| `fixed_asset_tax_set` | Record an asset's MACRS class, elections, business use and prior depreciation |
+| `fixed_asset_tax_show` | Show an asset's tax facts and yearly deductions |
+| `fixed_asset_tax_worksheet` | Calculate Form 4562 and Form 4797 amounts for a tax year |
+| `fixed_asset_tax_post` | Post a tax year's depreciation for assets kept on the tax basis |
 | `expense_claim_receipt_intake` | Stage a local receipt and optional supplied OCR findings |
 | `expense_claim_receipt_show` | Read receipt evidence and unconfirmed OCR findings |
 | `expense_claim_create` | Create a draft from confirmed facts and staged evidence |
@@ -505,6 +509,7 @@ family:
 | Payroll run | Import an export of kind `reversal` with `payroll_import` |
 | Vendor disbursement | Return evidence through `disbursement_reconcile` |
 | Fixed asset depreciation or disposal | None: check `fixed_asset_preview` and confirm the disposal first |
+| Tax depreciation | Correct the facts with `fixed_asset_tax_set`, then run `fixed_asset_tax_post` again |
 | Investment trade | None: confirm quantity, amount and date first, and inspect `investment_lots` before any further entry |
 
 Archiving a counterparty or a project has no reverse tool.
@@ -727,7 +732,7 @@ Read-only mode removes `contractor_tax_review`, `contractor_tax_profile`, `contr
 `ledger_setup_opening_preview`, `ledger_setup_opening_reserve`,
 `ledger_setup_statement_preview`, `ledger_setup_statement_commit`,
 `rule_create`, `rule_amend`, `rule_apply`, `rule_undo`, `rule_delete`, `bookkeeping_policy_set`,
-`inform_preference_set`, `reconcile_statement`, `audit_undo`, `restore`, `restore_undo`, `fixed_asset_register`, `fixed_asset_depreciate`, `fixed_asset_dispose`,
+`inform_preference_set`, `reconcile_statement`, `audit_undo`, `restore`, `restore_undo`, `fixed_asset_register`, `fixed_asset_depreciate`, `fixed_asset_dispose`, `fixed_asset_tax_set`, `fixed_asset_tax_post`,
 `expense_claim_receipt_intake`, `expense_claim_create`, `expense_claim_amend`, `expense_claim_submit`, `expense_claim_approve`, `expense_claim_reject`, `expense_claim_record_payment`, `expense_claim_void`,
 `inventory_register`, `inventory_move`, `inventory_match_document`,
 `disbursement_draft`, `disbursement_preview`, `disbursement_approve`, `disbursement_revoke`,

@@ -1,7 +1,7 @@
 use super::math::disposal_gain;
 use super::{
     Asset, Movement, MovementKind, accumulated, check_acquisition, has_reversal, movements,
-    register_view::read_assets,
+    register_view::read_assets, tax,
 };
 use crate::{
     db::{EntryRow, companies::Company, connection::ReadConn, holds, transactions},
@@ -57,12 +57,14 @@ fn check_movement(
         .find(|item| item.kind == MovementKind::Disposal);
     for movement in history {
         let id = movement.transaction_id;
-        check_record(
-            company,
-            "fixed_asset_movement",
-            &id.to_string(),
-            &serde_json::json!(movement),
-        )?;
+        if movement.kind != MovementKind::TaxDepreciation {
+            check_record(
+                company,
+                "fixed_asset_movement",
+                &id.to_string(),
+                &serde_json::json!(movement),
+            )?;
+        }
         let (journal, entries) = transactions::get_transaction(company, id)?;
         if journal.date != movement.date
             || journal.currency != asset.terms.currency
@@ -73,10 +75,63 @@ fn check_movement(
                 "fixed asset journal #{id} has invalid date, currency, or state"
             )));
         }
-        if movement.kind == MovementKind::Depreciation {
-            verify_charge(asset, movement, &expected, disposal, &entries)?;
-        } else {
-            verify_disposal(asset, movement, history, &entries)?;
+        match movement.kind {
+            MovementKind::Depreciation => {
+                verify_charge(asset, movement, &expected, disposal, &entries)?;
+            }
+            // Its lines are checked against the stored charge.
+            MovementKind::TaxDepreciation => {}
+            MovementKind::Disposal => verify_disposal(asset, movement, history, &entries)?,
+        }
+    }
+    Ok(())
+}
+
+/// Check one asset's tax facts and tax charges against their evidence.
+fn check_tax(
+    company: &Company<'_>,
+    asset: &Asset,
+    records: &[tax::TaxRecord],
+) -> Result<(), CliError> {
+    for (record, revision) in records.iter().zip(1_u32..) {
+        if record.revision != revision {
+            return Err(CliError::Database(format!(
+                "tax facts for fixed asset {} skip revision {revision}",
+                asset.id
+            )));
+        }
+        check_record(
+            company,
+            "fixed_asset_tax_record",
+            &record.audit_id(),
+            &serde_json::json!(record),
+        )?;
+        tax::check(&record.facts, &asset.terms).map_err(|error| {
+            CliError::Database(format!("invalid fixed asset tax facts: {error}"))
+        })?;
+    }
+    for charge in tax::charges(company, Some(&asset.id))? {
+        check_record(
+            company,
+            "fixed_asset_tax_charge",
+            &charge.transaction_id.to_string(),
+            &serde_json::json!(charge),
+        )?;
+        let (_, entries) = transactions::get_transaction(company, charge.transaction_id)?;
+        let lines = charge.lines(&asset.terms)?;
+        let matches = entries.len() == lines.len()
+            && lines.iter().all(|line| {
+                entries.iter().any(|entry| {
+                    entry.account_code == line.account_code
+                        && entry.direction == line.direction
+                        && entry.amount == line.amount
+                })
+            });
+        if records.is_empty() || !asset.terms.is_tax_basis() || !matches {
+            return Err(CliError::Database(format!(
+                "invalid fixed asset tax charge #{}",
+                charge.transaction_id
+            )));
         }
     }
     Ok(())
@@ -173,10 +228,17 @@ fn verify_disposal(
 
 pub(in crate::db) fn verify(reader: ReadConn<'_>) -> Result<(), CliError> {
     let view = reader.bookkeeping_audit();
-    for (table, entity) in [
+    let mut evidence = vec![
         ("fixed_assets", "fixed_asset"),
         ("fixed_asset_movements", "fixed_asset_movement"),
-    ] {
+    ];
+    if tax::supported(reader)? {
+        evidence.extend([
+            ("fixed_asset_tax_records", "fixed_asset_tax_record"),
+            ("fixed_asset_tax_charges", "fixed_asset_tax_charge"),
+        ]);
+    }
+    for (table, entity) in evidence {
         let counts: (i64,i64) = reader.query_row(
             &format!("SELECT (SELECT COUNT(*) FROM {table}),(SELECT COUNT(*) FROM {view} WHERE entity=?1)"),
             [entity], |row| Ok((row.get(0)?,row.get(1)?)),
@@ -190,6 +252,7 @@ pub(in crate::db) fn verify(reader: ReadConn<'_>) -> Result<(), CliError> {
     let mut statement = reader.prepare("SELECT DISTINCT company_slug FROM fixed_assets")?;
     for slug in statement.query_map([], |row| row.get(0))? {
         let company = Company::bind_retained(reader, slug?)?;
+        let records = tax::records(&company)?;
         for asset in read_assets(&company, None)? {
             check_record(
                 &company,
@@ -201,6 +264,12 @@ pub(in crate::db) fn verify(reader: ReadConn<'_>) -> Result<(), CliError> {
                 CliError::Database(format!("invalid fixed asset acquisition: {error}"))
             })?;
             check_movement(&company, &asset, &movements(&company, &asset.id)?)?;
+            let revisions: Vec<_> = records
+                .iter()
+                .filter(|record| record.asset_id == asset.id)
+                .cloned()
+                .collect();
+            check_tax(&company, &asset, &revisions)?;
         }
     }
     Ok(())
