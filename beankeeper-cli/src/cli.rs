@@ -743,6 +743,10 @@ EXAMPLES:\n  \
     #[command(subcommand)]
     ContractorTax(crate::commands::contractor_tax::ContractorTaxCommand),
 
+    /// Track S corporation shareholder and partner tax basis.
+    #[command(subcommand)]
+    OwnerBasis(crate::commands::owner_basis::OwnerBasisCommand),
+
     /// Manage invoices, bills and allocations.
     Document(crate::commands::document::DocumentArgs),
     /// Track project work, costs, profitability and billing.

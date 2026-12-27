@@ -31,6 +31,8 @@ DROP TABLE payroll_funding; DROP TABLE payroll_runs;
 DROP TRIGGER bank_feed_proposal_requires_current_revision;
 DROP TABLE bank_feed_items;
 DROP TABLE bank_feed_connections;
+DROP TABLE owner_basis_years;
+DROP TABLE owner_basis_setups;
 DROP TABLE contractor_w9_details;
 DROP TABLE contractor_tax_profiles;
 DROP TABLE contractor_reviews;

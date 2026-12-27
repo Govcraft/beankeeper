@@ -815,6 +815,7 @@ is healthy. The next close records a certificate.
 | `bk report reconciliation` | Bank balances by default; `--mode settlement --statement ID` compares AR/AP charge applications with statement net, listing short pays, overpays and linked/unmatched credits. Supports metadata filters/grouping |
 | `bk contractor-tax review/profile/worksheet/preview` | Review dated contractor payments, record a classification without a full TIN, and prepare or preview the redacted worksheet |
 | `bk contractor-tax w9/export` | Import private W-9 details or write a protected export with the signed tax-details grant |
+| `bk owner-basis setup/year/worksheet/show` | Record owners and yearly tax facts, then compute S corporation shareholder or partner basis for 2025 or 2026 |
 | `bk payroll preview/import` | Review and post or propose a finalized aggregate payroll journal |
 | `bk payroll fund/show` | Match a posted withdrawal to a payroll liability and review the outstanding amount |
 | `bk report cash-forecast` | Project cash positions by date and compare a reviewed scenario |
@@ -1249,6 +1250,13 @@ and send `currency` plus `from` and `to`, or `as_of`.
 Use `contractor-tax worksheet --year 2025` or MCP `contractor_tax_worksheet`
 for reviewed US contractor settlements. The transaction-tag summaries below
 remain available for estimate and historical review. [Contractor workflow](https://github.com/Govcraft/beankeeper/blob/main/docs/contractor-tax.md)
+
+Use `owner-basis worksheet --year 2025` or MCP `owner_basis_worksheet` for S
+corporation stock and debt basis, Schedule M-2, or partner outside basis. Record
+the owners with `owner_basis_setup` and each year's facts with
+`owner_basis_year` first. Take opening figures from the prior return, and ask
+the owner who guarantees each partnership loan instead of assuming it. Report
+the figures as final only when `complete` is true. [Owner basis workflow](https://github.com/Govcraft/beankeeper/blob/main/docs/owner-basis.md)
 
 Use `report schedule-c` with canonical, case-insensitive `sched-c:<line>` entry
 tags. Inspect all three arrays: `lines`, `unmapped`, and `untagged`. Untagged

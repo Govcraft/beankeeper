@@ -450,6 +450,7 @@
             "bank_feed_change",
             "contractor_reviewed",
             "contractor_w9_recorded",
+            "owner_basis_recorded",
             "reverse",
             "budget_set",
             "budget_delete",
@@ -553,6 +554,8 @@
             "bank_feed",
             "contractor_tax_profile",
             "contractor_review",
+            "owner_basis_setup",
+            "owner_basis_year",
             "document",
             "inventory_item",
             "stock_movement",
@@ -5955,6 +5958,629 @@
     "ledger_setup_status": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
+      "type": "object"
+    },
+    "owner_basis_setup": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "company": {
+          "pattern": "^[a-z0-9][a-z0-9-]{0,63}$",
+          "type": "string"
+        },
+        "expected_receipt": {
+          "format": "int64",
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "setup": {
+          "additionalProperties": false,
+          "properties": {
+            "accounts": {
+              "default": [],
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "account": {
+                    "type": "string"
+                  },
+                  "item": {
+                    "enum": [
+                      "ordinary_income",
+                      "business_interest",
+                      "rental_real_estate",
+                      "other_rental",
+                      "interest",
+                      "dividends",
+                      "royalties",
+                      "short_term_capital_gain",
+                      "long_term_capital_gain",
+                      "section_1231_gain",
+                      "other_income",
+                      "tax_exempt_income",
+                      "section_179",
+                      "charitable_contributions",
+                      "investment_interest",
+                      "section_59e2",
+                      "other_deductions",
+                      "foreign_taxes",
+                      "nondeductible_expenses",
+                      "tax_exempt_expenses",
+                      "book_only"
+                    ],
+                    "type": "string"
+                  },
+                  "nondeductible_percent": {
+                    "format": "uint8",
+                    "maximum": 99,
+                    "minimum": 1,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "account",
+                  "item"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "entity": {
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "accumulated_adjustments_minor": {
+                      "default": 0,
+                      "format": "int64",
+                      "type": "integer"
+                    },
+                    "earnings_and_profits_minor": {
+                      "default": 0,
+                      "format": "int64",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "kind": {
+                      "const": "s_corporation",
+                      "type": "string"
+                    },
+                    "other_adjustments_minor": {
+                      "default": 0,
+                      "format": "int64",
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "const": "partnership",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "excluded_transactions": {
+              "default": [],
+              "items": {
+                "format": "int64",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "type": "array"
+            },
+            "first_year": {
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "owners": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "contribution_accounts": {
+                    "default": [],
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "distribution_accounts": {
+                    "default": [],
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "id": {
+                    "type": "string"
+                  },
+                  "interests": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "from": {
+                          "type": "string"
+                        },
+                        "units": {
+                          "format": "uint64",
+                          "maximum": 1000000000,
+                          "minimum": 0,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "from",
+                        "units"
+                      ],
+                      "type": "object"
+                    },
+                    "minItems": 1,
+                    "type": "array"
+                  },
+                  "loans": {
+                    "default": [],
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "account": {
+                          "type": "string"
+                        },
+                        "id": {
+                          "type": "string"
+                        },
+                        "kind": {
+                          "enum": [
+                            "formal_note",
+                            "open_account"
+                          ],
+                          "type": "string"
+                        },
+                        "opening_balance_minor": {
+                          "default": 0,
+                          "format": "int64",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "opening_basis_minor": {
+                          "default": 0,
+                          "format": "int64",
+                          "minimum": 0,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "id",
+                        "kind",
+                        "account"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
+                  "losses_first_from": {
+                    "format": "uint16",
+                    "maximum": 65535,
+                    "minimum": 0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "opening_basis_minor": {
+                    "format": "int64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "opening_liabilities_minor": {
+                    "default": 0,
+                    "format": "int64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "suspended": {
+                    "default": [],
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "amount_minor": {
+                          "format": "int64",
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        "item": {
+                          "enum": [
+                            "ordinary_income",
+                            "business_interest",
+                            "rental_real_estate",
+                            "other_rental",
+                            "interest",
+                            "dividends",
+                            "royalties",
+                            "short_term_capital_gain",
+                            "long_term_capital_gain",
+                            "section_1231_gain",
+                            "other_income",
+                            "tax_exempt_income",
+                            "section_179",
+                            "charitable_contributions",
+                            "investment_interest",
+                            "section_59e2",
+                            "other_deductions",
+                            "foreign_taxes",
+                            "nondeductible_expenses",
+                            "tax_exempt_expenses",
+                            "book_only"
+                          ],
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "item",
+                        "amount_minor"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "id",
+                  "name",
+                  "interests",
+                  "opening_basis_minor"
+                ],
+                "type": "object"
+              },
+              "minItems": 1,
+              "type": "array"
+            }
+          },
+          "required": [
+            "entity",
+            "first_year",
+            "owners"
+          ],
+          "type": "object"
+        }
+      },
+      "required": [
+        "company",
+        "setup"
+      ],
+      "type": "object"
+    },
+    "owner_basis_show": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "company": {
+          "pattern": "^[a-z0-9][a-z0-9-]{0,63}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "company"
+      ],
+      "type": "object"
+    },
+    "owner_basis_worksheet": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "company": {
+          "pattern": "^[a-z0-9][a-z0-9-]{0,63}$",
+          "type": "string"
+        },
+        "year": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "company",
+        "year"
+      ],
+      "type": "object"
+    },
+    "owner_basis_year": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "company": {
+          "pattern": "^[a-z0-9][a-z0-9-]{0,63}$",
+          "type": "string"
+        },
+        "expected_receipt": {
+          "format": "int64",
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "facts": {
+          "additionalProperties": false,
+          "properties": {
+            "adjustments": {
+              "default": [],
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "amount_minor": {
+                    "format": "int64",
+                    "type": "integer"
+                  },
+                  "item": {
+                    "enum": [
+                      "ordinary_income",
+                      "business_interest",
+                      "rental_real_estate",
+                      "other_rental",
+                      "interest",
+                      "dividends",
+                      "royalties",
+                      "short_term_capital_gain",
+                      "long_term_capital_gain",
+                      "section_1231_gain",
+                      "other_income",
+                      "tax_exempt_income",
+                      "section_179",
+                      "charitable_contributions",
+                      "investment_interest",
+                      "section_59e2",
+                      "other_deductions",
+                      "foreign_taxes",
+                      "nondeductible_expenses",
+                      "tax_exempt_expenses",
+                      "book_only"
+                    ],
+                    "type": "string"
+                  },
+                  "note": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "item",
+                  "amount_minor",
+                  "note"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "allocations": {
+              "default": [],
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "item": {
+                    "enum": [
+                      "ordinary_income",
+                      "business_interest",
+                      "rental_real_estate",
+                      "other_rental",
+                      "interest",
+                      "dividends",
+                      "royalties",
+                      "short_term_capital_gain",
+                      "long_term_capital_gain",
+                      "section_1231_gain",
+                      "other_income",
+                      "tax_exempt_income",
+                      "section_179",
+                      "charitable_contributions",
+                      "investment_interest",
+                      "section_59e2",
+                      "other_deductions",
+                      "foreign_taxes",
+                      "nondeductible_expenses",
+                      "tax_exempt_expenses",
+                      "book_only"
+                    ],
+                    "type": "string"
+                  },
+                  "shares": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "amount_minor": {
+                          "format": "int64",
+                          "type": "integer"
+                        },
+                        "owner": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "owner",
+                        "amount_minor"
+                      ],
+                      "type": "object"
+                    },
+                    "minItems": 1,
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "item",
+                  "shares"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "earnings_and_profits_first": {
+              "default": false,
+              "type": "boolean"
+            },
+            "liabilities": {
+              "default": [],
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "account": {
+                    "type": "string"
+                  },
+                  "sharing": {
+                    "oneOf": [
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "bearers": {
+                            "items": {
+                              "additionalProperties": false,
+                              "properties": {
+                                "owner": {
+                                  "type": "string"
+                                },
+                                "units": {
+                                  "format": "uint64",
+                                  "maximum": 1000000000,
+                                  "minimum": 1,
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "owner",
+                                "units"
+                              ],
+                              "type": "object"
+                            },
+                            "minItems": 1,
+                            "type": "array"
+                          },
+                          "kind": {
+                            "const": "recourse",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "bearers"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "kind": {
+                            "const": "nonrecourse",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "kind"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "kind": {
+                            "const": "excluded",
+                            "type": "string"
+                          },
+                          "reason": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "reason"
+                        ],
+                        "type": "object"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "account",
+                  "sharing"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "owners": {
+              "default": [],
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "acquired_minor": {
+                    "default": 0,
+                    "format": "int64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "note": {
+                    "type": "string"
+                  },
+                  "other_decrease_minor": {
+                    "default": 0,
+                    "format": "int64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "other_increase_minor": {
+                    "default": 0,
+                    "format": "int64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "owner": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "owner",
+                  "note"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "year": {
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "year"
+          ],
+          "type": "object"
+        }
+      },
+      "required": [
+        "company",
+        "facts"
+      ],
       "type": "object"
     },
     "payroll_fund": {
