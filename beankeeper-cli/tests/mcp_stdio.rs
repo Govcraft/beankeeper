@@ -1122,7 +1122,7 @@ fn amount_filters_require_and_match_one_currency_across_cli_and_mcp() -> TestRes
         }
         let output = cli.output()?;
         assert_eq!(output.status.code(), Some(2));
-        assert_eq!(output.stdout, [] as [u8; 0]);
+        assert_eq!(output.stdout, output.stderr);
         let envelope: Value = serde_json::from_slice(&output.stderr)?;
         assert_eq!(envelope["error"]["code"], "USAGE");
 

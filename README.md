@@ -2154,6 +2154,15 @@ JSON command responses follow a uniform envelope contract for reliable programma
 }
 ```
 
+A failed command writes the error envelope to both stdout and stderr, so a
+script can read every JSON response from stdout. When both streams go to the same
+place, as with `2>&1`, the envelope is written once. `mcp serve` reports startup
+errors on stderr only, because stdout carries the MCP protocol. When
+`txn reconcile` finds orphans, stdout keeps the list with `ok: true`, the error
+goes to stderr and the exit code is 3. Most malformed
+arguments, such as an unknown flag, are rejected before a command runs: they
+print plain usage text on stderr and exit 2. Check the exit code as well as `ok`.
+
 For enveloped responses, the `meta` block is present on both success and error. The `meta.command` field uses dot notation (`company.list`, `txn.post`, `report.trial-balance`). The `meta.company` field is present when the command operates on a specific company. Error codes are: `USAGE`, `VALIDATION`, `DATABASE`, `SCHEMA_MISMATCH`, `NOT_FOUND`, `UNAUTHORIZED`, `FORBIDDEN`, `IO`, `GENERAL`.
 
 Embedded Rust hosts can use `beankeeper_cli::output::json::EnvelopeError::from(&error)`

@@ -677,9 +677,10 @@ fn issued_restore_command_points_to_full_recovery_for_a_missing_ledger() -> Test
             .args(["restore", "--input"])
             .arg(&backup)
             .assert()
-            .code(2)
-            .stdout("");
-        let error: Value = serde_json::from_slice(&refusal.get_output().stderr)?;
+            .code(2);
+        let output = refusal.get_output();
+        assert_eq!(output.stdout, output.stderr);
+        let error: Value = serde_json::from_slice(&output.stderr)?;
         assert_eq!(error["error"]["code"], "USAGE");
         assert_eq!(
             error["error"]["message"],
