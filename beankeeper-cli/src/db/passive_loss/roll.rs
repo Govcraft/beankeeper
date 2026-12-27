@@ -376,7 +376,7 @@ impl<'a> YearRoll<'a> {
             Treatment::Unreported => (
                 PassiveFindingKind::Unreported,
                 "a home rented for fewer than 15 days: neither the rent nor the rental costs are \
-                 reported",
+                 reported, but a sale of the home still is",
             ),
             _ if activity.kind.is_rental()
                 && !is_rental_activity(activity.kind, facts.customer_use) =>

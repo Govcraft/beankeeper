@@ -465,6 +465,55 @@ fn a_home_deducts_costs_only_up_to_its_rent() {
 }
 
 #[test]
+fn a_home_rented_under_15_days_reports_only_its_sale() {
+    let cabin = json!([{"id": "cabin", "name": "Cabin", "kind": "rental_real_estate"}]);
+    let amounts = [
+        amount("rents", 300_000),
+        amount("taxes", -200_000),
+        amount("depreciation", -100_000),
+        amount("property_sale", 5_000_000),
+    ];
+    let run = |rented: u16| {
+        let days = json!({"rented": rented, "personal": 100});
+        let cabin_facts = with(rental("cabin", &amounts), "dwelling_days", days);
+        let sold = with(cabin_facts, "entirely_disposed", json!(true));
+        years(setup(&cabin), [facts(2025, 5_000_000, &[sold])]).remove(0)
+    };
+    let sheet = run(14);
+    assert!(sheet.complete);
+    assert_eq!(sheet.activities[0].treatment, Treatment::Unreported);
+    assert_eq!(kinds(&sheet.notices), [PassiveFindingKind::Unreported]);
+    assert_eq!(sheet.activities[0].operations_minor, 0);
+    assert_eq!(sheet.activities[0].property_sale_minor, 5_000_000);
+    assert_eq!(sheet.totals.net_before_limits_minor, 5_000_000);
+    assert_eq!(sheet.totals.net_after_limits_minor, 5_000_000);
+    // One more rented day reports the rental as well.
+    let sheet = run(15);
+    assert_eq!(sheet.activities[0].treatment, Treatment::HomeUse);
+    assert_eq!(sheet.totals.net_after_limits_minor, 5_000_000);
+    assert_eq!(sheet.activities[0].items[0].deductible_minor, 300_000);
+}
+
+#[test]
+fn a_dwelling_cannot_be_used_for_more_days_than_the_year_has() {
+    let house = json!([{"id": "a", "name": "A", "kind": "rental_real_estate"}]);
+    let setup: PassiveSetup =
+        serde_json::from_value(setup(&house)).unwrap_or_else(|error| panic!("{error}"));
+    for (rented, personal, accepted) in [(300, 65, true), (300, 66, false), (0, 366, false)] {
+        let days = json!({"rented": rented, "personal": personal});
+        let year = facts(2025, 0, &[with(rental("a", &[]), "dwelling_days", days)]);
+        let year: PassiveYearFacts =
+            serde_json::from_value(year).unwrap_or_else(|error| panic!("{error}"));
+        let checked = year.validate(&setup);
+        assert_eq!(
+            checked.is_ok(),
+            accepted,
+            "{rented} {personal}: {checked:?}"
+        );
+    }
+}
+
+#[test]
 fn personal_days_decide_whether_a_dwelling_is_a_home() {
     let days = |rented, personal| DwellingDays {
         rented,

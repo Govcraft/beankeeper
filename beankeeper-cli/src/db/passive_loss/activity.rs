@@ -35,7 +35,8 @@ pub enum Treatment {
     RealEstateProfessional,
     /// A dwelling also used as a home, limited to its rent by section 280A.
     HomeUse,
-    /// A home rented for fewer than 15 days, which is not reported.
+    /// A home rented for fewer than 15 days. Its rent and rental costs are not
+    /// reported, but a sale is.
     Unreported,
 }
 
@@ -176,11 +177,9 @@ pub(super) fn result(
     let mut rental = Amounts::new();
     for (key, amount) in &amounts {
         let personal = personal.get(key).copied().unwrap_or_default();
-        let reported = if treatment == Treatment::Unreported {
-            0
-        } else {
-            amount - personal
-        };
+        // Section 280A(g) leaves out the rental use, not a sale of the home.
+        let left_out = treatment == Treatment::Unreported && key.0 != ActivityItem::PropertySale;
+        let reported = if left_out { 0 } else { amount - personal };
         let row = items.entry(key.0).or_default();
         row.total += amount;
         row.personal += personal;

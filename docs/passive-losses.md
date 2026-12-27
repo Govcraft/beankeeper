@@ -103,7 +103,7 @@ bk --company acme passive-loss year --input year-2025.json
   stay 7 days or less on average, or 30 days or less with significant services
   such as daily cleaning, it is a business and gets no special allowance.
 - `dwelling_days` divides shared costs. Count days rented at a fair price, not
-  days that were only available.
+  days that were only available, and count each day once.
 - In `adjustments`, positive cents raise income and negative cents are a cost or
   loss. Give the rental part only, because adjustments are not divided by days.
 - `entirely_disposed` releases suspended losses when the whole property was sold
@@ -166,7 +166,8 @@ forward, so a correction in 2025 also changes 2026. Nothing computed is stored.
   days, costs are limited to rent in the order of Publication 527, Worksheet
   5-1, and the rest carries forward. The passive loss rules do not apply that
   year. The worksheet asks for `itemized_minor` when the result depends on what
-  Schedule A would allow. A home rented for fewer than 15 days is not reported.
+  Schedule A would allow. The rent and costs of a home rented for fewer than 15
+  days are not reported, but a gain or loss on its sale is.
 - Special allowance: up to $25,000 of losses from rental real estate with active
   participation. It falls by half of modified adjusted gross income above
   $100,000 and ends at $150,000. A married person filing separately gets half of
@@ -185,7 +186,9 @@ forward, so a correction in 2025 also changes 2026. Nothing computed is stored.
 Work these out separately: at-risk limits (Form 6198), excess business losses
 (Form 461), publicly traded partnerships, installment sales of an activity,
 passive activity credits, commercial revitalization deductions, and estates and
-trusts. Whether an owner materially participates is recorded, not decided here.
+trusts. Days when the owner or family stayed at a fair price divide costs as
+rented days, but the test for use as a home does not add them to personal days.
+Whether an owner materially participates is recorded, not decided here.
 
 Owner basis limits come first for a partnership or S corporation interest. See
 [owner basis](owner-basis.md).

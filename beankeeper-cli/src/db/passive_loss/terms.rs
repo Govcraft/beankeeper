@@ -356,12 +356,12 @@ pub enum CustomerUse {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DwellingDays {
-    /// Days rented at a fair price. Days that were only available for rent do
-    /// not count.
+    /// Days rented at a fair price, even if the owner or family stayed then.
+    /// Days that were only available for rent do not count.
     #[schemars(range(max = 366))]
     pub rented: u16,
-    /// Days of personal use by the owner, family, or anyone paying less than a
-    /// fair price. Days spent mainly on repairs do not count.
+    /// Other days of personal use by the owner, family, or anyone paying less
+    /// than a fair price. Days spent mainly on repairs do not count.
     #[schemars(range(max = 366))]
     pub personal: u16,
     /// Rental part of the mortgage interest and property taxes that Schedule A
@@ -512,9 +512,11 @@ impl ActivityFacts {
             } else {
                 MAX_DAYS - 1
             };
-            if days.rented > in_year || days.personal > in_year {
+            if u32::from(days.rented) + u32::from(days.personal) > u32::from(in_year) {
                 return Err(invalid(format!(
-                    "activity {id} has more dwelling days than {year} has days"
+                    "activity {id} has {} rented and {} personal days, more than the {in_year} \
+                     days of {year}; count each day once",
+                    days.rented, days.personal
                 )));
             }
             require_amount(
