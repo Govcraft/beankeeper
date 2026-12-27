@@ -6,6 +6,7 @@
 
 pub(in crate::db) mod cents;
 pub(in crate::db) mod ledger;
+pub mod lines;
 
 use std::{collections::BTreeMap, fmt, str::FromStr};
 

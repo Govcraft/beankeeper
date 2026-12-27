@@ -34,6 +34,15 @@ pub(in crate::db) const OWNER_BASIS: FactStore = FactStore {
     action: AuditAction::OwnerBasisRecorded,
 };
 
+pub(in crate::db) const PASSIVE_LOSS: FactStore = FactStore {
+    name: "passive loss",
+    setups: "passive_loss_setups",
+    years: "passive_loss_years",
+    setup: AuditEntity::PassiveLossSetup,
+    year: AuditEntity::PassiveLossYear,
+    action: AuditAction::PassiveLossRecorded,
+};
+
 /// The document a new one replaces, if any.
 pub(super) type Replaced<'a, T> = Option<(ReceiptId, &'a T)>;
 

@@ -16,6 +16,7 @@ use crate::{
         tax_facts::{
             FactKey, FactYear,
             cents::{Cents, minor},
+            lines::{Line, Lines},
         },
     },
     error::CliError,
@@ -148,50 +149,6 @@ const fn is_zero(amount: &i64) -> bool {
     *amount == 0
 }
 
-/// One numbered line of an IRS form or worksheet.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct Line {
-    pub line: &'static str,
-    pub title: &'static str,
-    pub amount_minor: i64,
-}
-
-struct Lines(Vec<Line>);
-
-impl Lines {
-    fn add(
-        &mut self,
-        line: &'static str,
-        title: &'static str,
-        amount: Cents,
-    ) -> Result<(), CliError> {
-        self.0.push(Line {
-            line,
-            title,
-            amount_minor: minor(amount)?,
-        });
-        Ok(())
-    }
-
-    /// Add a detail line only when it holds an amount.
-    fn detail(
-        &mut self,
-        line: &'static str,
-        title: &'static str,
-        amount: Cents,
-    ) -> Result<(), CliError> {
-        if amount == 0 {
-            return Ok(());
-        }
-        // Several items can share a line, such as both kinds of capital gain.
-        if let Some(row) = self.0.iter_mut().find(|row| row.line == line) {
-            row.amount_minor = minor(Cents::from(row.amount_minor) + amount)?;
-            return Ok(());
-        }
-        self.add(line, title, amount)
-    }
-}
-
 /// Current, carried, allowed and suspended amounts of one loss class.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LossRow {
@@ -248,7 +205,7 @@ pub struct LoanSheet {
 
 impl LoanSheet {
     fn new(loan: &LoanResult) -> Result<Self, CliError> {
-        let mut lines = Lines(Vec::new());
+        let mut lines = Lines::default();
         let before = loan.opening_balance + loan.advances;
         lines.add(
             "16",
@@ -466,7 +423,7 @@ pub(super) fn shareholder(
     result: &ShareholderResult,
     dividend: Cents,
 ) -> Result<FormParts, CliError> {
-    let mut lines = Lines(Vec::new());
+    let mut lines = Lines::default();
     lines.add(
         "1",
         "Stock basis at the beginning of the year",
@@ -557,7 +514,7 @@ pub(super) fn shareholder(
 }
 
 pub(super) fn partner(result: &PartnerResult) -> Result<FormParts, CliError> {
-    let mut lines = Lines(Vec::new());
+    let mut lines = Lines::default();
     lines.add(
         "1",
         "Adjusted basis at the beginning of the year",
@@ -758,7 +715,7 @@ pub(super) fn corporate(
         )?,
     ];
     let distributed: Cents = year.distributions.iter().map(|row| row.amount).sum();
-    let mut lines = Lines(Vec::new());
+    let mut lines = Lines::default();
     lines.add("16c", "Nondeductible expenses", nondeductible)?;
     lines.add("16d", "Distributions", distributed - result.dividends)?;
     lines.add(

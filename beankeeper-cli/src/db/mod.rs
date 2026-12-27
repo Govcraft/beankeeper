@@ -25,6 +25,7 @@ pub mod investments;
 pub mod metadata;
 pub mod metadata_filter;
 pub mod owner_basis;
+pub mod passive_loss;
 pub mod periods;
 pub mod policy;
 pub mod projects;

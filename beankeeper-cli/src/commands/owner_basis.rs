@@ -1,14 +1,9 @@
 //! Owner basis setup, yearly facts and the computed worksheet.
 
-use std::{
-    fs::File,
-    io::{self, Read},
-    path::{Path, PathBuf},
-};
+use clap::Subcommand;
+use serde::Serialize;
 
-use clap::{Args, Subcommand};
-use serde::{Serialize, de::DeserializeOwned};
-
+use super::tax_facts::{self, FactInput};
 use crate::{
     cli::{Cli, require_company},
     db::{
@@ -23,28 +18,16 @@ use crate::{
     },
     error::CliError,
     operation::Operation,
-    output::json,
     request::LedgerRequest,
 };
-
-/// A JSON document to record.
-#[derive(Debug, Clone, Args)]
-pub struct BasisInput {
-    /// JSON file to record, or - for standard input.
-    #[arg(long)]
-    input: PathBuf,
-    /// Receipt of the record being replaced. Omit it for a first record.
-    #[arg(long)]
-    expected_receipt: Option<ReceiptId>,
-}
 
 /// Track the tax basis of S corporation shareholders and partners.
 #[derive(Debug, Clone, Subcommand)]
 pub enum OwnerBasisCommand {
     /// Record the owners, opening figures and account treatments.
-    Setup(BasisInput),
+    Setup(FactInput),
     /// Record one year's tax facts that the ledger does not hold.
-    Year(BasisInput),
+    Year(FactInput),
     /// Compute each owner's basis for a year from the posted ledger.
     Worksheet {
         /// Calendar tax year, 2025 or 2026.
@@ -144,16 +127,8 @@ impl OwnerBasisResponse {
     }
 
     pub(crate) fn render(&self, cli: &Cli) -> Result<(), CliError> {
-        let text = if crate::cli::resolve_format(None, cli) == crate::cli::OutputFormat::Json {
-            let meta = cli.meta(self.operation, Some(self.company.as_str()));
-            json::envelope_ok(meta, &self.outcome)?
-        } else {
-            serde_json::to_string_pretty(&self.outcome).map_err(|error| {
-                CliError::General(format!("cannot render owner basis result: {error}"))
-            })?
-        };
-        println!("{text}");
-        Ok(())
+        let meta = cli.meta(self.operation, Some(self.company.as_str()));
+        tax_facts::print(cli, meta, &self.outcome)
     }
 }
 
@@ -164,10 +139,10 @@ pub(crate) fn ledger_request(
     let company = require_company(cli)?.clone();
     let action = match command {
         OwnerBasisCommand::Setup(args) => {
-            OwnerBasisAction::Setup(Box::new(read(&args.input)?), args.expected_receipt)
+            OwnerBasisAction::Setup(Box::new(args.read("owner basis")?), args.expected_receipt)
         }
         OwnerBasisCommand::Year(args) => {
-            OwnerBasisAction::Year(Box::new(read(&args.input)?), args.expected_receipt)
+            OwnerBasisAction::Year(Box::new(args.read("owner basis")?), args.expected_receipt)
         }
         OwnerBasisCommand::Worksheet { year } => OwnerBasisAction::Worksheet(*year),
         OwnerBasisCommand::Show => OwnerBasisAction::Show,
@@ -175,26 +150,4 @@ pub(crate) fn ledger_request(
     Ok(LedgerRequest::OwnerBasis(OwnerBasisRequest::new(
         company, action,
     )))
-}
-
-fn read<T: DeserializeOwned>(path: &Path) -> Result<T, CliError> {
-    const MAX_BYTES: u64 = 1024 * 1024;
-    let mut text = String::new();
-    let length = if path == Path::new("-") {
-        io::stdin()
-            .lock()
-            .take(MAX_BYTES + 1)
-            .read_to_string(&mut text)?
-    } else {
-        File::open(path)?
-            .take(MAX_BYTES + 1)
-            .read_to_string(&mut text)?
-    };
-    if length as u64 > MAX_BYTES {
-        return Err(CliError::Validation(
-            "owner basis input is larger than 1 MiB".into(),
-        ));
-    }
-    serde_json::from_str(&text)
-        .map_err(|error| CliError::Validation(format!("invalid owner basis input: {error}")))
 }

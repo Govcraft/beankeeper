@@ -82,6 +82,7 @@ pub(crate) mod identity_write;
 pub(crate) mod inventory;
 pub(super) mod investment;
 pub(crate) mod owner_basis;
+pub(crate) mod passive_loss;
 pub mod payment_collection;
 pub mod payroll;
 pub(crate) mod period_certificate;
@@ -217,6 +218,8 @@ audit_labels! {
         ContractorReview => "contractor_review",
         OwnerBasisSetup => "owner_basis_setup",
         OwnerBasisYear => "owner_basis_year",
+        PassiveLossSetup => "passive_loss_setup",
+        PassiveLossYear => "passive_loss_year",
         Document => "document",
         InventoryItem => "inventory_item",
         StockMovement => "stock_movement",
@@ -286,6 +289,8 @@ impl AuditEntity {
             | Self::ContractorReview
             | Self::OwnerBasisSetup
             | Self::OwnerBasisYear
+            | Self::PassiveLossSetup
+            | Self::PassiveLossYear
             | Self::Document
             | Self::InventoryItem
             | Self::StockMovement
@@ -355,6 +360,7 @@ audit_labels! {
         ContractorReviewed => "contractor_reviewed",
         ContractorW9Recorded => "contractor_w9_recorded",
         OwnerBasisRecorded => "owner_basis_recorded",
+        PassiveLossRecorded => "passive_loss_recorded",
         Reverse => "reverse",
         BudgetSet => "budget_set" | "budget-set",
         BudgetDelete => "budget_delete" | "budget-delete",
