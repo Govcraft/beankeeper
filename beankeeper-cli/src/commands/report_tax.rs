@@ -1,5 +1,6 @@
 //! Tax-oriented book summaries built from existing entry tags and metadata.
 
+mod nonvendor;
 mod schedule;
 mod vendors;
 
@@ -15,6 +16,7 @@ use crate::cli::OutputFormat;
 use crate::db::{
     companies::Company,
     connection::{Db, ReadConn},
+    ids::TransactionId,
 };
 use crate::error::CliError;
 use crate::output::json::serialize_display;
@@ -107,7 +109,7 @@ impl std::fmt::Display for VendorMinimum {
 }
 
 pub(super) struct TaxEntry {
-    pub(super) transaction_id: i64,
+    pub(super) transaction_id: TransactionId,
     pub(super) metadata: Option<String>,
     pub(super) account_code: String,
     pub(super) account_name: String,
@@ -211,7 +213,9 @@ pub(super) fn build_vendors_on(
     threshold: VendorThreshold,
 ) -> Result<TaxReport<VendorSummary>, CliError> {
     let currency = threshold.money().currency();
-    let entries = load_entries(reader, company.slug().as_str(), period, currency)?;
+    let mut entries = load_entries(reader, company.slug().as_str(), period, currency)?;
+    let excluded = nonvendor::postings(reader, company, period, currency)?;
+    entries.retain(|entry| !excluded.contains(&entry.transaction_id));
     Ok(TaxReport {
         period,
         currency,

@@ -108,6 +108,87 @@ impl Books {
         args.extend_from_slice(extra);
         self.data(&args)
     }
+
+    fn with_clearing() -> Result<Self, Box<dyn Error>> {
+        let books = Self::new()?;
+        books.ok(&["--company", "llc", "account", "classify", "1000", "cash"])?;
+        books.ok(&[
+            "--company",
+            "llc",
+            "account",
+            "create",
+            "1050",
+            "Transfers clearing",
+            "--type",
+            "asset",
+        ])?;
+        Ok(books)
+    }
+
+    fn vendor(&self, name: &str) -> Result<String, Box<dyn Error>> {
+        let created = self.data(&[
+            "--company",
+            "llc",
+            "counterparty",
+            "create",
+            "--name",
+            name,
+            "--role",
+            "vendor",
+        ])?;
+        Ok(created["party"]["id"].as_str().ok_or("party")?.to_owned())
+    }
+
+    fn review(
+        &self,
+        posting: &Value,
+        party: &str,
+        cents: i64,
+        service_use: &str,
+    ) -> Result<Value, Box<dyn Error>> {
+        let review = serde_json::json!({
+            "posting_id": posting,
+            "party": party,
+            "amount_minor": cents,
+            "source": {"kind": "direct_payment", "account": "1000"},
+            "method": "direct",
+            "service_use": service_use,
+            "backup_withholding": false,
+            "reason": "source_reviewed"
+        });
+        self.data(&[
+            "--company",
+            "llc",
+            "contractor-tax",
+            "review",
+            "--payment",
+            &review.to_string(),
+        ])
+    }
+
+    fn report_1099(&self, year: &str) -> Result<Value, Box<dyn Error>> {
+        self.data(&[
+            "--company",
+            "llc",
+            "report",
+            "1099",
+            "--from",
+            &format!("{year}-01-01"),
+            "--to",
+            &format!("{year}-12-31"),
+            "--threshold",
+            "0",
+        ])
+    }
+
+    fn vendors(&self, year: &str) -> Result<Vec<String>, Box<dyn Error>> {
+        Ok(self.report_1099(year)?["vendors"]
+            .as_array()
+            .ok_or("vendors")?
+            .iter()
+            .filter_map(|row| row["payee"].as_str().map(str::to_owned))
+            .collect())
+    }
 }
 
 fn tax_debit(summary: &Value, category: &str) -> Result<i64, Box<dyn Error>> {
@@ -373,7 +454,7 @@ fn report_1099_leaves_out_money_from_customers() -> TestResult {
 }
 
 #[test]
-fn contractor_tax_accepts_missing_w9_profiles_rent_and_clear_cash_errors() -> TestResult {
+fn contractor_tax_accepts_masked_w9_profiles_and_rent() -> TestResult {
     let books = Books::new()?;
     books.ok(&["--company", "llc", "account", "classify", "1000", "cash"])?;
     let party = books.data(&[
@@ -437,15 +518,183 @@ fn contractor_tax_accepts_missing_w9_profiles_rent_and_clear_cash_errors() -> Te
         .iter()
         .find(|row| row["party"] == party)
         .ok_or("party total")?;
-    assert_eq!(row["missing_w9"], true);
+    assert_eq!(row["missing_w9"], false);
     assert_eq!(row["meets_misc_threshold"], true);
     assert!(
         worksheet["evidence"]
             .as_array()
             .ok_or("evidence")?
             .iter()
-            .any(|row| row["reason"] == "missing_w9")
+            .any(|row| row["reason"] == "eligible_rent")
     );
+    Ok(())
+}
+
+#[test]
+fn contractor_tax_reports_vendors_with_unknown_classification() -> TestResult {
+    let books = Books::new()?;
+    books.ok(&["--company", "llc", "account", "classify", "1000", "cash"])?;
+    let party = books.vendor("Trenching LLC")?;
+    books.data(&[
+        "--company",
+        "llc",
+        "contractor-tax",
+        "profile",
+        &party,
+        "--classification",
+        "unknown",
+        "--w9-status",
+        "missing",
+    ])?;
+    let paid = books.post("Trenching", "2026-06-01", "5000:2840", "1000:2840", &[])?;
+    books.review(&paid["id"], &party, 284_000, "contractor_services")?;
+    let worksheet = books.data(&[
+        "--company",
+        "llc",
+        "contractor-tax",
+        "worksheet",
+        "--year",
+        "2026",
+    ])?;
+    assert_eq!(worksheet["totals"]["included_minor"], 284_000);
+    assert_eq!(worksheet["totals"]["unresolved_minor"], 0);
+    assert_eq!(worksheet["parties"][0]["meets_threshold"], true);
+    assert_eq!(worksheet["parties"][0]["missing_w9"], true);
+    assert_eq!(worksheet["evidence"][0]["reason"], "unknown_classification");
+    Ok(())
+}
+
+#[test]
+fn report_1099_leaves_out_card_payments_through_clearing() -> TestResult {
+    let books = Books::with_clearing()?;
+    // The year's last autopay reaches the card in the next year.
+    for (withdrawn, received, amount) in [
+        ("2025-03-18", "2025-03-20", "1250.75"),
+        ("2025-12-31", "2026-01-02", "980"),
+    ] {
+        books.post(
+            "VISA AUTOPAY",
+            withdrawn,
+            &format!("1050:{amount}"),
+            &format!("1000:{amount}"),
+            &["--meta", "payee=VISA AUTOPAY"],
+        )?;
+        books.post(
+            "PAYMENT - THANK YOU",
+            received,
+            &format!("2100:{amount}"),
+            &format!("1050:{amount}"),
+            &["--meta", "payee=PAYMENT - THANK YOU"],
+        )?;
+    }
+    // One card payment explains one withdrawal of the same amount.
+    books.post(
+        "Uncategorized check",
+        "2025-03-19",
+        "1050:1250.75",
+        "1000:1250.75",
+        &["--meta", "payee=Corner Welding"],
+    )?;
+    assert_eq!(books.vendors("2025")?, ["Corner Welding"]);
+    assert_eq!(books.vendors("2026")?, Vec::<String>::new());
+    Ok(())
+}
+
+#[test]
+fn report_1099_keeps_named_vendors_paid_through_clearing() -> TestResult {
+    let books = Books::with_clearing()?;
+    let vendor = ["--meta", "payee=Casey Builder", "--meta", "vendor_id=casey"];
+    books.post("Casey", "2025-03-18", "1050:700", "1000:700", &vendor)?;
+    books.post("Bill paid", "2025-03-18", "2100:700", "1050:700", &[])?;
+    assert_eq!(books.vendors("2025")?, ["Casey Builder"]);
+    Ok(())
+}
+
+#[test]
+fn report_1099_honors_transfer_links_and_reviews() -> TestResult {
+    let books = Books::with_clearing()?;
+    let out = books.post(
+        "To savings",
+        "2025-02-03",
+        "1050:5000",
+        "1000:5000",
+        &["--meta", "payee=ONLINE TRANSFER"],
+    )?;
+    let back = books.post("Savings", "2025-02-20", "1210:5000", "1050:5000", &[])?;
+    let landlord = books.vendor("Yard Properties LLC")?;
+    let deposit = books.post("Deposit", "2025-01-05", "1200:3400", "1000:3400", &[])?;
+    let rent = books.post("Rent", "2025-01-06", "5000:1700", "1000:1700", &[])?;
+    for posting in [&deposit, &rent] {
+        books.data(&[
+            "--company",
+            "llc",
+            "counterparty",
+            "associate",
+            &landlord,
+            &posting["id"].to_string(),
+        ])?;
+    }
+    assert_eq!(
+        books.vendors("2025")?,
+        ["ONLINE TRANSFER", "Yard Properties LLC"]
+    );
+
+    books.data(&[
+        "--company",
+        "llc",
+        "txn",
+        "link",
+        &out["id"].to_string(),
+        &back["id"].to_string(),
+        "--kind",
+        "transfer",
+    ])?;
+    books.review(&deposit["id"], &landlord, 340_000, "outside_box_one")?;
+    books.review(&rent["id"], &landlord, 170_000, "rent")?;
+    let report = books.report_1099("2025")?;
+    let vendors = report["vendors"].as_array().ok_or("vendors")?;
+    assert_eq!(vendors.len(), 1);
+    assert_eq!(vendors[0]["payee"], "Yard Properties LLC");
+    assert_eq!(vendors[0]["total"], 170_000);
+    Ok(())
+}
+
+#[test]
+fn report_1099_leaves_out_payments_to_a_reconciled_card() -> TestResult {
+    let books = Books::with_clearing()?;
+    books.post(
+        "VISA PAYMENT",
+        "2025-03-18",
+        "2100:300",
+        "1000:300",
+        &["--reference", "VISA-03", "--meta", "payee=VISA PAYMENT"],
+    )?;
+    assert_eq!(books.vendors("2025")?, ["VISA PAYMENT"]);
+    books.data(&[
+        "--company",
+        "llc",
+        "txn",
+        "clear",
+        "--reference",
+        "VISA-03",
+        "--account",
+        "2100",
+        "--date",
+        "2025-03-18",
+    ])?;
+    books.data(&[
+        "--company",
+        "llc",
+        "reconcile",
+        "statement",
+        "--account",
+        "2100",
+        "--period-end",
+        "2025-03-31",
+        "--statement-ending-balance",
+        "-300",
+    ])?;
+    assert_eq!(books.vendors("2025")?, Vec::<String>::new());
     Ok(())
 }
 

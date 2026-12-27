@@ -12,13 +12,15 @@ releases use `beankeeper-cli-vX.Y.Z`; library releases have independent versions
 - `bk fixed-asset register --tax-basis` keeps an asset on the tax basis: the ledger carries its tax depreciation instead of a book life, and `dispose` posts the final year's amount.
 - `bk owner-basis setup`, `year`, `worksheet` and `show`, with MCP tools `owner_basis_setup`, `owner_basis_year`, `owner_basis_worksheet` and `owner_basis_show`, track the tax basis of S corporation shareholders and partners for 2025 and 2026. Shareholders get Form 7203 stock and loan basis, an S corporation gets Schedule M-2 with the dividend part of its distributions, and partners get outside basis with their share of partnership liabilities. Suspended losses carry forward by item. See [owner basis](docs/owner-basis.md).
 - `bk verify` checks owner basis records against the audit history as `owner_basis`.
-- `bk contractor-tax profile` and MCP `contractor_tax_profile` record a vendor classification with `missing` or `masked` W-9 status without storing a full taxpayer ID. The worksheet can classify those vendors and flags `missing_w9`.
+- `bk contractor-tax profile` and MCP `contractor_tax_profile` record a vendor classification with `missing` or `masked` W-9 status without storing a full taxpayer ID. The worksheet can classify those vendors. It sets `missing_w9` when no W-9 is on file; a `masked` W-9 counts as on file.
 - Contractor-tax reviews accept `service_use: rent` and the worksheet totals Form 1099-MISC Box 1 rent separately from 1099-NEC. Rent paid to a corporation is excluded.
 
 ### Fixed
 
 - `txn recategorize --to-account` applies the destination account's default tax category when `--tax-category` is omitted, matching `--split`. `report tax-summary` then includes those recategorized amounts.
 - `report 1099` counts reportable vendor outflows only: customer receipts and credit-card or processor-settled lines are excluded. A transaction on an account classified as cash counts only when more cash left than arrived, and a linked party whose only role is customer is not used as the vendor. Grouping prefers `vendor_id`, then a linked counterparty, then a whitespace-normalized payee. The default threshold is $600 through 2025 and $2,000 from 2026.
+- `report 1099` leaves out the company's own transfers: card payments that pass through a clearing account, payments into a card or loan account with a bank feed or reconciled statement, and transactions linked as a `transfer`. It also leaves out payments reviewed in `contractor-tax` as outside the 1099 boxes, such as a refundable deposit, or as settled by card or processor.
+- The contractor-tax worksheet counts payments to a vendor classified as `unknown` toward the reportable totals, because nothing shows that the vendor is exempt. They were left unresolved before. The evidence reason is still `unknown_classification`, and `other` still goes to the preparer.
 - Contractor-tax review names the cash-classification step when a direct payment leaves an unclassified bank account.
 - `fixed-asset register` accepts an acquisition whose cost debit was established by `txn recategorize`, following the live correction, and explains genuine rejections.
 - `bk loan schedule` never opens, creates, or migrates a ledger, and a closed stdout pipe exits cleanly.

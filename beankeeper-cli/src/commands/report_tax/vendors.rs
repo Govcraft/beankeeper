@@ -8,6 +8,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::{TaxEntry, TaxReport, add, csv_error, finish_csv};
+use crate::db::ids::TransactionId;
 use crate::error::CliError;
 use crate::output::amounts::MoneyField;
 
@@ -114,7 +115,7 @@ pub(super) fn build(
     threshold: VendorThreshold,
 ) -> Result<VendorSummary, CliError> {
     let mut vendors = BTreeMap::new();
-    let mut grouped = BTreeMap::<i64, Vec<&TaxEntry>>::new();
+    let mut grouped = BTreeMap::<TransactionId, Vec<&TaxEntry>>::new();
     for entry in entries {
         grouped.entry(entry.transaction_id).or_default().push(entry);
     }

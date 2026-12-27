@@ -1249,7 +1249,10 @@ and send `currency` plus `from` and `to`, or `as_of`.
 
 Use `contractor-tax worksheet --year 2025` or MCP `contractor_tax_worksheet`
 for reviewed US contractor settlements. The transaction-tag summaries below
-remain available for estimate and historical review. [Contractor workflow](https://github.com/Govcraft/beankeeper/blob/main/docs/contractor-tax.md)
+remain available for estimate and historical review. Record W-9 status `masked`
+when a W-9 is on file without its full taxpayer ID, and classification `unknown`
+when nothing shows the vendor is exempt; `unknown` vendors count as reportable.
+[Contractor workflow](https://github.com/Govcraft/beankeeper/blob/main/docs/contractor-tax.md)
 
 Use `owner-basis worksheet --year 2025` or MCP `owner_basis_worksheet` for S
 corporation stock and debt basis, Schedule M-2, or partner outside basis. Record
@@ -1263,7 +1266,9 @@ tags. Inspect all three arrays: `lines`, `unmapped`, and `untagged`. Untagged
 income/expense activity stays visible. Use `report 1099` with transaction
 `--meta 'payee=Name'`, optional string `tin` and `payee_address`; total is the
 transaction's full debit amount, with split transactions counted once. Conflicting
-nonempty details per payee fail validation. The default `--threshold 600` is in
+nonempty details per payee fail validation. Link the two sides of an own-account
+transfer with `txn link --kind transfer`, and review a refundable deposit in
+`contractor-tax` as `outside_box_one`, to leave them out. The default `--threshold 600` is in
 major currency units; `--threshold 0` lists everyone. Dates and currency follow
 `tax-summary`. Use `--json`, `--format csv`, or `--output-format csv`.
 MCP `report` accepts kinds `schedule-c` and `1099` with optional `from`, `to`,
