@@ -5,10 +5,15 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 
 use crate::{
-    db::owner_basis::{
-        proration::{Cents, minor},
-        sheet::{BasisWorksheet, ItemAmount, Line, Lines},
-        terms::{BasisItem, BasisOwner, GuaranteedPaymentKind},
+    db::{
+        owner_basis::{
+            sheet::{BasisWorksheet, ItemAmount},
+            terms::{BasisItem, BasisOwner, GuaranteedPaymentKind},
+        },
+        tax_facts::{
+            cents::{Cents, minor},
+            lines::{Line, Lines},
+        },
     },
     error::CliError,
 };

@@ -18,15 +18,19 @@ mod terms;
 
 use std::collections::BTreeMap;
 
-use beankeeper::types::{AccountCode, AccountType};
-use rusqlite::{OptionalExtension, params};
-use serde::{Serialize, de::DeserializeOwned};
+use beankeeper::types::AccountType;
+use serde::Serialize;
 
 pub use form_1065::*;
 pub use sheet::*;
 pub use terms::*;
 
-use super::{companies::Company, ids::ReceiptId};
+use super::{
+    audit::tax_facts::OWNER_BASIS,
+    companies::Company,
+    ids::ReceiptId,
+    tax_facts::{Chart, FactYear, invalid, require_posted},
+};
 use crate::error::CliError;
 use roll::{BasisState, YearRoll};
 
@@ -51,48 +55,19 @@ pub struct BasisRecords {
     pub years: Vec<YearRecord>,
 }
 
-fn decode<T: DeserializeOwned>(payload: &str) -> Result<T, CliError> {
-    serde_json::from_str(payload)
-        .map_err(|_| CliError::Database("invalid stored owner basis data".into()))
-}
-
 /// Read the setup and every year's facts.
 ///
 /// # Errors
 /// Returns database errors, including for undecodable records.
 pub fn records(company: &Company<'_>) -> Result<BasisRecords, CliError> {
-    let setup = company
-        .read()
-        .query_row(
-            "SELECT receipt,payload FROM owner_basis_setups WHERE company_slug=?1",
-            [company.slug()],
-            |row| Ok((row.get(0)?, row.get::<_, String>(1)?)),
-        )
-        .optional()?;
-    let mut query = company.read().prepare(
-        "SELECT receipt,payload FROM owner_basis_years WHERE company_slug=?1 ORDER BY year",
-    )?;
-    let years = query.query_map([company.slug()], |row| {
-        Ok((row.get(0)?, row.get::<_, String>(1)?))
-    })?;
+    let setup = OWNER_BASIS.setup(company)?;
     Ok(BasisRecords {
-        setup: setup
-            .map(|(receipt, payload)| {
-                Ok::<_, CliError>(SetupRecord {
-                    receipt,
-                    setup: decode(&payload)?,
-                })
-            })
-            .transpose()?,
-        years: years
-            .map(|row| {
-                let (receipt, payload) = row?;
-                Ok(YearRecord {
-                    receipt,
-                    facts: decode(&payload)?,
-                })
-            })
-            .collect::<Result<_, CliError>>()?,
+        setup: setup.map(|(receipt, setup)| SetupRecord { receipt, setup }),
+        years: OWNER_BASIS
+            .years(company)?
+            .into_iter()
+            .map(|(receipt, facts)| YearRecord { receipt, facts })
+            .collect(),
     })
 }
 
@@ -100,7 +75,7 @@ pub fn records(company: &Company<'_>) -> Result<BasisRecords, CliError> {
 ///
 /// # Errors
 /// Returns a validation error without a setup for the year, or database errors.
-pub fn worksheet(company: &Company<'_>, year: BasisYear) -> Result<BasisWorksheet, CliError> {
+pub fn worksheet(company: &Company<'_>, year: FactYear) -> Result<BasisWorksheet, CliError> {
     let books = TaxBooks::read(company)?;
     let mut worksheets = books.worksheets(company, year)?;
     let unresolved: Vec<Finding> = worksheets
@@ -118,7 +93,7 @@ pub fn worksheet(company: &Company<'_>, year: BasisYear) -> Result<BasisWorkshee
 /// The recorded setup with each year's facts.
 struct TaxBooks {
     setup: BasisSetup,
-    facts: BTreeMap<BasisYear, BasisYearFacts>,
+    facts: BTreeMap<FactYear, BasisYearFacts>,
 }
 
 impl TaxBooks {
@@ -139,7 +114,7 @@ impl TaxBooks {
     fn worksheets(
         &self,
         company: &Company<'_>,
-        year: BasisYear,
+        year: FactYear,
     ) -> Result<Vec<BasisWorksheet>, CliError> {
         let first = self.setup.first_year;
         if year < first {
@@ -176,7 +151,7 @@ pub(in crate::db) fn validate_setup(
     years: &[YearRecord],
 ) -> Result<(), CliError> {
     setup.validate()?;
-    let accounts = Accounts::read(company)?;
+    let accounts = Chart::read(company)?;
     for owner in &setup.owners {
         for account in owner
             .contribution_accounts
@@ -204,18 +179,7 @@ pub(in crate::db) fn validate_setup(
         };
         accounts.require(&row.account, allowed)?;
     }
-    for id in &setup.excluded_transactions {
-        let posted: bool = company.read().query_row(
-            "SELECT EXISTS(SELECT 1 FROM posted_transactions WHERE company_slug=?1 AND id=?2)",
-            params![company.slug(), id],
-            |row| row.get(0),
-        )?;
-        if !posted {
-            return Err(invalid(format!(
-                "excluded transaction {id} is not a posted transaction of this company"
-            )));
-        }
-    }
+    require_posted(company, &setup.excluded_transactions)?;
     for record in years {
         validate_year(setup, &record.facts, &accounts)?;
     }
@@ -227,45 +191,17 @@ pub(in crate::db) fn validate_facts(
     setup: &BasisSetup,
     facts: &BasisYearFacts,
 ) -> Result<(), CliError> {
-    validate_year(setup, facts, &Accounts::read(company)?)
+    validate_year(setup, facts, &Chart::read(company)?)
 }
 
 fn validate_year(
     setup: &BasisSetup,
     facts: &BasisYearFacts,
-    accounts: &Accounts,
+    accounts: &Chart,
 ) -> Result<(), CliError> {
     facts.validate(setup)?;
     for row in &facts.liabilities {
         accounts.require(&row.account, &[AccountType::Liability])?;
     }
     Ok(())
-}
-
-struct Accounts(BTreeMap<AccountCode, AccountType>);
-
-impl Accounts {
-    fn read(company: &Company<'_>) -> Result<Self, CliError> {
-        let mut query = company
-            .read()
-            .prepare("SELECT code,type FROM accounts WHERE company_slug=?1")?;
-        let rows = query.query_map([company.slug()], |row| Ok((row.get(0)?, row.get(1)?)))?;
-        Ok(Self(rows.collect::<rusqlite::Result<_>>()?))
-    }
-
-    fn require(&self, account: &AccountCode, allowed: &[AccountType]) -> Result<(), CliError> {
-        let kind = self
-            .0
-            .get(account)
-            .ok_or_else(|| invalid(format!("account {account} does not exist")))?;
-        if allowed.contains(kind) {
-            return Ok(());
-        }
-        let allowed: Vec<&str> = allowed.iter().map(|kind| kind.code()).collect();
-        Err(invalid(format!(
-            "account {account} is a {} account; this use needs {}",
-            kind.code(),
-            allowed.join(" or ")
-        )))
-    }
 }

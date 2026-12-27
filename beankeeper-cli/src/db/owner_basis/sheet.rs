@@ -7,11 +7,20 @@ use serde::Serialize;
 use super::{
     corporate::{CorporateResult, CorporateYear},
     partner::PartnerResult,
-    proration::{Cents, minor},
     shareholder::{LoanResult, LossResult, ShareholderResult},
-    terms::{BasisItem, BasisKey, BasisYear, LoanKind},
+    terms::{BasisItem, LoanKind},
 };
-use crate::{db::ids::TransactionId, error::CliError};
+use crate::{
+    db::{
+        ids::TransactionId,
+        tax_facts::{
+            FactKey, FactYear,
+            cents::{Cents, minor},
+            lines::{Line, Lines},
+        },
+    },
+    error::CliError,
+};
 
 /// What a finding is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -65,20 +74,20 @@ pub enum FindingKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Finding {
     pub kind: FindingKind,
-    pub year: BasisYear,
+    pub year: FactYear,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub owner: Option<BasisKey>,
+    pub owner: Option<FactKey>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account: Option<AccountCode>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub loan: Option<BasisKey>,
+    pub loan: Option<FactKey>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub amount_minor: Option<i64>,
     pub detail: String,
 }
 
 impl Finding {
-    pub(super) fn new(kind: FindingKind, year: BasisYear, detail: impl Into<String>) -> Self {
+    pub(super) fn new(kind: FindingKind, year: FactYear, detail: impl Into<String>) -> Self {
         Self {
             kind,
             year,
@@ -90,7 +99,7 @@ impl Finding {
         }
     }
 
-    pub(super) fn owner(mut self, owner: &BasisKey) -> Self {
+    pub(super) fn owner(mut self, owner: &FactKey) -> Self {
         self.owner = Some(owner.clone());
         self
     }
@@ -100,7 +109,7 @@ impl Finding {
         self
     }
 
-    pub(super) fn loan(mut self, loan: &BasisKey) -> Self {
+    pub(super) fn loan(mut self, loan: &FactKey) -> Self {
         self.loan = Some(loan.clone());
         self
     }
@@ -150,51 +159,6 @@ const fn is_zero(amount: &i64) -> bool {
     *amount == 0
 }
 
-/// One numbered line of an IRS form or worksheet.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct Line {
-    pub line: &'static str,
-    pub title: &'static str,
-    pub amount_minor: i64,
-}
-
-#[derive(Default)]
-pub(super) struct Lines(pub(super) Vec<Line>);
-
-impl Lines {
-    pub(super) fn add(
-        &mut self,
-        line: &'static str,
-        title: &'static str,
-        amount: Cents,
-    ) -> Result<(), CliError> {
-        self.0.push(Line {
-            line,
-            title,
-            amount_minor: minor(amount)?,
-        });
-        Ok(())
-    }
-
-    /// Add a detail line only when it holds an amount.
-    pub(super) fn detail(
-        &mut self,
-        line: &'static str,
-        title: &'static str,
-        amount: Cents,
-    ) -> Result<(), CliError> {
-        if amount == 0 {
-            return Ok(());
-        }
-        // Several items can share a line, such as both kinds of capital gain.
-        if let Some(row) = self.0.iter_mut().find(|row| row.line == line) {
-            row.amount_minor = minor(Cents::from(row.amount_minor) + amount)?;
-            return Ok(());
-        }
-        self.add(line, title, amount)
-    }
-}
-
 /// Current, carried, allowed and suspended amounts of one loss class.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LossRow {
@@ -236,7 +200,7 @@ pub enum GainCharacter {
 /// Form 7203 Part II for one loan.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LoanSheet {
-    pub loan: BasisKey,
+    pub loan: FactKey,
     pub kind: LoanKind,
     /// True for open account debt that ended an earlier year above 25,000
     /// dollars.
@@ -251,7 +215,7 @@ pub struct LoanSheet {
 
 impl LoanSheet {
     fn new(loan: &LoanResult) -> Result<Self, CliError> {
-        let mut lines = Lines(Vec::new());
+        let mut lines = Lines::default();
         let before = loan.opening_balance + loan.advances;
         lines.add(
             "16",
@@ -363,7 +327,7 @@ pub enum OwnerResult {
 /// One owner's complete basis computation for the year.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct OwnerSheet {
-    pub owner: BasisKey,
+    pub owner: FactKey,
     pub name: String,
     /// Day-weighted share of the year's units, in percent.
     pub ownership_percent: String,
@@ -469,7 +433,7 @@ pub(super) fn shareholder(
     result: &ShareholderResult,
     dividend: Cents,
 ) -> Result<FormParts, CliError> {
-    let mut lines = Lines(Vec::new());
+    let mut lines = Lines::default();
     lines.add(
         "1",
         "Stock basis at the beginning of the year",
@@ -560,7 +524,7 @@ pub(super) fn shareholder(
 }
 
 pub(super) fn partner(result: &PartnerResult) -> Result<FormParts, CliError> {
-    let mut lines = Lines(Vec::new());
+    let mut lines = Lines::default();
     lines.add(
         "1",
         "Adjusted basis at the beginning of the year",
@@ -761,7 +725,7 @@ pub(super) fn corporate(
         )?,
     ];
     let distributed: Cents = year.distributions.iter().map(|row| row.amount).sum();
-    let mut lines = Lines(Vec::new());
+    let mut lines = Lines::default();
     lines.add("16c", "Nondeductible expenses", nondeductible)?;
     lines.add("16d", "Distributions", distributed - result.dividends)?;
     lines.add(
@@ -796,7 +760,7 @@ pub struct LiabilityUse {
 /// Owner basis of one company for one calendar tax year.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BasisWorksheet {
-    pub year: BasisYear,
+    pub year: FactYear,
     pub entity: EntityKind,
     pub currency: &'static str,
     /// False while `unresolved` has entries. The figures are then provisional.

@@ -17,7 +17,7 @@ use crate::db::{
     BudgetCoverage, BudgetMonths,
     companies::CompanySlug,
     metadata_filter::{self, MetadataFilter},
-    owner_basis::BasisYear,
+    tax_facts::FactYear,
 };
 use crate::error::CliError;
 use crate::operation::Operation;
@@ -232,7 +232,7 @@ pub(crate) enum ReportQuery {
         dates: DateRange,
         currency: Option<Currency>,
     },
-    Form1065(BasisYear),
+    Form1065(FactYear),
     Vendor1099 {
         dates: DateRange,
         currency: Option<Currency>,

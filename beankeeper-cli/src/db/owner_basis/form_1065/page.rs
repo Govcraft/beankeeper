@@ -7,10 +7,15 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    db::owner_basis::{
-        proration::{Cents, minor},
-        sheet::{BasisWorksheet, Finding, FindingKind, Line, Lines},
-        terms::{BasisItem, BasisSetup, BasisYearFacts},
+    db::{
+        owner_basis::{
+            sheet::{BasisWorksheet, Finding, FindingKind},
+            terms::{BasisItem, BasisSetup, BasisYearFacts},
+        },
+        tax_facts::{
+            cents::{Cents, minor},
+            lines::{Line, Lines},
+        },
     },
     error::CliError,
 };

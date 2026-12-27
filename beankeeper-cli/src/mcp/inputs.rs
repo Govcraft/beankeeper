@@ -1582,7 +1582,7 @@ pub(crate) struct TaxPeriodInput {
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Form1065Input {
-    pub year: crate::db::owner_basis::BasisYear,
+    pub year: crate::db::tax_facts::FactYear,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -2558,12 +2558,47 @@ pub(crate) struct OwnerBasisYearInput {
 #[serde(deny_unknown_fields)]
 pub(crate) struct OwnerBasisWorksheetInput {
     pub company: Company,
-    pub year: crate::db::owner_basis::BasisYear,
+    pub year: crate::db::tax_facts::FactYear,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct OwnerBasisShowInput {
+    pub company: Company,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PassiveLossSetupInput {
+    pub company: Company,
+    /// Activities with their accounts and suspended losses: an object with `first_year`, `activities` and optional `outside_accounts` and `excluded_transactions`. It replaces the recorded setup as a whole.
+    #[serde(deserialize_with = "deserialize_structured")]
+    pub setup: Box<crate::db::passive_loss::PassiveSetup>,
+    /// Receipt ID of the recorded setup, when replacing it. Omit for a first setup.
+    pub expected_receipt: Option<crate::db::ids::ReceiptId>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PassiveLossYearInput {
+    pub company: Company,
+    /// Facts for one year: an object with `year`, `filing_status`, `activities` and optional `other_modified_agi_minor` and `real_estate_professional`. It replaces the facts recorded for that year as a whole.
+    #[serde(deserialize_with = "deserialize_structured")]
+    pub facts: Box<crate::db::passive_loss::PassiveYearFacts>,
+    /// Receipt ID of the facts recorded for this year, when replacing them. Omit for a year's first facts.
+    pub expected_receipt: Option<crate::db::ids::ReceiptId>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PassiveLossWorksheetInput {
+    pub company: Company,
+    pub year: crate::db::tax_facts::FactYear,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PassiveLossShowInput {
     pub company: Company,
 }
 

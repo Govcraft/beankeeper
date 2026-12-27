@@ -76,6 +76,8 @@ table_set!(RestorableTable {
     ContractorReviews => "contractor_reviews",
     OwnerBasisSetups => "owner_basis_setups",
     OwnerBasisYears => "owner_basis_years",
+    PassiveLossSetups => "passive_loss_setups",
+    PassiveLossYears => "passive_loss_years",
     Projects => "projects",
     ProjectTime => "project_time_entries",
     ProjectDistributions => "project_distributions",

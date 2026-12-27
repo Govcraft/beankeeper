@@ -9,12 +9,21 @@ mod share;
 use serde::Serialize;
 
 use super::{
-    BasisItem, BasisKey, BasisOwner, BasisSetup, BasisWorksheet, BasisYear, BasisYearFacts,
-    Finding, FindingKind, Line, Lines, OwnerResult, OwnerSheet, PartnerRole, TaxBooks, invalid,
-    proration::{Cents, minor, split},
-    roll::percent,
+    BasisItem, BasisOwner, BasisSetup, BasisWorksheet, BasisYearFacts, Finding, FindingKind,
+    OwnerResult, OwnerSheet, PartnerRole, TaxBooks, roll::percent,
 };
-use crate::{db::companies::Company, error::CliError};
+use crate::{
+    db::{
+        companies::Company,
+        tax_facts::{
+            FactKey, FactYear,
+            cents::{Cents, minor, split},
+            invalid,
+            lines::{Line, Lines},
+        },
+    },
+    error::CliError,
+};
 use page::Page;
 pub use page::{Form1065Line, PageSource};
 pub use share::K1Box;
@@ -66,7 +75,7 @@ impl LiabilityShares {
 /// One partner's Schedule K-1.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PartnerK1 {
-    pub owner: BasisKey,
+    pub owner: FactKey,
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<PartnerRole>,
@@ -86,7 +95,7 @@ pub struct PartnerK1 {
 /// Form 1065 figures of one partnership for one calendar tax year.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Form1065 {
-    pub year: BasisYear,
+    pub year: FactYear,
     pub currency: &'static str,
     /// False while `unresolved` has entries. The figures are then provisional.
     pub complete: bool,
@@ -114,7 +123,7 @@ pub struct Form1065 {
 /// # Errors
 /// Returns a validation error without a partnership setup for the year, or
 /// database errors.
-pub fn form_1065(company: &Company<'_>, year: BasisYear) -> Result<Form1065, CliError> {
+pub fn form_1065(company: &Company<'_>, year: FactYear) -> Result<Form1065, CliError> {
     let books = TaxBooks::read(company)?;
     if !books.setup.entity.is_partnership() {
         return Err(invalid(

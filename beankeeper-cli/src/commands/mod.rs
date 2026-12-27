@@ -22,6 +22,7 @@ pub mod inventory;
 pub mod investment;
 pub mod loan;
 pub mod owner_basis;
+pub mod passive_loss;
 pub mod payroll;
 pub mod period;
 pub mod policy;
@@ -50,6 +51,7 @@ pub mod standing;
 pub(crate) mod statement_source;
 pub mod summary;
 pub mod tax;
+pub mod tax_facts;
 pub mod txn;
 pub mod txn_clear;
 pub mod txn_import;
@@ -85,14 +87,12 @@ pub fn operation(cmd: &Command) -> Operation {
             crate::cli::LoanCommand::Schedule(_) => Operation::LoanSchedule,
             crate::cli::LoanCommand::Pay(_) => Operation::LoanPay,
         },
-        Command::Payroll(crate::cli::PayrollCommand::Preview { .. }) => Operation::PayrollPreview,
-        Command::Payroll(crate::cli::PayrollCommand::Import { .. }) => Operation::PayrollImport,
-        Command::Payroll(crate::cli::PayrollCommand::Fund { .. }) => Operation::PayrollFund,
-        Command::Payroll(crate::cli::PayrollCommand::Show { .. }) => Operation::PayrollShow,
+        Command::Payroll(command) => payroll_operation(command),
         Command::Rule(args) => args.command.operation(),
         Command::Counterparty(args) => args.command.operation(),
         Command::ContractorTax(command) => command.operation(),
         Command::OwnerBasis(command) => command.operation(),
+        Command::PassiveLoss(command) => command.operation(),
         Command::Document(args) => args.command.operation(),
         Command::Tax(command) => command.operation(),
         Command::ExpenseClaim(args) => args.command.operation(),
@@ -173,6 +173,17 @@ pub fn operation(cmd: &Command) -> Operation {
         Command::Report(args) => report_operation(&args.command),
         Command::GroupReport(command) => command.operation(),
         Command::Audit(args) => audit_operation(&args.command),
+    }
+}
+
+const fn payroll_operation(command: &crate::cli::PayrollCommand) -> Operation {
+    use crate::cli::PayrollCommand;
+
+    match command {
+        PayrollCommand::Preview { .. } => Operation::PayrollPreview,
+        PayrollCommand::Import { .. } => Operation::PayrollImport,
+        PayrollCommand::Fund { .. } => Operation::PayrollFund,
+        PayrollCommand::Show { .. } => Operation::PayrollShow,
     }
 }
 
@@ -356,6 +367,7 @@ fn dispatch_ledger(
         Command::Tax(command) => Some(tax::ledger_request(cli, command)?),
         Command::ContractorTax(command) => contractor_tax::ledger_request(cli, command)?,
         Command::OwnerBasis(command) => Some(owner_basis::ledger_request(cli, command)?),
+        Command::PassiveLoss(command) => Some(passive_loss::ledger_request(cli, command)?),
         Command::Inventory(args) => Some(LedgerRequest::Inventory(
             (require_company(cli)?, &args.command).try_into()?,
         )),
@@ -569,6 +581,7 @@ fn dispatch_local(cli: &Cli, meta: Option<Meta>) -> Result<(), CliError> {
         | Command::Document(_)
         | Command::Tax(_)
         | Command::OwnerBasis(_)
+        | Command::PassiveLoss(_)
         | Command::ExpenseClaim(_)
         | Command::Project(_)
         | Command::Inventory(_)

@@ -8,7 +8,10 @@ use comfy_table::{CellAlignment, Table};
 use super::{ReportOutput, ReportPresentation, csv_error, finish_csv};
 use crate::{
     cli::OutputFormat,
-    db::owner_basis::{Form1065, Line, PartnerK1},
+    db::{
+        owner_basis::{Form1065, PartnerK1},
+        tax_facts::lines::Line,
+    },
     error::CliError,
     output::amounts::format_money_grouped,
 };

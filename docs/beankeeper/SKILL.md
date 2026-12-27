@@ -817,6 +817,7 @@ is healthy. The next close records a certificate.
 | `bk contractor-tax review/profile/worksheet/preview` | Review dated contractor payments, record a classification without a full TIN, and prepare or preview the redacted worksheet |
 | `bk contractor-tax w9/export` | Import private W-9 details or write a protected export with the signed tax-details grant |
 | `bk owner-basis setup/year/worksheet/show` | Record owners and yearly tax facts, then compute S corporation shareholder or partner basis for 2025 or 2026 |
+| `bk passive-loss setup/year/worksheet/show` | Record rental properties and yearly facts, then limit their losses with Form 8582 for 2025 or 2026 |
 | `bk payroll preview/import` | Review and post or propose a finalized aggregate payroll journal |
 | `bk payroll fund/show` | Match a posted withdrawal to a payroll liability and review the outstanding amount |
 | `bk report cash-forecast` | Project cash positions by date and compare a reviewed scenario |
@@ -1265,6 +1266,15 @@ and each partner's Schedule K-1 with tax capital. It reads the owner basis setup
 which needs a `line` on each ordinary account and each partner's `role` and
 `guaranteed_payments`. Settle everything in `unresolved` before reporting the
 figures as final. [Form 1065 guide](https://github.com/Govcraft/beankeeper/blob/main/docs/form-1065.md)
+
+Use `passive-loss worksheet --year 2025` or MCP `passive_loss_worksheet` for
+Schedule E results by property and the losses that Form 8582 allows or carries
+forward. Record the properties with `passive_loss_setup` and each year's facts
+with `passive_loss_year` first. Ask the owner for days rented, days of personal
+use, the number of guest stays and how they take part. Do not guess them,
+because they decide which rules apply. Post the year's tax depreciation before
+relying on the result, and report the figures as final only when `complete` is
+true. [Passive loss workflow](https://github.com/Govcraft/beankeeper/blob/main/docs/passive-losses.md)
 
 Use `report schedule-c` with canonical, case-insensitive `sched-c:<line>` entry
 tags. Inspect all three arrays: `lines`, `unmapped`, and `untagged`. Untagged

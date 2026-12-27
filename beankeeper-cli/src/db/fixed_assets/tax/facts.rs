@@ -1,6 +1,6 @@
 //! Validated tax facts and elections for one asset.
 
-use std::{collections::BTreeMap, fmt, str::FromStr};
+use std::{cmp::Ordering, collections::BTreeMap, fmt, str::FromStr};
 
 use chrono::{Datelike, NaiveDate};
 use schemars::JsonSchema;
@@ -176,20 +176,64 @@ impl From<FiledConvention> for Convention {
     }
 }
 
-/// Business and investment use from 0 to 100 percent, to two decimals.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+/// Business and investment use from 0 to 100 percent, to two decimals, or as
+/// rented days over days used, such as 120/134.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
-pub(crate) struct UsePercent(u16);
+pub(crate) struct UsePercent {
+    part: u16,
+    /// Days used, or [`Self::HUNDREDTHS`] for a percentage.
+    whole: u16,
+}
 
 impl UsePercent {
-    pub(super) const WHOLE: Self = Self(10_000);
-    const HALF: Self = Self(5_000);
+    /// Hundredths of a percent in 100 percent.
+    const HUNDREDTHS: u16 = 10_000;
+    pub(super) const WHOLE: Self = Self::percent(Self::HUNDREDTHS);
+    const HALF: Self = Self::percent(5_000);
+
+    const fn percent(part: u16) -> Self {
+        Self {
+            part,
+            whole: Self::HUNDREDTHS,
+        }
+    }
+
+    /// The share of days a dwelling was rented among the days it was used.
+    pub(in crate::db) const fn of_days(rented: u16, used: u16) -> Self {
+        Self {
+            part: rented,
+            whole: used,
+        }
+    }
 
     /// The business share of an amount, rounded to the nearest cent.
     pub(super) fn of(self, amount: i64) -> i64 {
-        super::schedule::scaled(amount, i128::from(self.0), 10_000)
+        super::schedule::scaled(amount, i128::from(self.part), i128::from(self.whole))
     }
 }
+
+/// Equal shares can be written differently, such as 50 and 60/120.
+impl Ord for UsePercent {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let cross = |left: u16, right: u16| u32::from(left) * u32::from(right);
+        cross(self.part, other.whole).cmp(&cross(other.part, self.whole))
+    }
+}
+
+impl PartialOrd for UsePercent {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for UsePercent {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for UsePercent {}
 
 impl Default for UsePercent {
     fn default() -> Self {
@@ -199,7 +243,10 @@ impl Default for UsePercent {
 
 impl fmt::Display for UsePercent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (whole, part) = (self.0 / 100, self.0 % 100);
+        if self.whole != Self::HUNDREDTHS {
+            return write!(f, "{}/{}", self.part, self.whole);
+        }
+        let (whole, part) = (self.part / 100, self.part % 100);
         if part == 0 {
             write!(f, "{whole}")
         } else {
@@ -212,9 +259,26 @@ impl FromStr for UsePercent {
     type Err = CliError;
 
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        let error = || invalid("business use must be a percentage from 0 to 100, such as 62.5");
-        let (whole, part) = raw.split_once('.').unwrap_or((raw, "0"));
+        let error = || {
+            invalid(
+                "business use must be a percentage from 0 to 100, such as 62.5, or rented days \
+                 over days used, such as 120/134",
+            )
+        };
         let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+        if let Some((rented, used)) = raw.split_once('/') {
+            if !digits(rented) || !digits(used) {
+                return Err(error());
+            }
+            let rented = rented.parse::<u16>().map_err(|_| error())?;
+            let used = used.parse::<u16>().map_err(|_| error())?;
+            return if (1..=366).contains(&used) && rented <= used {
+                Ok(Self::of_days(rented, used))
+            } else {
+                Err(error())
+            };
+        }
+        let (whole, part) = raw.split_once('.').unwrap_or((raw, "0"));
         if !digits(whole) || !digits(part) || part.len() > 2 {
             return Err(error());
         }
@@ -223,8 +287,8 @@ impl FromStr for UsePercent {
         whole
             .checked_mul(100)
             .and_then(|value| value.checked_add(part))
-            .filter(|value| *value <= Self::WHOLE.0)
-            .map(Self)
+            .filter(|value| *value <= Self::HUNDREDTHS)
+            .map(Self::percent)
             .ok_or_else(error)
     }
 }
@@ -507,14 +571,19 @@ mod tests {
             ("62.5", "62.50", 626),
             ("33.33", "33.33", 334),
             ("0", "0", 0),
+            ("120/134", "120/134", 896),
+            ("67/134", "67/134", 501),
         ] {
             let percent = raw.parse::<UsePercent>()?;
             assert_eq!(percent.to_string(), shown);
             assert_eq!(percent.of(1_001), share);
         }
-        for raw in ["", "-1", "100.01", "1.234", "1.", ".5", "ten"] {
+        for raw in [
+            "", "-1", "100.01", "1.234", "1.", ".5", "ten", "5/4", "0/0", "1/367", "1/", "/9",
+        ] {
             assert!(raw.parse::<UsePercent>().is_err(), "{raw}");
         }
+        assert_eq!("50".parse::<UsePercent>()?, "67/134".parse()?);
         Ok(())
     }
 }
