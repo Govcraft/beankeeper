@@ -20,6 +20,8 @@ releases use `beankeeper-cli-vX.Y.Z`; library releases have independent versions
 - Contractor-tax reviews accept `service_use: rent` and the worksheet totals Form 1099-MISC Box 1 rent separately from 1099-NEC. Rent paid to a corporation is excluded.
 - `bk loan schedule` and `bk loan pay` can follow the lender: `--payment` sets its fixed monthly payment, and `--lender-schedule` reads its printed schedule from CSV and uses every split and due date as is.
 - `bk period close --allow-future` and `allow_future` on MCP `period_close` close a period through a date after today. Without it, a later date still returns `FUTURE_PERIOD_CUTOFF`, and the message now names the option.
+- `bk payroll preview` and `import`, with MCP `payroll_preview` and `payroll_import`, accept a `runs` array, so many payroll runs share one file, one review digest and one all-or-nothing import. Preview adds totals per account.
+- `bk payroll preview` and `import` accept a Gusto annual summary as `gusto_summary`. The export states the split: `equal` is refused unless every total divides exactly by the number of runs, and `listed` runs must add up to the annual totals.
 
 ### Fixed
 

@@ -2798,6 +2798,29 @@ statement reconciliation state intact. The show command lists allocations
 and outstanding balances per liability entry. Payroll calculation, payment
 execution and payroll forms remain with the provider.
 
+### Several runs in one file
+
+Replace the top-level `run` object with a `runs` array to review and import many
+runs with one digest. Each item is `{"run": {...}}` or `{"gusto": {...}}` in the
+single-run format, and all items share `accounts`:
+
+```json
+{
+  "runs": [
+    {"run": {"key": {"provider": "provider-adapter", "organization": "employer-key", "run": "2026-01a"}, "...": "..."}},
+    {"run": {"key": {"provider": "provider-adapter", "organization": "employer-key", "run": "2026-01b"}, "...": "..."}}
+  ],
+  "accounts": [{"component": "gross_wages", "code": "5000"}]
+}
+```
+
+Preview returns one `digest`, the `run_count`, `totals` per account and side to
+compare with the provider's report, and the journal of each run. Import posts or
+proposes every run or none, and returns the payroll ID of each. Runs already
+imported with the same content are returned with `existing: true`, so a file
+can grow through the year. Run keys must be distinct, all runs must use one
+currency, and the file limit is 64 KiB.
+
 ### Gusto aggregate totals
 
 For simple US wage runs, the same commands accept a local Gusto totals export.
@@ -2816,6 +2839,54 @@ a `totals` object with these decimal-string fields from the
 Supply aggregate totals only. The adapter does not need employee records or
 provider credentials. It recognizes gross wages and employer tax expense
 against net pay and combined employee and employer taxes payable.
+
+### Gusto annual summary
+
+An annual summary has no per-run amounts, so the export must say how the totals
+divide. Replace `run` with `gusto_summary`:
+
+```json
+{
+  "gusto_summary": {
+    "organization": "employer-key",
+    "year": 2025,
+    "revision": 1,
+    "totals": {
+      "gross_pay": "200.00",
+      "net_pay": "140.00",
+      "employee_taxes": "40.00",
+      "employer_taxes": "15.00",
+      "employee_benefits_deductions": "20.00"
+    },
+    "split": {
+      "equal": [
+        {"run_id": "2025-01a", "period": {"start": "2025-01-01", "end": "2025-01-15"}, "check_date": "2025-01-15"},
+        {"run_id": "2025-01b", "period": {"start": "2025-01-16", "end": "2025-01-31"}, "check_date": "2025-01-31"}
+      ]
+    }
+  },
+  "accounts": [
+    {"component": "gross_wages", "code": "5000"},
+    {"component": "employer_taxes", "code": "5200"},
+    {"component": "net_pay", "code": "2000"},
+    {"component": "tax_withholdings", "code": "2100"},
+    {"component": "benefit_withholdings", "code": "2200"}
+  ]
+}
+```
+
+- `split.equal` states that every run was identical. Each total must divide
+  exactly by the number of runs. A remainder is refused rather than assigned to
+  a run. Journal memos say `1/24 of 2025 annual total`, so these amounts stay
+  distinguishable from figures Gusto reported for a run.
+- `split.listed` takes the same fields plus `totals` for each run. The listed
+  runs must add up to every annual total.
+
+Gross pay must equal net pay, employee taxes and employee benefit deductions
+combined, and every check date must fall in `year`. Employee benefit deductions
+go to `benefit_withholdings`. Preview and import then work as for a batch. Use
+Gusto's own run IDs where you have them: importing the finalized run later under
+the same ID is then refused instead of posting its wages twice.
 
 ## Invoices and bills
 

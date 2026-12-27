@@ -803,18 +803,18 @@ EXAMPLES:\n  \
 /// Work with finalized payroll exports.
 #[derive(Debug, Subcommand)]
 pub enum PayrollCommand {
-    /// Validate a provider export and preview its balanced journal.
+    /// Validate a provider export and preview the balanced journal of each run.
     Preview {
-        /// Local aggregate payroll JSON file.
+        /// Local aggregate payroll JSON file with one run, a batch or a Gusto annual summary.
         #[arg(long)]
         file: std::path::PathBuf,
     },
-    /// Import or propose the exact reviewed payroll journal.
+    /// Import or propose the exact reviewed payroll journals, all or none.
     Import {
-        /// Local aggregate payroll JSON file.
+        /// Local aggregate payroll JSON file with one run, a batch or a Gusto annual summary.
         #[arg(long)]
         file: std::path::PathBuf,
-        /// SHA-256 of the payroll journal returned by preview.
+        /// SHA-256 returned by preview. One digest covers every run in the file.
         #[arg(long)]
         digest: beankeeper::types::Sha256Hex,
     },
