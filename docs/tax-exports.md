@@ -130,7 +130,8 @@ bk --company llc txn list --filter-metadata 'payee=Jordan Key' --json
 - `vendor_id`: optional nonempty string. When present, payments group by this
   identifier even if statement descriptions differ.
 - Linked counterparties: when `vendor_id` is absent, a transaction associated
-  with a counterparty groups by that party ID.
+  with a counterparty groups by that party ID. A party whose only role is
+  `customer` is not used.
 - `payee`: nonempty string used when neither `vendor_id` nor a counterparty is
   set. Grouping collapses surrounding and repeated whitespace. Missing, null,
   and non-string payees are omitted unless a vendor ID or counterparty is
@@ -142,8 +143,11 @@ bk --company llc txn list --filter-metadata 'payee=Jordan Key' --json
 
 Each eligible posted transaction contributes its **total debit amount** in the
 selected period/currency. Split debit legs add to the total but count as one
-payment. A transaction is included only when it credits an asset (an outflow)
-and is not a customer receipt or revenue deposit. Credit-card and other
+payment. When a transaction uses an account classified as cash, it is included
+only if more cash left than arrived. Otherwise it is included when it credits an
+asset and is not a revenue deposit. That second rule cannot tell a customer
+paying an invoice from a purchase, so classify bank accounts with
+`bk account classify CODE cash` first. Credit-card and other
 liability-settled purchases are excluded, as are rows whose metadata
 `payment_method` or `method` is `payment_card`, `third_party_network`, `card`,
 or `tpso`. Refunds and accruals that do not credit an asset are omitted.

@@ -1040,7 +1040,7 @@ bk --company acme-consulting schedule run --dry-run
 # Tax categories, mapped Schedule C lines and contractor totals for the year to date
 bk --company acme-consulting report tax-summary
 bk --company acme-consulting report schedule-c
-bk --company acme-consulting report 1099
+bk --company acme-consulting report 1099 --threshold 600
 
 # Open lots after the partial sale, and their value today
 bk --company personal security list

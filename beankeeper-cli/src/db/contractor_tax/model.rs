@@ -523,12 +523,9 @@ fn payment_outcome(review: &PaymentReview, profile: Option<&TaxProfile>) -> (Out
         return (Outcome::Unresolved, Reason::MissingProfile);
     };
     let classified = match (profile.classification, review.service_use) {
-        (
-            TaxClassification::Individual
-            | TaxClassification::Partnership
-            | TaxClassification::Corporation,
-            ServiceUse::Rent,
-        ) => (Outcome::Included, Reason::EligibleRent),
+        (TaxClassification::Individual | TaxClassification::Partnership, ServiceUse::Rent) => {
+            (Outcome::Included, Reason::EligibleRent)
+        }
         (TaxClassification::Individual | TaxClassification::Partnership, _)
         | (TaxClassification::Corporation, ServiceUse::LegalServices) => {
             (Outcome::Included, Reason::EligibleServices)
@@ -903,6 +900,16 @@ mod tests {
         assert_eq!(
             payment_outcome(&rent, Some(&profile)),
             (Outcome::Included, Reason::MissingW9)
+        );
+        // Form 1099-MISC exempts rent paid to a corporation.
+        let landlord = TaxProfile {
+            classification: TaxClassification::Corporation,
+            w9_status: W9Status::Verified,
+            ..profile
+        };
+        assert_eq!(
+            payment_outcome(&rent, Some(&landlord)),
+            (Outcome::Excluded, Reason::Corporate)
         );
         Ok(())
     }

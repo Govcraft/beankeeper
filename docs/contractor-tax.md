@@ -25,7 +25,8 @@ to the stated calendar year.
    `bk account classify CODE cash` first; an unclassified asset fails with
    that instruction. A payment card or qualifying third-party processor
    review can use its liability account. Use `service_use: rent` for
-   Form 1099-MISC Box 1. A refund must identify the original reviewed
+   Form 1099-MISC Box 1. Rent paid to a corporation is excluded, as the IRS
+   does not require a form for it. A refund must identify the original reviewed
    payment. A ledger-linked reversal appears automatically. For cross-year
    refunds, follow your preparer's instructions and set `confirm_cross_year`
    only when the adjustment belongs in the actual refund year.

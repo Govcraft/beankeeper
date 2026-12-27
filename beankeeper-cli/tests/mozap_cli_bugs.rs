@@ -298,6 +298,81 @@ fn report_1099_filters_outflows_groups_vendors_and_uses_year_threshold() -> Test
 }
 
 #[test]
+fn report_1099_leaves_out_money_from_customers() -> TestResult {
+    let books = Books::new()?;
+    books.ok(&[
+        "--company",
+        "llc",
+        "account",
+        "create",
+        "1100",
+        "Accounts receivable",
+        "--type",
+        "asset",
+    ])?;
+    let vendors = || -> Result<Vec<String>, Box<dyn Error>> {
+        let report = books.data(&[
+            "--company",
+            "llc",
+            "report",
+            "1099",
+            "--from",
+            "2025-01-01",
+            "--to",
+            "2025-12-31",
+            "--threshold",
+            "0",
+        ])?;
+        Ok(report["vendors"]
+            .as_array()
+            .ok_or("vendors")?
+            .iter()
+            .filter_map(|row| row["payee"].as_str().map(str::to_owned))
+            .collect())
+    };
+    for (name, role) in [("Client Co", "customer"), ("Casey Builder", "vendor")] {
+        let party = books.data(&[
+            "--company",
+            "llc",
+            "counterparty",
+            "create",
+            "--name",
+            name,
+            "--role",
+            role,
+        ])?;
+        // The receipt and the equipment payment have the same account types.
+        let (debit, credit) = if role == "customer" {
+            ("1000:5000", "1100:5000")
+        } else {
+            ("1200:700", "1000:700")
+        };
+        let posted = books.post(name, "2025-02-10", debit, credit, &[])?;
+        books.data(&[
+            "--company",
+            "llc",
+            "counterparty",
+            "associate",
+            party["party"]["id"].as_str().ok_or("party")?,
+            &posted["id"].to_string(),
+        ])?;
+    }
+    assert_eq!(vendors()?, ["Casey Builder"]);
+
+    // A payee annotation alone cannot show direction until cash is classified.
+    books.post(
+        "Invoice paid",
+        "2025-03-10",
+        "1000:800",
+        "1100:800",
+        &["--meta", "payee=Walk-in Client"],
+    )?;
+    books.ok(&["--company", "llc", "account", "classify", "1000", "cash"])?;
+    assert_eq!(vendors()?, ["Casey Builder"]);
+    Ok(())
+}
+
+#[test]
 fn contractor_tax_accepts_missing_w9_profiles_rent_and_clear_cash_errors() -> TestResult {
     let books = Books::new()?;
     books.ok(&["--company", "llc", "account", "classify", "1000", "cash"])?;
