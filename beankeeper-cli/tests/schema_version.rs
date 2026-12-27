@@ -81,7 +81,8 @@ fn standalone_upgrade_refuses_an_older_ledger_that_cannot_be_verified()
     drop(raw);
     let before = std::fs::read(&path)?;
 
-    for args in [&["verify"][..], &["mcp", "serve"][..]] {
+    // The MCP server reserves stdout for its protocol.
+    for (args, answers_on_stdout) in [(&["verify"][..], true), (&["mcp", "serve"], false)] {
         let output = std::process::Command::new(assert_cmd::cargo::cargo_bin!("bk"))
             .arg("--db")
             .arg(&path)
@@ -91,7 +92,11 @@ fn standalone_upgrade_refuses_an_older_ledger_that_cannot_be_verified()
             .env_remove("BK_AGENT_TOKEN")
             .output()?;
         assert_eq!(output.status.code(), Some(4));
-        assert_eq!(output.stdout, Vec::<u8>::new());
+        if answers_on_stdout {
+            assert_eq!(output.stdout, output.stderr);
+        } else {
+            assert_eq!(output.stdout, Vec::<u8>::new());
+        }
         let error: serde_json::Value = serde_json::from_slice(&output.stderr)?;
         assert_eq!(error["error"]["code"], "DATABASE");
         assert_eq!(std::fs::read(&path)?, before);

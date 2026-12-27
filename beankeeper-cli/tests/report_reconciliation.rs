@@ -747,6 +747,12 @@ fn reconciliation_rejects_out_of_range_statement_differences() {
             "92233720368547758.07",
         ]);
         assert_eq!(report.code, Some(3), "{format}");
-        assert_eq!(report.stdout, "", "{format}");
+        if format == "json" {
+            let error: Value = serde_json::from_str(&report.stdout)
+                .unwrap_or_else(|e| panic!("JSON error: {e}: {}", report.stdout));
+            assert_eq!(error["error"]["code"], "VALIDATION");
+        } else {
+            assert_eq!(report.stdout, "", "{format}");
+        }
     }
 }

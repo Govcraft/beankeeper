@@ -212,7 +212,7 @@ fn forbidden(output: &Output) -> TestResult {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(output.stdout, [] as [u8; 0]);
+    assert_eq!(output.stdout, output.stderr);
     let error: Value = serde_json::from_slice(&output.stderr)?;
     assert_eq!(error["error"]["code"], "FORBIDDEN");
     Ok(())

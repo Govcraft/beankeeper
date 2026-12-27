@@ -17,6 +17,7 @@ releases use `beankeeper-cli-vX.Y.Z`; library releases have independent versions
 
 ### Fixed
 
+- A failed command with `--json` writes its error envelope to stdout as well as stderr, so scripts that read stdout see the error. Stderr is unchanged. `2>&1` still yields one envelope, and `mcp serve` keeps stdout for its protocol.
 - `txn recategorize --to-account` applies the destination account's default tax category when `--tax-category` is omitted, matching `--split`. `report tax-summary` then includes those recategorized amounts.
 - `report 1099` counts reportable vendor outflows only: customer receipts and credit-card or processor-settled lines are excluded. A transaction on an account classified as cash counts only when more cash left than arrived, and a linked party whose only role is customer is not used as the vendor. Grouping prefers `vendor_id`, then a linked counterparty, then a whitespace-normalized payee. The default threshold is $600 through 2025 and $2,000 from 2026.
 - Contractor-tax review names the cash-classification step when a direct payment leaves an unclassified bank account.
