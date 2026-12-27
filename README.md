@@ -152,7 +152,9 @@ reason. Close/reopen require `ledger/admin` under enforcement, and list requires
 `ledger/read`. CLI and MCP share these rules; `period_close`, `period_reopen`, and
 `period_list` expose them to agents.
 
-Close accepts dates through today in the bookkeeper's local time zone. It saves
+Close accepts dates through today in the bookkeeper's local time zone. To close
+ahead on purpose, add `--allow-future` (`allow_future` in MCP); postings dated
+today then stay blocked until that date has passed. A close saves
 the posted balances at the cutoff in the audit log. `bk verify` checks those
 balances while a period is closed. After reopening and correcting the books,
 close again to see what changed through the prior cutoff. The agent can explain

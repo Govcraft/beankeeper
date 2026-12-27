@@ -2020,6 +2020,9 @@ pub(crate) struct PeriodClose {
     pub company: Company,
     /// Last closed date as YYYY-MM-DD, inclusive. New postings dated on or before it are rejected.
     pub through: Text<crate::db::periods::PeriodDate>,
+    /// Set true to accept a `through` date after today, only when the owner asks to close ahead. Postings dated today stay blocked until that date has passed. Defaults to false.
+    #[serde(default)]
+    pub allow_future: bool,
 }
 
 /// Explicitly unlock previously closed company dates.

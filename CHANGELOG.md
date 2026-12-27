@@ -14,6 +14,7 @@ releases use `beankeeper-cli-vX.Y.Z`; library releases have independent versions
 - `bk verify` checks owner basis records against the audit history as `owner_basis`.
 - `bk contractor-tax profile` and MCP `contractor_tax_profile` record a vendor classification with `missing` or `masked` W-9 status without storing a full taxpayer ID. The worksheet can classify those vendors and flags `missing_w9`.
 - Contractor-tax reviews accept `service_use: rent` and the worksheet totals Form 1099-MISC Box 1 rent separately from 1099-NEC. Rent paid to a corporation is excluded.
+- `bk period close --allow-future` and `allow_future` on MCP `period_close` close a period through a date after today. Without it, a later date still returns `FUTURE_PERIOD_CUTOFF`, and the message now names the option.
 
 ### Fixed
 
