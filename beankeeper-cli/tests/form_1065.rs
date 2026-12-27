@@ -483,6 +483,10 @@ fn partners_who_join_or_leave_show_the_percentage_they_held() -> TestResult {
         "id": "ray", "name": "Ray", "role": "limited", "opening_basis_minor": 0,
         "interests": [{"from": "2025-07-01", "units": 40}]
     }));
+    sold["owners"].as_array_mut().ok_or("owners")?.push(json!({
+        "id": "sam", "name": "Sam", "role": "limited", "opening_basis_minor": 0,
+        "interests": [{"from": "2026-01-01", "units": 10}]
+    }));
     books.accept("setup", &sold)?;
 
     let report = books.report("2025")?;
@@ -502,8 +506,17 @@ fn partners_who_join_or_leave_show_the_percentage_they_held() -> TestResult {
         .collect();
     assert_eq!(departed, ["quinn"]);
 
-    // The seller is no longer a partner in the next year.
+    // Sam joins in the next year, so this one has no Schedule K-1 for Sam.
+    let ids = |report: &Value| -> Vec<Value> {
+        let partners = report["partners"].as_array().into_iter().flatten();
+        partners.map(|partner| partner["owner"].clone()).collect()
+    };
+    assert_eq!(ids(&report), ["pat", "quinn", "ray"]);
+
+    // The seller holds nothing in the next year, but still has tax capital.
     let next = books.report("2026")?;
+    assert_eq!(ids(&next), ["pat", "quinn", "ray", "sam"]);
+    assert_ne!(next["partners"][1]["capital"]["ending_minor"], 0);
     assert_eq!(next["partners"][1]["beginning_percent"], "0.000000");
     assert_eq!(next["partners"][1]["ending_percent"], "0.000000");
     assert!(!kinds(&next["notices"]).contains(&"departure_liabilities"));

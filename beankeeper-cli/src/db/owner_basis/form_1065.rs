@@ -39,7 +39,7 @@ const SOURCES: &[&str] = &[
 ];
 
 /// Schedule K-1 item L, on the tax basis.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct CapitalAccount {
     pub beginning_minor: i64,
     pub contributed_minor: i64,
@@ -98,6 +98,17 @@ pub struct PartnerK1 {
     pub boxes: Vec<K1Box>,
 }
 
+impl PartnerK1 {
+    /// Nothing to report, as for a partner who joins in a later year.
+    fn is_empty(&self) -> bool {
+        let none = Some(LiabilityShares::default());
+        self.boxes.iter().all(|row| row.amount_minor == 0)
+            && self.capital == CapitalAccount::default()
+            && self.beginning_liabilities == none
+            && self.ending_liabilities == none
+    }
+}
+
 /// Form 1065 figures of one partnership for one calendar tax year.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Form1065 {
@@ -120,6 +131,7 @@ pub struct Form1065 {
     pub net_income_per_return_minor: i64,
     pub schedule_m1: Vec<Line>,
     pub schedule_m2: Vec<Line>,
+    /// Everyone who held units during the year or still has an amount to report.
     pub partners: Vec<PartnerK1>,
     pub sources: &'static [&'static str],
 }
@@ -582,7 +594,8 @@ impl Return<'_> {
                 Some(previous) => Some(LiabilityShares::read(previous, index)?),
                 None => (owner.opening_liabilities_minor == 0).then(LiabilityShares::default),
             };
-            let (admitted, left) = owner.days_held(first, end).unwrap_or((first, end));
+            let days_held = owner.days_held(first, end);
+            let (admitted, left) = days_held.unwrap_or((first, end));
             let ending_liabilities = if left == end {
                 Some(LiabilityShares::read(self.worksheet, index)?)
             } else {
@@ -598,7 +611,7 @@ impl Return<'_> {
                 );
                 None
             };
-            partners.push(PartnerK1 {
+            let partner = PartnerK1 {
                 owner: owner.id.clone(),
                 name: owner.name.clone(),
                 role: owner.role,
@@ -608,7 +621,10 @@ impl Return<'_> {
                 ending_liabilities,
                 capital: capital.sheet()?,
                 boxes: share.boxes()?,
-            });
+            };
+            if days_held.is_some() || !partner.is_empty() {
+                partners.push(partner);
+            }
         }
         Ok(partners)
     }
