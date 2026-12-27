@@ -25,6 +25,8 @@ releases use `beankeeper-cli-vX.Y.Z`; library releases have independent versions
 
 ### Fixed
 
+- `reconcile statement` accepts any closing date, such as a card that closes on the 18th, instead of only a calendar month-end. The statement starts the day after the previous one unless both close at a month-end, and `--period-start` (MCP `period_start`) sets another first day. Overlapping statements are refused.
+- `reconcile list` and the summary's `unreconciled_months` follow each account's closing day and ask only for accounts that get statements: cash accounts, bank-feed accounts, and accounts cleared or reconciled before. `reconcile list` names other active asset and liability accounts once in `accounts_without_statements`.
 - `txn recategorize --to-account` applies the destination account's default tax category when `--tax-category` is omitted, matching `--split`. `report tax-summary` then includes those recategorized amounts.
 - `report 1099` counts reportable vendor outflows only: customer receipts and credit-card or processor-settled lines are excluded. A transaction on an account classified as cash counts only when more cash left than arrived, and a linked party whose only role is customer is not used as the vendor. Grouping prefers `vendor_id`, then a linked counterparty, then a whitespace-normalized payee. The default threshold is $600 through 2025 and $2,000 from 2026.
 - Contractor-tax review names the cash-classification step when a direct payment leaves an unclassified bank account.
@@ -35,6 +37,7 @@ releases use `beankeeper-cli-vX.Y.Z`; library releases have independent versions
 
 - Ledger schema v62 stores fixed asset tax facts and tax depreciation journals. Make and verify a backup before upgrading.
 - Ledger schema v63 stores owner basis setups and yearly facts, and v64 stores passive loss setups and yearly facts. Restore a pre-upgrade backup before opening the ledger with an older binary.
+- Ledger schema v65 stores statement reconciliations for any date range. Restore a pre-upgrade backup before opening the ledger with an older binary.
 
 ## [0.47.0] - 2026-12-26
 

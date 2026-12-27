@@ -156,8 +156,8 @@ fn statement_months(context: &AttentionContext<'_>) -> Result<AttentionItem, Cli
         available: true,
         count: Some(months.len()),
         total: OptionalMoneyField("total", None),
-        basis: Some("finished-calendar-months-with-asset-or-liability-postings"),
-        reason: "Check the listed monthly statements against the books.",
+        basis: Some("finished-statement-periods-with-postings-on-statement-accounts"),
+        reason: "Check the listed statements against the books.",
         details: Some(Details::StatementMonths { months }),
     })
 }

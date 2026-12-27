@@ -7793,7 +7793,16 @@
         },
         "period_end": {
           "format": "date",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
           "type": "string"
+        },
+        "period_start": {
+          "format": "date",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "references": {
           "default": null,

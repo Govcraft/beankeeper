@@ -557,14 +557,6 @@ impl<T: JsonSchema> JsonSchema for NonEmpty<T> {
     }
 }
 
-impl TextValue for crate::db::statement::StatementMonth {
-    const NAME: &'static str = "statement month-end";
-
-    fn schema() -> Schema {
-        json_schema!({"type": "string", "format": "date", "description": "Last day of the statement's calendar month as YYYY-MM-DD."})
-    }
-}
-
 impl TextValue for crate::db::statement::StatementRef {
     const NAME: &'static str = "statement reference";
 
