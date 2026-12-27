@@ -156,6 +156,7 @@ convert! {
     contractor_tax_w9(ContractorTaxW9Input) => ContractorTax(input => ContractorTaxRequest::new(input.company.into_inner(), Contractor::W9Artifact { party: input.party, classification: input.classification, input: input.input })),
     contractor_tax_export(ContractorTaxExportInput) => ContractorTax(input => ContractorTaxRequest::new(input.company.into_inner(), Contractor::ExportArtifact { year: input.year, output: input.output })),
     contractor_tax_review(ContractorTaxReviewInput) => ContractorTax(input => ContractorTaxRequest::new(input.company.into_inner(), Contractor::Review(input.payment, input.expected_receipt))),
+    contractor_tax_profile(ContractorTaxProfileInput) => ContractorTax(input => ContractorTaxRequest::new(input.company.into_inner(), Contractor::Profile { party: input.party, classification: input.classification, w9_status: input.w9_status })),
     contractor_tax_worksheet(ContractorTaxYearInput) => ContractorTax(input => ContractorTaxRequest::new(input.company.into_inner(), Contractor::Worksheet(input.year))),
     contractor_tax_preview(ContractorTaxYearInput) => ContractorTax(input => ContractorTaxRequest::new(input.company.into_inner(), Contractor::Preview(input.year))),
     disbursement_draft(DisbursementDraftInput) => Disbursement(input => DisbursementRequest { company: input.company.into_inner(), action: Pay::Draft(input.terms) }),

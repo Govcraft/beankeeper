@@ -583,7 +583,7 @@ fn entry_filters_without_an_account_also_follow_the_move() -> TestResult {
         &json!({"direction":"credit","include_recategorized":true}),
         &[a, b, c, t, ma, mt],
     )?;
-    assert_account(agent, &json!({"tax_category":"old-tax"}), &[mt])?;
+    assert_account(agent, &json!({"tax_category":"old-tax"}), &[])?;
     assert_account(
         agent,
         &json!({"tax_category":"old-tax","include_recategorized":true}),

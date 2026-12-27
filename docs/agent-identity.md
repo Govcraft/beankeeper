@@ -174,8 +174,7 @@ New-ledger `init` remains a named-actor bootstrap and rejects any supplied token
 from `--path`. Disable enforcement using an admin token first. Resetting an
 existing encrypted ledger requires its current passphrase so its policy can be
 checked; an unreadable ledger is never erased. A standalone `loan schedule`
-calculation still works without a database; with an existing ledger, it follows
-that ledger's read policy.
+calculation never opens a database, including when `./beankeeper.db` is present.
 
 ## Agent write modes and undo
 

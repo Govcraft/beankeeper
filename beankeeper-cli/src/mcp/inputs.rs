@@ -1584,7 +1584,7 @@ pub(crate) struct Vendor1099Input {
     #[serde(default, deserialize_with = "deserialize_optional_currency")]
     #[schemars(with = "Option<Text<Currency>>")]
     pub currency: Option<Currency>,
-    /// Reporting threshold as a nonnegative decimal in major units. Defaults to 600.
+    /// Reporting threshold as a nonnegative decimal in major units. Defaults to 600 through 2025 and 2000 from 2026.
     pub threshold: Option<Amount>,
 }
 
@@ -2467,6 +2467,18 @@ pub(crate) struct BankFeedLink {
     pub company: Company,
     #[serde(flatten)]
     pub args: FeedLinkArgs,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ContractorTaxProfileInput {
+    pub company: Company,
+    /// ID of the vendor party, as listed by `counterparty_list`.
+    pub party: crate::db::counterparties::CounterpartyId,
+    /// Federal tax classification: individual, partnership, corporation, other or unknown.
+    pub classification: crate::db::contractor_tax::TaxClassification,
+    /// missing when no W-9 is on file, or masked when only a redacted W-9 is available.
+    pub w9_status: crate::db::contractor_tax::W9Status,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]

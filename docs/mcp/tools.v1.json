@@ -1736,6 +1736,44 @@
       ],
       "type": "object"
     },
+    "contractor_tax_profile": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "classification": {
+          "enum": [
+            "individual",
+            "partnership",
+            "corporation",
+            "other",
+            "unknown"
+          ],
+          "type": "string"
+        },
+        "company": {
+          "pattern": "^[a-z0-9][a-z0-9-]{0,63}$",
+          "type": "string"
+        },
+        "party": {
+          "type": "string"
+        },
+        "w9_status": {
+          "enum": [
+            "missing",
+            "masked",
+            "verified"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "company",
+        "party",
+        "classification",
+        "w9_status"
+      ],
+      "type": "object"
+    },
     "contractor_tax_review": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -1794,6 +1832,7 @@
               "enum": [
                 "contractor_services",
                 "legal_services",
+                "rent",
                 "outside_box_one",
                 "unknown"
               ],
