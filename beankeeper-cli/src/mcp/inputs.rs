@@ -1395,6 +1395,9 @@ pub(crate) enum ReportOptions {
     BalanceSheet(BalanceSheetInput),
     /// Summarise Schedule C tags, including unmapped and untagged activity.
     ScheduleC(TaxPeriodInput),
+    /// Prepare Form 1065 page 1, Schedules K, M-1 and M-2, and each partner's Schedule K-1; it is not a filed form.
+    #[serde(rename = "form-1065", alias = "1065")]
+    Form1065(Form1065Input),
     /// Summarise vendor payments from payee metadata against a threshold; it is not a filed form.
     #[serde(rename = "1099", alias = "1099-nec")]
     Vendor1099(Vendor1099Input),
@@ -1574,6 +1577,12 @@ pub(crate) struct TaxPeriodInput {
     #[serde(default, deserialize_with = "deserialize_optional_currency")]
     #[schemars(with = "Option<Text<Currency>>")]
     pub currency: Option<Currency>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Form1065Input {
+    pub year: crate::db::tax_facts::FactYear,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]

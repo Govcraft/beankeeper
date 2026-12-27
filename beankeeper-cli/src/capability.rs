@@ -113,6 +113,7 @@ mod tests {
             ("backup", Capability::Admin),
             ("restore", Capability::Admin),
             ("report.schedule-c", Capability::Read),
+            ("report.form-1065", Capability::Read),
             ("report.1099", Capability::Read),
             ("report", Capability::Read),
         ] {

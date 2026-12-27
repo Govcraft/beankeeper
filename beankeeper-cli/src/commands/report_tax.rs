@@ -1,6 +1,7 @@
 //! Tax-oriented book summaries built from existing entry tags and metadata.
 
 mod nonvendor;
+mod partnership;
 mod schedule;
 mod vendors;
 
@@ -22,6 +23,7 @@ use crate::error::CliError;
 use crate::output::json::serialize_display;
 
 pub use super::report_dates::DateRange as Period;
+pub(super) use partnership::render as render_partnership;
 pub use schedule::{ScheduleRow, ScheduleSummary, render_csv as render_schedule_c_csv};
 pub use vendors::{VendorRow, VendorSummary, VendorThreshold, render_csv as render_vendors_csv};
 

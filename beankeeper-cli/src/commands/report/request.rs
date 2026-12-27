@@ -7,6 +7,7 @@ use super::{AccountSelector, ChartRequest, DateRange, DateWindow, ReportRequest}
 use crate::cli::{BudgetVarianceArgs, CalendarDateArg, ReportCommand, ReportMonth};
 use crate::commands::{
     report_aging::AgingRequest,
+    report_cash_basis::BasisMode,
     report_periods::{CompareArg, PeriodArg},
     report_reconciliation::ReconciliationSelection,
     report_tax::{TaxArgs, VendorMinimum},
@@ -16,6 +17,7 @@ use crate::db::{
     BudgetCoverage, BudgetMonths,
     companies::CompanySlug,
     metadata_filter::{self, MetadataFilter},
+    tax_facts::FactYear,
 };
 use crate::error::CliError;
 use crate::operation::Operation;
@@ -216,7 +218,7 @@ pub(crate) enum ReportQuery {
     IncomeStatement {
         scope: ReportScope,
         window: ReportWindow,
-        basis: super::super::report_cash_basis::BasisMode,
+        basis: BasisMode,
     },
     BalanceSheet {
         scope: ReportScope,
@@ -230,6 +232,7 @@ pub(crate) enum ReportQuery {
         dates: DateRange,
         currency: Option<Currency>,
     },
+    Form1065(FactYear),
     Vendor1099 {
         dates: DateRange,
         currency: Option<Currency>,
@@ -280,6 +283,7 @@ impl ReportQuery {
             Self::BalanceSheet { .. } => Operation::ReportBalanceSheet,
             Self::TaxSummary { .. } => Operation::ReportTaxSummary,
             Self::ScheduleC { .. } => Operation::ReportScheduleC,
+            Self::Form1065(_) => Operation::ReportForm1065,
             Self::Vendor1099 { .. } => Operation::ReportVendor1099,
             Self::Ledger { .. } => Operation::ReportLedger,
             Self::BudgetVariance { .. } => Operation::ReportBudgetVariance,
@@ -394,11 +398,7 @@ impl TryFrom<&ReportCommand> for ReportQuery {
                 card_accounts,
             } => Self::IncomeStatement {
                 scope: scope(from, to, currency)?,
-                basis: super::super::report_cash_basis::BasisMode::resolve(
-                    *basis,
-                    *allow_incomplete,
-                    card_accounts.clone(),
-                )?,
+                basis: BasisMode::resolve(*basis, *allow_incomplete, card_accounts.clone())?,
                 window: (*period, *compare, account(explain_change)).try_into()?,
             },
             ReportCommand::BalanceSheet {
@@ -421,6 +421,7 @@ impl TryFrom<&ReportCommand> for ReportQuery {
                 let TaxSelection(dates, currency) = args.try_into()?;
                 Self::ScheduleC { dates, currency }
             }
+            ReportCommand::Form1065 { year } => Self::Form1065(*year),
             ReportCommand::Vendor1099(args) => return args.try_into(),
             ReportCommand::Ledger {
                 account,

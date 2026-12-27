@@ -810,6 +810,7 @@ is healthy. The next close records a certificate.
 | `bk report balance-sheet` | Assets, Liabilities, Equity sections (incl. computed retained earnings) and balance check as of a date |
 | `bk report tax-summary` | Entries grouped by tax category |
 | `bk report schedule-c` | Schedule C lines plus unmapped/untagged activity |
+| `bk report form-1065` | Form 1065 page 1, Schedules K, M-1 and M-2, and each partner's Schedule K-1 for 2025 or 2026 |
 | `bk report 1099` | Reportable vendor outflows grouped by vendor ID, counterparty, or payee |
 | `bk report budget-variance` | Budget vs actual comparison |
 | `bk report ledger` | General ledger / account statement with running balances |
@@ -1264,6 +1265,13 @@ the owners with `owner_basis_setup` and each year's facts with
 `owner_basis_year` first. Take opening figures from the prior return, and ask
 the owner who guarantees each partnership loan instead of assuming it. Report
 the figures as final only when `complete` is true. [Owner basis workflow](https://github.com/Govcraft/beankeeper/blob/main/docs/owner-basis.md)
+
+Use `report form-1065 --year 2025` or MCP `report` kind `form-1065` for a
+partnership return: page 1, Schedules K, M-1 and M-2, self-employment earnings,
+and each partner's Schedule K-1 with tax capital. It reads the owner basis setup,
+which needs a `line` on each ordinary account and each partner's `role` and
+`guaranteed_payments`. Settle everything in `unresolved` before reporting the
+figures as final. [Form 1065 guide](https://github.com/Govcraft/beankeeper/blob/main/docs/form-1065.md)
 
 Use `passive-loss worksheet --year 2025` or MCP `passive_loss_worksheet` for
 Schedule E results by property and the losses that Form 8582 allows or carries
