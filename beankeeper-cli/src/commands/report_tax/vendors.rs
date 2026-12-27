@@ -119,7 +119,7 @@ pub(super) fn build(
         grouped.entry(entry.transaction_id).or_default().push(entry);
     }
     for lines in grouped.into_values() {
-        if !reportable_vendor_outflow(&lines) {
+        if !reportable_vendor_outflow(&lines)? {
             continue;
         }
         let Some(identity) = vendor_identity(&lines)? else {
@@ -191,12 +191,27 @@ struct VendorIdentity {
     address: Option<String>,
 }
 
-fn reportable_vendor_outflow(lines: &[&TaxEntry]) -> bool {
+fn reportable_vendor_outflow(lines: &[&TaxEntry]) -> Result<bool, CliError> {
+    if processor_settled(lines) {
+        return Ok(false);
+    }
+    // Classified cash settles the direction. Without it, a customer paying an
+    // invoice and a vendor being paid for equipment have the same shape.
+    if lines.iter().any(|entry| entry.is_cash) {
+        let mut paid = 0;
+        let mut received = 0;
+        for entry in lines.iter().filter(|entry| entry.is_cash) {
+            let side = if entry.direction.is_debit() {
+                &mut received
+            } else {
+                &mut paid
+            };
+            add(side, entry.amount)?;
+        }
+        return Ok(paid > received);
+    }
     let credits_asset = lines.iter().any(|entry| {
         entry.direction == DebitOrCredit::Credit && entry.account_type == AccountType::Asset
-    });
-    let credits_liability = lines.iter().any(|entry| {
-        entry.direction == DebitOrCredit::Credit && entry.account_type == AccountType::Liability
     });
     let credits_revenue = lines.iter().any(|entry| {
         entry.direction == DebitOrCredit::Credit && entry.account_type == AccountType::Revenue
@@ -204,16 +219,7 @@ fn reportable_vendor_outflow(lines: &[&TaxEntry]) -> bool {
     let debits_asset = lines
         .iter()
         .any(|entry| entry.direction.is_debit() && entry.account_type == AccountType::Asset);
-    if credits_revenue && debits_asset {
-        return false;
-    }
-    if !credits_asset && credits_liability {
-        return false;
-    }
-    if processor_settled(lines) {
-        return false;
-    }
-    credits_asset
+    Ok(credits_asset && !(credits_revenue && debits_asset))
 }
 
 fn processor_settled(lines: &[&TaxEntry]) -> bool {
@@ -253,13 +259,13 @@ fn vendor_identity(lines: &[&TaxEntry]) -> Result<Option<VendorIdentity>, CliErr
         .map(normalize_payee)
         .filter(|value| !value.is_empty());
     let counterparty_id = first
-        .counterparty_id
+        .vendor_party_id
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(ToOwned::to_owned);
     let counterparty_name = first
-        .counterparty_name
+        .vendor_party_name
         .as_deref()
         .map(normalize_payee)
         .filter(|value| !value.is_empty());
