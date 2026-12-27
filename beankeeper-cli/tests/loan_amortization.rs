@@ -505,3 +505,155 @@ fn closed_period_payment_is_rejected_without_a_posting() -> TestResult {
     assert_eq!(ledger.transaction_count()?, 0);
     Ok(())
 }
+
+const LENDER_CSV: &str = "Date,Payment,Principal,Interest,Balance\n\
+    2025-06-15,865.00,623.50,241.50,40776.50\n\
+    2025-07-15,865.00,627.14,237.86,40149.36\n";
+
+impl Ledger {
+    fn lender_schedule(&self, content: &str) -> Result<String, Box<dyn Error>> {
+        let path = self.path.with_file_name("lender.csv");
+        std::fs::write(&path, content)?;
+        Ok(path.to_str().ok_or("temporary path is not UTF-8")?.into())
+    }
+
+    fn pay_second(&self, flags: &[&str]) -> Result<Output, Box<dyn Error>> {
+        Ok(self
+            .command()?
+            .args(["loan", "pay", "--company", "acme"])
+            .args(["--liability", "2000", "--interest-account", "5000"])
+            .args(["--paying-account", "1000", "--reference", "FORD-2"])
+            .args(["--payment-number", "2"])
+            .args(flags)
+            .output()?)
+    }
+
+    fn only_transaction(&self) -> Result<Value, Box<dyn Error>> {
+        let shown = envelope(
+            &self
+                .command()?
+                .args(["--company", "acme", "txn", "show", "1"])
+                .output()?,
+        )?;
+        Ok(shown["data"][0].clone())
+    }
+}
+
+fn split(transaction: &Value) -> Vec<(&str, i64)> {
+    transaction["entries"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| Some((entry["account_code"].as_str()?, entry["amount"].as_i64()?)))
+        .collect()
+}
+
+const SECOND_SPLIT: [(&str, i64); 3] = [("2000", 62_714), ("5000", 23_786), ("1000", 86_500)];
+
+#[test]
+fn fixed_payment_posts_the_lender_split() -> TestResult {
+    let ledger = Ledger::new()?;
+    let terms = ["--principal", "41400", "--rate", "7", "--payment", "865"];
+    let schedule = envelope(
+        &command()?
+            .args(["loan", "schedule", "--json"])
+            .args(terms)
+            .output()?,
+    )?;
+    assert_eq!(schedule["data"]["months"], 57);
+    assert_eq!(schedule["data"]["regular_payment_display"], "865.00");
+    assert!(schedule["data"]["payments"][0].get("due_on").is_none());
+    envelope(&ledger.pay_second(&[&terms[..], &["--date", "2025-07-15"]].concat())?)?;
+    assert_eq!(split(&ledger.only_transaction()?), SECOND_SPLIT);
+    Ok(())
+}
+
+#[test]
+fn lender_schedule_posts_the_printed_split_on_its_due_date() -> TestResult {
+    let ledger = Ledger::new()?;
+    let path = ledger.lender_schedule(LENDER_CSV)?;
+    let schedule = envelope(
+        &command()?
+            .args(["loan", "schedule", "--json", "--lender-schedule", &path])
+            .output()?,
+    )?;
+    let data = &schedule["data"];
+    assert_eq!(data["principal_display"], "41400.00");
+    assert_eq!(data["months"], 2);
+    assert!(data.get("annual_rate").is_none());
+    assert_eq!(data["payments"][1]["due_on"], "2025-07-15");
+    let table = command()?
+        .args(["loan", "schedule", "--lender-schedule", &path])
+        .output()?;
+    let text = String::from_utf8(table.stdout)?;
+    assert!(text.contains("First payment: 865.00 USD"));
+    assert!(text.contains("2025-07-15"));
+
+    envelope(&ledger.pay_second(&["--lender-schedule", &path])?)?;
+    let transaction = ledger.only_transaction()?;
+    assert_eq!(transaction["date"], "2025-07-15");
+    assert_eq!(split(&transaction), SECOND_SPLIT);
+    Ok(())
+}
+
+#[test]
+fn explicit_date_overrides_the_lender_due_date() -> TestResult {
+    let ledger = Ledger::new()?;
+    let path = ledger.lender_schedule(LENDER_CSV)?;
+    envelope(&ledger.pay_second(&["--lender-schedule", &path, "--date", "2025-07-17"])?)?;
+    assert_eq!(ledger.only_transaction()?["date"], "2025-07-17");
+    Ok(())
+}
+
+#[test]
+fn unusable_lender_schedules_name_the_problem_without_posting() -> TestResult {
+    let ledger = Ledger::new()?;
+    for (content, message) in [
+        // The calculator's own CSV holds minor units and no dates.
+        (
+            "number,payment,principal,interest,balance\n1,333,333,0,667\n",
+            "no 'date' column",
+        ),
+        (
+            "date,payment,principal,interest,balance\n",
+            "lender schedule has no payments",
+        ),
+        (
+            "date,payment,principal,interest,balance\n2025-06-15,865.00,623.50,241.50,40776.50\n2025-07-15,865.00,627.14,237.86,40149.37\n",
+            "payment 2: balance is not",
+        ),
+        (
+            "date,payment,principal,interest,balance\n06/15/2025,865.00,623.50,241.50,40776.50\n",
+            "payment 1: invalid date",
+        ),
+        (
+            "date,payment,principal,interest,balance\n2025-06-15,865.001,623.50,241.50,40776.50\n",
+            "payment 1:",
+        ),
+    ] {
+        let path = ledger.lender_schedule(content)?;
+        let output = ledger.pay_second(&["--lender-schedule", &path])?;
+        let stderr = String::from_utf8(output.stderr)?;
+        assert_eq!(output.status.code(), Some(3), "{stderr}");
+        assert!(stderr.contains(message), "{stderr}");
+    }
+    assert_eq!(ledger.transaction_count()?, 0);
+    Ok(())
+}
+
+#[test]
+fn loan_terms_need_one_complete_source() -> TestResult {
+    let ledger = Ledger::new()?;
+    let path = ledger.lender_schedule(LENDER_CSV)?;
+    for args in [
+        &["--principal", "41400", "--rate", "7"][..],
+        &["--rate", "7", "--months", "57"],
+        &["--lender-schedule", &path, "--rate", "7"],
+    ] {
+        let output = command()?.args(["loan", "schedule"]).args(args).output()?;
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+    }
+    let undated = ledger.pay_second(TERMS)?;
+    assert_eq!(undated.status.code(), Some(2));
+    Ok(())
+}

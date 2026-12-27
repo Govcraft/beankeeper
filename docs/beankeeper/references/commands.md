@@ -1589,13 +1589,17 @@ Find orphaned intercompany correlations. Does not require `--company` (scans all
 
 ```bash
 bk loan schedule --principal 200000 --rate 6 --months 360 --currency USD --json
+bk loan schedule --principal 41400 --rate 7 --payment 865
+bk loan schedule --lender-schedule truck-loan.csv
 ```
 
 | Flag | Meaning |
 |------|---------|
 | `--principal AMOUNT` | Required original principal, positive major currency units |
 | `--rate PERCENT` | Required nominal annual percentage, 0 through 100, up to four decimal places |
-| `--months N` | Required number of monthly payments, 1 through 1,200 |
+| `--months N` | Number of monthly payments, 1 through 1,200. Required without `--payment` |
+| `--payment AMOUNT` | Lender's fixed monthly payment, used instead of the calculated one |
+| `--lender-schedule FILE` | Lender's schedule as CSV, or `-` for stdin. Replaces the four flags above |
 | `--currency CODE` | Currency; defaults to `BEANKEEPER_CURRENCY`, then USD |
 
 No company or database is needed. `loan schedule` does not open, create, or
@@ -1612,18 +1616,35 @@ regular payment is at least one minor unit and payments cap at the remaining
 principal plus interest, so very small loans can finish early. Zero-rate loans
 are supported. All CLI monetary values, including totals, must fit `i64`.
 
+With `--payment` and no `--months`, payments continue until the loan is repaid,
+and the last one is smaller. With both, the last payment of the term clears the
+whole remaining balance, so it can be a balloon. The payment must cover each
+month's interest. Lenders round interest in their own ways, so a calculated split
+can differ from the lender's by a cent or two. Use `--lender-schedule` when the
+books must match exactly.
+
+`--lender-schedule` uses the lender's figures exactly as printed. The CSV needs a
+header row with `date`, `payment`, `principal`, `interest` and `balance`, in any
+order; other columns are ignored. Dates are `YYYY-MM-DD` and amounts are plain
+major currency units, such as `865.00`. Payments can vary and the schedule can end
+before payoff. The command rejects a row whose principal and interest do not add
+up to the payment, whose balance does not follow from the row above, or whose date
+is earlier than the row above. The original principal is the first balance plus
+the first principal. Table output adds the due dates. The CSV output of
+`loan schedule` has minor units and no dates, so it is not a lender schedule.
+
 ### `bk loan pay`
 
-Accepts all schedule flags plus the required flags below, and requires a
+Accepts the schedule flags plus the required flags below, and requires a
 company through `--company` or `BEANKEEPER_COMPANY`.
 
 | Flag | Meaning |
 |------|---------|
-| `--payment-number N` | One-based payment number present in the calculated schedule |
+| `--payment-number N` | One-based payment number present in the schedule |
 | `--liability CODE` | Existing liability account, debited for principal |
 | `--interest-account CODE` | Existing expense account, debited for interest |
 | `--paying-account CODE` | Existing asset account, credited for the payment total |
-| `--date YYYY-MM-DD` | Transaction date |
+| `--date YYYY-MM-DD` | Transaction date. Optional with `--lender-schedule`, where it defaults to the due date |
 | `--reference KEY` | Nonempty unique reference for this loan and payment |
 | `--on-conflict error\|skip` | Duplicate reference behavior, default `error` |
 
@@ -1631,6 +1652,10 @@ company through `--company` or `BEANKEEPER_COMPANY`.
 bk --company acme loan pay --principal 200000 --rate 6 --months 360 \
   --payment-number 1 --liability 2000 --interest-account 5100 \
   --paying-account 1000 --date 2026-11-20 --reference mortgage-2026-11 --json
+
+bk --company acme loan pay --lender-schedule truck-loan.csv \
+  --payment-number 1 --liability 2100 --interest-account 5100 \
+  --paying-account 1000 --reference truck-2025-06 --json
 ```
 
 Posts through the existing transaction validation and atomic audited path;
@@ -1642,10 +1667,10 @@ the posted entries. Retry with the same reference; `skip` reports the existing
 transaction and does not promise its terms match the supplied calculation.
 
 No loan records or schema migrations are introduced. Both commands are
-stateless: original terms and payment number are explicit, payment order is
+stateless: the terms or lender schedule and the payment number are explicit, payment order is
 not enforced, and liability balances are not used to recalculate payments.
-Persistent loan tracking, extra payments, fees, daily interest and variable
-rates are outside scope. These commands do not add MCP tools.
+Persistent loan tracking and fees are outside scope. The calculator does not
+cover extra payments, daily interest or variable rates; a lender schedule can. These commands do not add MCP tools.
 
 ## Budgets
 

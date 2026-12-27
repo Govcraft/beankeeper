@@ -14,6 +14,7 @@ releases use `beankeeper-cli-vX.Y.Z`; library releases have independent versions
 - `bk verify` checks owner basis records against the audit history as `owner_basis`.
 - `bk contractor-tax profile` and MCP `contractor_tax_profile` record a vendor classification with `missing` or `masked` W-9 status without storing a full taxpayer ID. The worksheet can classify those vendors and flags `missing_w9`.
 - Contractor-tax reviews accept `service_use: rent` and the worksheet totals Form 1099-MISC Box 1 rent separately from 1099-NEC. Rent paid to a corporation is excluded.
+- `bk loan schedule` and `bk loan pay` can follow the lender: `--payment` sets its fixed monthly payment, and `--lender-schedule` reads its printed schedule from CSV and uses every split and due date as is.
 
 ### Fixed
 
