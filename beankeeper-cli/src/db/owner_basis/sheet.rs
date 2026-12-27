@@ -68,6 +68,8 @@ pub enum FindingKind {
     OpeningCapital,
     /// Opening liability shares without a recourse and nonrecourse split.
     OpeningLiabilities,
+    /// A partner left, and the ledger has liability shares at year end only.
+    DepartureLiabilities,
 }
 
 /// One fact to fix, or to know, before relying on the figures.

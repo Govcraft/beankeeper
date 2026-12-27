@@ -207,7 +207,7 @@ impl<'a> YearRoll<'a> {
         }
         let (accounts, mut totals) = self.totals()?;
         let interest = self.settle_signs(&mut totals)?;
-        let weights = self.weights()?;
+        let weights = ownership_weights(self.setup, self.start, self.end)?;
         let shares = self.owner_shares(&totals, interest, &weights)?;
         self.check_interests(&shares)?;
 
@@ -358,41 +358,6 @@ impl<'a> YearRoll<'a> {
         Ok(interest.min(0))
     }
 
-    /// Days in the year that start a different split of units.
-    fn change_dates(&self) -> Vec<NaiveDate> {
-        let mut dates: Vec<NaiveDate> = self
-            .setup
-            .owners
-            .iter()
-            .flat_map(|owner| &owner.interests)
-            .map(|interest| interest.from)
-            .filter(|date| *date > self.start && *date <= self.end)
-            .collect();
-        dates.sort_unstable();
-        dates.dedup();
-        dates
-    }
-
-    fn weights(&self) -> Result<Vec<i128>, CliError> {
-        let mut starts = vec![self.start];
-        starts.extend(self.change_dates());
-        let mut stretches = Vec::new();
-        for (index, start) in starts.iter().enumerate() {
-            let until = match starts.get(index + 1) {
-                Some(next) => *next,
-                None => self
-                    .end
-                    .checked_add_days(Days::new(1))
-                    .ok_or_else(overflow)?,
-            };
-            stretches.push(Stretch {
-                days: u32::try_from((until - *start).num_days()).map_err(|_| overflow())?,
-                units: self.setup.units(*start),
-            });
-        }
-        daily_weights(&stretches, self.setup.owners.len())
-    }
-
     /// Give each owner a share of every item, plus their own money movements.
     fn owner_shares(
         &mut self,
@@ -415,7 +380,8 @@ impl<'a> YearRoll<'a> {
         for row in &self.facts.allocations {
             all.entry(row.item).or_default();
         }
-        let varying = self.setup.entity.is_partnership() && !self.change_dates().is_empty();
+        let varying = self.setup.entity.is_partnership()
+            && !change_dates(self.setup, self.start, self.end).is_empty();
         for (item, total) in all {
             let special = self.facts.allocations.iter().find(|row| row.item == item);
             let parts = if let Some(row) = special {
@@ -678,7 +644,7 @@ impl<'a> YearRoll<'a> {
         shares: &[OwnerShare],
         weights: &[i128],
     ) -> Result<(), CliError> {
-        if !self.change_dates().is_empty() {
+        if !change_dates(self.setup, self.start, self.end).is_empty() {
             return Ok(());
         }
         let paid: Vec<Cents> = shares.iter().map(OwnerShare::distributed).collect();
@@ -941,6 +907,42 @@ impl<'a> YearRoll<'a> {
         }
         Ok((uses, closing))
     }
+}
+
+/// Days after the first that start a different split of units.
+fn change_dates(setup: &BasisSetup, start: NaiveDate, end: NaiveDate) -> Vec<NaiveDate> {
+    let mut dates: Vec<NaiveDate> = setup
+        .owners
+        .iter()
+        .flat_map(|owner| &owner.interests)
+        .map(|interest| interest.from)
+        .filter(|date| *date > start && *date <= end)
+        .collect();
+    dates.sort_unstable();
+    dates.dedup();
+    dates
+}
+
+/// Weights of every owner for a tax year, by units and days held.
+pub(super) fn ownership_weights(
+    setup: &BasisSetup,
+    start: NaiveDate,
+    end: NaiveDate,
+) -> Result<Vec<i128>, CliError> {
+    let mut starts = vec![start];
+    starts.extend(change_dates(setup, start, end));
+    let mut stretches = Vec::new();
+    for (index, start) in starts.iter().enumerate() {
+        let until = match starts.get(index + 1) {
+            Some(next) => *next,
+            None => end.checked_add_days(Days::new(1)).ok_or_else(overflow)?,
+        };
+        stretches.push(Stretch {
+            days: u32::try_from((until - *start).num_days()).map_err(|_| overflow())?,
+            units: setup.units(*start),
+        });
+    }
+    daily_weights(&stretches, setup.owners.len())
 }
 
 fn items(amounts: &BTreeMap<BasisItem, Cents>) -> Result<Vec<ItemAmount>, CliError> {

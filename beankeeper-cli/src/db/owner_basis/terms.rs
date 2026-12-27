@@ -445,6 +445,29 @@ impl BasisOwner {
             .chain(self.loans.iter().map(|loan| &loan.account))
     }
 
+    /// First and last day of a period on which this owner holds units.
+    pub(super) fn days_held(
+        &self,
+        from: NaiveDate,
+        to: NaiveDate,
+    ) -> Option<(NaiveDate, NaiveDate)> {
+        let ends = self
+            .interests
+            .iter()
+            .skip(1)
+            .map(|next| next.from.pred_opt().unwrap_or(next.from))
+            .chain([to]);
+        let mut stretches = self
+            .interests
+            .iter()
+            .zip(ends)
+            .filter(|(row, _)| row.units > 0)
+            .map(|(row, until)| (row.from.max(from), until.min(to)))
+            .filter(|(start, until)| start <= until);
+        let (start, until) = stretches.next()?;
+        Some((start, stretches.last().map_or(until, |(_, until)| until)))
+    }
+
     fn units(&self, date: NaiveDate) -> u64 {
         self.interests
             .iter()

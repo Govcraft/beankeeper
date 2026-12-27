@@ -155,15 +155,20 @@ fn partner_rows(partner: &PartnerK1) -> Vec<Row> {
             shares.recourse_minor,
         ));
     }
-    let shares = &partner.ending_liabilities;
-    let capital = &partner.capital;
-    rows.extend([
-        row(
+    if let Some(shares) = &partner.ending_liabilities {
+        rows.push(row(
             "K1",
             "Ending nonrecourse liabilities",
             shares.nonrecourse_minor,
-        ),
-        row("K1", "Ending recourse liabilities", shares.recourse_minor),
+        ));
+        rows.push(row(
+            "K1",
+            "Ending recourse liabilities",
+            shares.recourse_minor,
+        ));
+    }
+    let capital = &partner.capital;
+    rows.extend([
         row("L", "Beginning capital account", capital.beginning_minor),
         row(
             "L",

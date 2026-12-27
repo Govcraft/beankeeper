@@ -209,6 +209,7 @@ impl Share {
         self.guaranteed.health += partner.guaranteed.health;
         self.self_employment += partner.self_employment;
         self.distributions += partner.distributions;
+        self.relief += partner.relief;
     }
 
     pub(super) fn amount(&self, item: BasisItem) -> Cents {
@@ -323,13 +324,14 @@ impl Share {
                 self.nondeductible(),
             ),
             row("19a", "19", None, "Distributions", self.distributions),
-            Row {
-                line: None,
-                number: "19",
-                code: Some("D"),
-                title: "Deemed distributions from a lower share of liabilities",
-                amount: self.relief,
-            },
+            // Schedule K line 19a combines both kinds of box 19 money.
+            row(
+                "19a",
+                "19",
+                Some("D"),
+                "Deemed distributions from a lower share of liabilities",
+                self.relief,
+            ),
             row(
                 "21",
                 "21",

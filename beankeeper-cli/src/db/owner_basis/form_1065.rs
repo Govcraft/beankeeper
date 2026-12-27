@@ -6,11 +6,13 @@
 mod page;
 mod share;
 
+use chrono::NaiveDate;
 use serde::Serialize;
 
 use super::{
     BasisItem, BasisOwner, BasisSetup, BasisWorksheet, BasisYearFacts, Finding, FindingKind,
-    OwnerResult, OwnerSheet, PartnerRole, TaxBooks, roll::percent,
+    OwnerResult, OwnerSheet, PartnerRole, TaxBooks,
+    roll::{ownership_weights, percent},
 };
 use crate::{
     db::{
@@ -79,14 +81,18 @@ pub struct PartnerK1 {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<PartnerRole>,
-    /// Item J: share of units on the first day of the tax year, in percent.
+    /// Item J: share of units on the first day of the tax year, or on admission
+    /// for a partner who joined later, in percent.
     pub beginning_percent: String,
-    /// Item J: share of units on December 31, in percent.
+    /// Item J: share of units on December 31, or just before leaving for a
+    /// partner who left earlier, in percent.
     pub ending_percent: String,
     /// Left out when the setup's opening shares have no recourse split.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub beginning_liabilities: Option<LiabilityShares>,
-    pub ending_liabilities: LiabilityShares,
+    /// Left out for a partner who left during the year.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ending_liabilities: Option<LiabilityShares>,
     pub capital: CapitalAccount,
     /// Part III. Boxes without an amount are left out.
     pub boxes: Vec<K1Box>,
@@ -286,6 +292,7 @@ impl Return<'_> {
         self.check_roles();
         let mut notices = self.worksheet.notices.clone();
         self.note_openings(&mut notices)?;
+        let schedules = self.partners(&partners, &mut notices)?;
         Ok(Form1065 {
             year: self.worksheet.year,
             currency: self.worksheet.currency,
@@ -295,7 +302,7 @@ impl Return<'_> {
             net_income_per_return_minor: minor(business.analysis())?,
             schedule_m1: self.schedule_m1(&business)?,
             schedule_m2: self.schedule_m2(&business)?,
-            partners: self.partners(&partners)?,
+            partners: schedules,
             page_1_sources: page.sources,
             complete: self.unresolved.is_empty(),
             unresolved: self.unresolved,
@@ -413,19 +420,32 @@ impl Return<'_> {
         Ok(lines.0)
     }
 
-    /// Weights that follow how page 1 income is shared, or the year-end units
-    /// when that income gives no usable ratio.
+    /// First and last day of the tax year.
+    fn days(&self) -> Result<(NaiveDate, NaiveDate), CliError> {
+        let (january, end) = self.worksheet.year.range()?;
+        Ok((self.setup.first_day(january, end), end))
+    }
+
+    /// Weights that share a part of page 1 income: the recorded allocation of
+    /// ordinary income when it gives a usable ratio, or the units held.
     fn ordinary_weights(&self, partners: &[Share]) -> Result<Vec<i128>, CliError> {
-        let shares: Vec<Cents> = partners
-            .iter()
-            .map(|partner| partner.amount(BasisItem::OrdinaryIncome))
-            .collect();
-        let total: Cents = shares.iter().sum();
-        if total != 0 && shares.iter().all(|share| share * total >= 0) {
-            return Ok(shares.into_iter().map(Cents::abs).collect());
+        let allocated = self
+            .facts
+            .into_iter()
+            .flat_map(|facts| &facts.allocations)
+            .any(|row| row.item == BasisItem::OrdinaryIncome);
+        if allocated {
+            let shares: Vec<Cents> = partners
+                .iter()
+                .map(|partner| partner.amount(BasisItem::OrdinaryIncome))
+                .collect();
+            let total: Cents = shares.iter().sum();
+            if total != 0 && shares.iter().all(|share| share * total >= 0) {
+                return Ok(shares.into_iter().map(Cents::abs).collect());
+            }
         }
-        let (_, end) = self.worksheet.year.range()?;
-        Ok(self.setup.units(end).into_iter().map(i128::from).collect())
+        let (first, end) = self.days()?;
+        ownership_weights(self.setup, first, end)
     }
 
     fn schedule_m1(&self, business: &Share) -> Result<Vec<Line>, CliError> {
@@ -536,11 +556,14 @@ impl Return<'_> {
         Ok(lines.0)
     }
 
-    fn partners(&self, shares: &[Share]) -> Result<Vec<PartnerK1>, CliError> {
-        let (january, end) = self.worksheet.year.range()?;
-        let first = self.setup.units(self.setup.first_day(january, end));
-        let last = self.setup.units(end);
-        let held = |units: &[u64], index: usize| {
+    fn partners(
+        &self,
+        shares: &[Share],
+        notices: &mut Vec<Finding>,
+    ) -> Result<Vec<PartnerK1>, CliError> {
+        let (first, end) = self.days()?;
+        let held = |date: NaiveDate, index: usize| {
+            let units = self.setup.units(date);
             percent(
                 units[index].into(),
                 units.iter().copied().map(i128::from).sum(),
@@ -559,14 +582,30 @@ impl Return<'_> {
                 Some(previous) => Some(LiabilityShares::read(previous, index)?),
                 None => (owner.opening_liabilities_minor == 0).then(LiabilityShares::default),
             };
+            let (admitted, left) = owner.days_held(first, end).unwrap_or((first, end));
+            let ending_liabilities = if left == end {
+                Some(LiabilityShares::read(self.worksheet, index)?)
+            } else {
+                notices.push(
+                    Finding::new(
+                        FindingKind::DepartureLiabilities,
+                        self.worksheet.year,
+                        "This partner left during the year. Enter the share of liabilities \
+                         immediately before leaving in item K1, because the ledger has shares at \
+                         year end only.",
+                    )
+                    .owner(&owner.id),
+                );
+                None
+            };
             partners.push(PartnerK1 {
                 owner: owner.id.clone(),
                 name: owner.name.clone(),
                 role: owner.role,
-                beginning_percent: held(&first, index),
-                ending_percent: held(&last, index),
+                beginning_percent: held(admitted, index),
+                ending_percent: held(left, index),
                 beginning_liabilities,
-                ending_liabilities: LiabilityShares::read(self.worksheet, index)?,
+                ending_liabilities,
                 capital: capital.sheet()?,
                 boxes: share.boxes()?,
             });

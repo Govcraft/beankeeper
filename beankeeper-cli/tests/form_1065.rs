@@ -422,7 +422,10 @@ fn each_partner_gets_a_schedule_k1() -> TestResult {
     );
     assert_eq!(later["beginning_liabilities"], quinn["ending_liabilities"]);
     assert_eq!(part(later, "19", Some("D")), Some(150_000));
-    assert_eq!(line(&next["schedule_k"], "19a"), None);
+    // The lower share of the loan is a deemed distribution, not a capital one.
+    assert_eq!(line(&next["schedule_k"], "19a"), Some(150_000));
+    assert_eq!(line(&next["schedule_m2"], "6"), Some(0));
+    assert_eq!(later["capital"]["distributions_minor"], 0);
     Ok(())
 }
 
@@ -466,6 +469,78 @@ fn missing_facts_leave_the_return_provisional() -> TestResult {
     );
     assert_eq!(report["partners"][0]["capital"]["ending_minor"], 1_900_600);
     assert_eq!(line(&report["schedule_m2"], "9"), Some(3_106_000));
+    Ok(())
+}
+
+#[test]
+fn partners_who_join_or_leave_show_the_percentage_they_held() -> TestResult {
+    let books = books()?;
+    let mut sold = setup();
+    sold["owners"][1]["interests"] = json!([
+        {"from": "2020-01-01", "units": 40}, {"from": "2025-07-01", "units": 0}
+    ]);
+    sold["owners"].as_array_mut().ok_or("owners")?.push(json!({
+        "id": "ray", "name": "Ray", "role": "limited", "opening_basis_minor": 0,
+        "interests": [{"from": "2025-07-01", "units": 40}]
+    }));
+    books.accept("setup", &sold)?;
+
+    let report = books.report("2025")?;
+    let (quinn, ray) = (&report["partners"][1], &report["partners"][2]);
+    for partner in [quinn, ray] {
+        assert_eq!(partner["beginning_percent"], "40.000000");
+        assert_eq!(partner["ending_percent"], "40.000000");
+    }
+    // Only year-end shares are known, so the seller's are left to the preparer.
+    assert_eq!(quinn["ending_liabilities"], Value::Null);
+    assert_eq!(ray["ending_liabilities"]["nonrecourse_minor"], 80_000);
+    let notices = report["notices"].as_array().ok_or("notices")?;
+    let departed: Vec<&Value> = notices
+        .iter()
+        .filter(|row| row["kind"] == "departure_liabilities")
+        .map(|row| &row["owner"])
+        .collect();
+    assert_eq!(departed, ["quinn"]);
+
+    // The seller is no longer a partner in the next year.
+    let next = books.report("2026")?;
+    assert_eq!(next["partners"][1]["beginning_percent"], "0.000000");
+    assert_eq!(next["partners"][1]["ending_percent"], "0.000000");
+    assert!(!kinds(&next["notices"]).contains(&"departure_liabilities"));
+    Ok(())
+}
+
+#[test]
+fn a_property_gain_is_shared_by_units_or_the_recorded_allocation() -> TestResult {
+    let books = Books::new(ACCOUNTS)?;
+    books.post("2025-02-01", "1000", "4000", "10000.00")?;
+    books.post("2025-02-02", "1000", "4900", "50000.00")?;
+    books.post("2025-03-01", "5000", "1000", "59999.50")?;
+    let owner = |id: &str, units: u64| {
+        json!({
+            "id": id, "name": id, "role": "general", "opening_basis_minor": 0,
+            "interests": [{"from": "2020-01-01", "units": units}]
+        })
+    };
+    let mut partners = setup();
+    partners["owners"] = json!([owner("pat", 1), owner("quinn", 2)]);
+    books.accept("setup", &partners)?;
+
+    // Box 1 rounds to 0.17 and 0.33, which is not the one to two split.
+    let report = books.report("2025")?;
+    let earned = |report: &Value, index: usize| part(&report["partners"][index], "14", Some("A"));
+    assert_eq!(earned(&report, 0), Some(17 - 1_666_667));
+    assert_eq!(earned(&report, 1), Some(33 - 3_333_333));
+
+    books.accept(
+        "year",
+        &json!({"year": 2025, "allocations": [{"item": "ordinary_income", "shares": [
+            {"owner": "pat", "amount_minor": 40}, {"owner": "quinn", "amount_minor": 10}
+        ]}]}),
+    )?;
+    let report = books.report("2025")?;
+    assert_eq!(earned(&report, 0), Some(40 - 4_000_000));
+    assert_eq!(earned(&report, 1), Some(10 - 1_000_000));
     Ok(())
 }
 
