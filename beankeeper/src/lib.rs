@@ -67,7 +67,8 @@ pub mod prelude {
     };
     pub use crate::error::BeanError;
     pub use crate::loan::{
-        AmortizationSchedule, AnnualRate, LoanError, LoanPayment, LoanTerm, LoanTerms,
+        AmortizationSchedule, AnnualRate, LenderPayment, LoanError, LoanPayment, LoanTerm,
+        LoanTerms,
     };
     pub use crate::reporting::{AccountBalance, TrialBalance};
     pub use crate::types::{

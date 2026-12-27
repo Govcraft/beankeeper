@@ -725,7 +725,7 @@ is healthy. The next close records a certificate.
 | `bk schedule create/list/run/cancel` | Manage pending recurring templates and post due occurrences |
 | `bk security create/list/price` | Register company securities and record dated prices |
 | `bk investment buy/sell/lots/holdings` | Post trades, inspect lot basis and value holdings |
-| `bk loan schedule/pay` | Calculate fixed-rate amortization or post one scheduled payment |
+| `bk loan schedule/pay` | Calculate fixed-rate amortization or read a lender's schedule, and post one scheduled payment |
 | `bk key init` | Create the local trust root inside an encrypted ledger |
 | `bk agent issue/list/revoke` | Issue attestations, inspect claims and revoke credentials |
 | `bk agent limit set/show/clear` | Manage per-agent, per-company/currency spend limits |
@@ -1561,7 +1561,21 @@ bk loan schedule --principal 200000 --rate 6 --months 360 --currency USD --json
 bk --company acme loan pay --principal 200000 --rate 6 --months 360 \
   --payment-number 1 --liability 2000 --interest-account 5100 \
   --paying-account 1000 --date 2026-11-20 --reference mortgage-2026-11 --json
+
+# The lender's fixed payment, until the loan is repaid
+bk loan schedule --principal 41400 --rate 7 --payment 865 --json
+
+# The lender's printed schedule; its due date is the transaction date
+bk --company acme loan pay --lender-schedule truck-loan.csv \
+  --payment-number 1 --liability 2100 --interest-account 5100 \
+  --paying-account 1000 --reference truck-2025-06 --json
 ```
+
+Prefer `--lender-schedule` when the lender's schedule is available, then
+`--payment` with the lender's payment, whose calculated split can differ from the
+lender's by a cent or two. The schedule is a CSV with the columns
+`date`, `payment`, `principal`, `interest` and `balance` in major currency units.
+Every row must add up and follow from the previous balance, or nothing posts.
 
 The calculator assumes monthly payments and nominal annual interest divided by
 twelve. `--rate` is a percentage from 0 to 100, with at most four decimal places;
@@ -1578,11 +1592,11 @@ detection. Reuse one unique reference per loan payment on every retry; add
 `loan.schedule` and `loan.pay`; pay returns the same created/skipped payload as
 `txn post`. Inspect the resulting split with `txn show`.
 
-There are no persistent loan records. Always reuse the original principal,
-rate and term with an explicit payment number. Verify the intended payment
+There are no persistent loan records. Always reuse the original terms or the
+same lender schedule with an explicit payment number. Verify the intended payment
 against the lender's statement: this helper does not infer payment order,
-check the liability balance, handle extra payments or calculate daily interest.
-Fees and variable rates are outside this feature. Schedule needs no ledger
+check the liability balance, or calculate extra payments, daily interest or
+variable rates. Use a lender schedule for those. Fees are outside this feature. Schedule needs no ledger
 unless an agent token is supplied, in which case normal token verification
 opens the database. Both commands are CLI-only; MCP tools are unchanged.
 

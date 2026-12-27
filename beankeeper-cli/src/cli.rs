@@ -1152,18 +1152,40 @@ pub struct LoanArgs {
     pub company: Option<CompanySlug>,
 }
 
-/// Original fixed-rate loan terms, shared by schedule and pay.
+/// Original loan terms or the lender's own schedule, shared by schedule and pay.
 #[derive(Args, Debug)]
 pub struct LoanCalculationArgs {
     /// Original principal in major currency units.
-    #[arg(long, allow_hyphen_values = true)]
-    pub principal: String,
+    #[arg(
+        long,
+        allow_hyphen_values = true,
+        required_unless_present = "lender_schedule"
+    )]
+    pub principal: Option<String>,
     /// Nominal annual percentage, 0 through 100, at most four decimal places.
+    #[arg(
+        long,
+        allow_hyphen_values = true,
+        required_unless_present = "lender_schedule"
+    )]
+    pub rate: Option<String>,
+    /// Monthly term, 1 through 1200. With --payment, omit it to pay until the
+    /// loan is repaid.
+    #[arg(long, required_unless_present_any = ["payment", "lender_schedule"])]
+    pub months: Option<u32>,
+    /// Lender's fixed monthly payment in major currency units, used instead of
+    /// the calculated payment.
     #[arg(long, allow_hyphen_values = true)]
-    pub rate: String,
-    /// Monthly term, 1 through 1200.
-    #[arg(long)]
-    pub months: u32,
+    pub payment: Option<String>,
+    /// Lender's schedule as CSV (- for stdin), used exactly as printed. Needs the
+    /// columns date, payment, principal, interest and balance, in major currency
+    /// units.
+    #[arg(
+        long,
+        value_name = "FILE",
+        conflicts_with_all = ["principal", "rate", "months", "payment"]
+    )]
+    pub lender_schedule: Option<InputSource>,
     /// Currency used to interpret and display amounts.
     #[arg(long)]
     pub currency: Option<Currency>,
@@ -1195,9 +1217,10 @@ pub struct LoanPayArgs {
     /// Asset account credited for the total payment.
     #[arg(long)]
     pub paying_account: String,
-    /// Payment transaction date (YYYY-MM-DD).
-    #[arg(long)]
-    pub date: CalendarDateArg,
+    /// Payment transaction date (YYYY-MM-DD). Defaults to the due date in the
+    /// lender's schedule.
+    #[arg(long, required_unless_present = "lender_schedule")]
+    pub date: Option<CalendarDateArg>,
     /// Unique reference for this loan and payment; reuse it safely on retries.
     #[arg(long)]
     pub reference: String,

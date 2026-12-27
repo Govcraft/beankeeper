@@ -1,7 +1,10 @@
 //! Exact integer amortization and rounding guarantees.
 
-use beankeeper::loan::{AnnualRate, LoanError, LoanTerm, LoanTerms};
+use beankeeper::loan::{
+    AmortizationSchedule, AnnualRate, LenderPayment, LoanError, LoanTerm, LoanTerms,
+};
 use beankeeper::types::Amount;
+use chrono::NaiveDate;
 
 fn terms(principal: i128, rate: &str, months: u32) -> Result<LoanTerms, LoanError> {
     LoanTerms::new(
@@ -142,4 +145,135 @@ fn large_amounts_use_checked_totals_instead_of_saturating() -> Result<(), LoanEr
         Err(LoanError::Overflow)
     );
     Ok(())
+}
+
+#[test]
+fn fixed_payment_follows_the_lender_until_payoff() -> Result<(), LoanError> {
+    // $41,400 at 7% with a lender payment of $865.00. The annuity payment is
+    // $868.73 for 56 months and $855.84 for 57.
+    let principal = Amount::new(4_140_000);
+    let payment = Amount::new(86_500);
+    let term = LoanTerm::to_repay(principal, "7".parse()?, payment)?;
+    assert_eq!(term.months(), 57);
+    let schedule = terms(4_140_000, "7", 57)?.schedule_with_payment(payment)?;
+    assert_eq!(schedule.regular_payment, payment);
+    for (number, principal, interest, balance) in [
+        (1, 62_350, 24_150, 4_077_650),
+        (2, 62_714, 23_786, 4_014_936),
+        (19, 69_232, 17_268, 2_891_049),
+    ] {
+        let row = &schedule.payments[number - 1];
+        assert_eq!(row.payment, payment);
+        assert_eq!(row.principal, Amount::new(principal));
+        assert_eq!(row.interest, Amount::new(interest));
+        assert_eq!(row.balance, Amount::new(balance));
+    }
+    let last = schedule.payments.last().ok_or(LoanError::InvalidTerm)?;
+    assert!(last.payment < payment);
+    assert_eq!(last.balance, Amount::ZERO);
+    Ok(())
+}
+
+#[test]
+fn fixed_payment_with_a_short_term_ends_in_a_balloon() -> Result<(), LoanError> {
+    // Interest only: 1% of 100,000 each month, then principal with the last one.
+    let schedule = terms(100_000, "12", 3)?.schedule_with_payment(Amount::new(1_000))?;
+    let paid: Vec<_> = schedule
+        .payments
+        .iter()
+        .map(|row| (row.payment.minor_units(), row.balance.minor_units()))
+        .collect();
+    assert_eq!(paid, [(1_000, 100_000), (1_000, 100_000), (101_000, 0)]);
+    assert_eq!(schedule.total_paid, Amount::new(103_000));
+    Ok(())
+}
+
+#[test]
+fn fixed_payments_that_cannot_repay_the_loan_are_rejected() -> Result<(), LoanError> {
+    let loan = terms(100_000, "12", 3)?;
+    for payment in [0, -1, 999] {
+        assert_eq!(
+            loan.schedule_with_payment(Amount::new(payment)),
+            Err(LoanError::InvalidPayment)
+        );
+    }
+    let to_repay =
+        |payment| LoanTerm::to_repay(Amount::new(100_000), "12".parse()?, Amount::new(payment));
+    assert_eq!(to_repay(999), Err(LoanError::InvalidPayment));
+    assert_eq!(to_repay(1_000), Err(LoanError::NotRepaid));
+    assert_eq!(to_repay(101_000)?.months(), 1);
+    Ok(())
+}
+
+fn lender_row(
+    day: u32,
+    payment: i128,
+    principal: i128,
+    interest: i128,
+    balance: i128,
+) -> LenderPayment {
+    LenderPayment {
+        due_on: NaiveDate::from_ymd_opt(2026, 1, day).unwrap_or_default(),
+        payment: Amount::new(payment),
+        principal: Amount::new(principal),
+        interest: Amount::new(interest),
+        balance: Amount::new(balance),
+    }
+}
+
+#[test]
+fn lender_schedule_keeps_the_printed_amounts() -> Result<(), LoanError> {
+    // Uneven payments and an unpaid remainder are the lender's to decide.
+    let rows = [
+        lender_row(1, 110, 100, 10, 900),
+        lender_row(15, 9, 0, 9, 900),
+    ];
+    let schedule = AmortizationSchedule::from_lender(&rows)?;
+    assert_eq!(schedule.regular_payment, Amount::new(110));
+    assert_eq!(schedule.total_interest, Amount::new(19));
+    assert_eq!(schedule.total_paid, Amount::new(119));
+    assert_eq!(schedule.payments[1].number, 2);
+    assert_eq!(schedule.payments[1].due_on, Some(rows[1].due_on));
+    assert_eq!(schedule.payments[1].balance, Amount::new(900));
+    Ok(())
+}
+
+#[test]
+fn lender_schedule_names_the_payment_that_does_not_agree() {
+    let first = lender_row(10, 110, 100, 10, 900);
+    for (second, error) in [
+        (
+            lender_row(11, 110, 100, 9, 800),
+            LoanError::UnbalancedPayment { number: 2 },
+        ),
+        (
+            lender_row(11, 110, 100, 10, 801),
+            LoanError::BalanceMismatch { number: 2 },
+        ),
+        (
+            lender_row(9, 110, 100, 10, 800),
+            LoanError::OutOfOrder { number: 2 },
+        ),
+        (
+            lender_row(11, 0, 0, 0, 900),
+            LoanError::InvalidLenderPayment { number: 2 },
+        ),
+        (
+            lender_row(11, 10, -1, 11, 901),
+            LoanError::InvalidLenderPayment { number: 2 },
+        ),
+    ] {
+        assert_eq!(
+            AmortizationSchedule::from_lender(&[first, second]),
+            Err(error)
+        );
+    }
+    assert_eq!(
+        AmortizationSchedule::from_lender(&[]),
+        Err(LoanError::EmptySchedule)
+    );
+    assert_eq!(
+        AmortizationSchedule::from_lender(&vec![lender_row(1, 1, 0, 1, 5); 1201]),
+        Err(LoanError::InvalidTerm)
+    );
 }
