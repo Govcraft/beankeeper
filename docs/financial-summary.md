@@ -111,10 +111,14 @@ of the payable selection.
   counting incoming and outgoing amounts without cancelling them. It includes
   cleared amounts awaiting reconciliation and handles partial reconciliations
   and later reconciliation dates. It does not assert bank-statement agreement.
-- `unreconciled_months` lists completed calendar months before the as-of date
-  with posted asset or liability activity in the report currency and no active
-  statement reconciliation. Each `months` item includes `account` (code),
-  `account_name`, currency, month dates and a repeatable `message`, such as
+- `unreconciled_months` lists finished statement periods before the as-of date
+  with posted activity in the report currency and no active statement
+  reconciliation. It covers cash accounts, accounts with a bank feed, and any
+  asset or liability account cleared or reconciled before. `bk reconcile list`
+  names the other accounts with activity. Periods follow the closing day of the
+  account's statements, or calendar months before the first one. Each `months`
+  item includes `account` (code), `account_name`, currency, period dates and a
+  repeatable `message`, such as
   "Checking (1000, USD) needs its October 2026 statement checked." Items are
   ordered most recent first, including the year to distinguish older statements.
   Plain CLI output lists these messages; CLI JSON and MCP return the same records.

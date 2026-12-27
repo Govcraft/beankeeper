@@ -2230,15 +2230,17 @@ mod company_scope_tests {
     }
 }
 
-/// Match existing clearings to one calendar-month statement.
+/// Match existing clearings to one account statement.
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReconcileStatement {
     company: Company,
     /// Code of the account the statement belongs to, as listed by `account_list`.
     account: Account,
-    /// Last calendar day of the statement month, as YYYY-MM-DD, such as 2026-01-31.
-    period_end: Text<crate::db::statement::StatementMonth>,
+    /// Closing date printed on the statement, as YYYY-MM-DD, such as 2026-01-31 or 2026-02-18.
+    period_end: Text<crate::db::periods::PeriodDate>,
+    /// First day the statement covers, as YYYY-MM-DD. Defaults to the first of the month when this statement and the previous one both close at a month-end, otherwise to the day after the previous statement. An account's first statement defaults to one monthly cycle.
+    period_start: Option<Text<crate::db::periods::PeriodDate>>,
     /// Ending balance printed on the statement, as a decimal in major units.
     statement_ending_balance: Amount,
     /// ISO 4217 currency of the statement. Defaults to `BEANKEEPER_CURRENCY` or USD.
@@ -2266,7 +2268,8 @@ impl TryFrom<ReconcileStatement> for crate::commands::reconcile::ReconcileReques
             input.company.into_inner(),
             StatementInput {
                 account: input.account.into_inner(),
-                month: input.period_end.into_inner(),
+                end: input.period_end.into_inner(),
+                start: input.period_start.map(Text::into_inner),
                 ending: input.statement_ending_balance.into_inner(),
                 currency: crate::request::CurrencySetting::from(input.currency).try_into()?,
                 statement_ref: input.statement_ref.map(Text::into_inner),
@@ -2283,7 +2286,7 @@ impl TryFrom<ReconcileStatement> for crate::commands::reconcile::ReconcileReques
     }
 }
 
-/// List statement receipts and completed months that still need statements.
+/// List statement receipts, finished periods that still need statements, and accounts never matched to one.
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReconcileList {

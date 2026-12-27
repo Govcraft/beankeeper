@@ -275,8 +275,8 @@ rejected. See the [HTTP client example](../../../README.md#streamable-http) and
 | `ledger_setup_statement_commit` | Approve the exact batch with `company`, `batch_id`, and `preview_sha256` |
 | `ledger_setup_statement_receipt` | Read audited import provenance with `company` and `batch_id` |
 | `period_close`, `period_reopen`, `period_list` | `company`; close requires `through` (YYYY-MM-DD), reopen requires nonempty `reason`; close/reopen require `ledger/admin` under enforcement |
-| `reconcile_statement` | Match and lock a monthly statement using existing clearings. Provide `company`, `account`, `period_end` and `statement_ending_balance`. Returns an audited undo receipt. |
-| `reconcile_list` | List statement receipts and outstanding account months. Provide `company` and optionally filter by `account` or `currency`. |
+| `reconcile_statement` | Match and lock a statement that closes on any date using existing clearings. Provide `company`, `account`, `period_end` and `statement_ending_balance`, and optionally `period_start`. Returns an audited undo receipt. |
+| `reconcile_list` | List statement receipts and outstanding statement periods. Provide `company` and optionally filter by `account` or `currency`. |
 | `company_list`, `company_show` | List companies; show accepts `slug` |
 | `company_create` | `slug`, `name`, optional `description`. Uses the same audited insert as CLI creation and setup book creation |
 | `company_delete` | `slug`. This call confirms deletion, records the prior company in the audit log, and returns `{"deleted":"slug"}`. Returns `VALIDATION` for retained data. Requires `ledger/admin` under enforcement |

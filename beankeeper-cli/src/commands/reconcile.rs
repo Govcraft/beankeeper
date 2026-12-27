@@ -1,4 +1,4 @@
-//! Agent-facing monthly statement reconciliation operations.
+//! Agent-facing statement reconciliation operations.
 
 use beankeeper::types::{AccountCode, Currency};
 use chrono::NaiveDate;
@@ -15,7 +15,11 @@ use crate::{
         },
         companies::{Company, CompanySlug},
         ids::EntryId,
-        statement::{StatementMonth, StatementRef, UnreconciledMonth, unreconciled_months},
+        periods::PeriodDate,
+        statement::{
+            StatementRef, UnreconciledMonth, UntrackedAccount, unreconciled_months,
+            untracked_accounts,
+        },
     },
     error::CliError,
     operation::Operation,
@@ -27,12 +31,12 @@ use super::{reference::TransactionReference, txn::MajorAmount};
 
 pub use crate::db::audit::statement::StatementInput;
 
-/// Reconcile monthly account statements or see which months still need a statement.
+/// Reconcile account statements or see which periods still need a statement.
 #[derive(Debug, Subcommand)]
 pub enum ReconcileCommand {
-    /// Complete a monthly statement from existing matched clearings.
+    /// Complete a statement from existing matched clearings.
     Statement(StatementArgs),
-    /// Show completed statements and months that still need a statement.
+    /// Show completed statements and periods that still need a statement.
     List(ListArgs),
 }
 
@@ -51,9 +55,15 @@ pub struct StatementArgs {
     /// Account code for the statement.
     #[arg(long)]
     account: AccountCode,
-    /// Last day of the statement month (YYYY-MM-DD).
+    /// Closing date printed on the statement (YYYY-MM-DD).
     #[arg(long)]
-    period_end: StatementMonth,
+    period_end: PeriodDate,
+    /// First day the statement covers (YYYY-MM-DD). Defaults to the first of the
+    /// month when this statement and the previous one both close at a month-end,
+    /// otherwise to the day after the previous statement. An account's first
+    /// statement defaults to one monthly cycle.
+    #[arg(long)]
+    period_start: Option<PeriodDate>,
     /// Ending balance from the statement in major units, such as 123.45.
     #[arg(long, allow_negative_numbers = true)]
     statement_ending_balance: MajorAmount,
@@ -69,7 +79,7 @@ pub struct StatementArgs {
     /// Count only clearings from this transaction reference. Repeat as needed.
     #[arg(long = "reference")]
     references: Option<Vec<TransactionReference>>,
-    /// Also lock posting for the entire company through this month (requires ledger/admin).
+    /// Also lock posting for the entire company through the closing date (requires ledger/admin).
     #[arg(long)]
     close_period: bool,
 }
@@ -80,7 +90,8 @@ impl TryFrom<&StatementArgs> for StatementInput {
     fn try_from(args: &StatementArgs) -> Result<Self, Self::Error> {
         Ok(Self {
             account: args.account.clone(),
-            month: args.period_end,
+            end: args.period_end,
+            start: args.period_start,
             ending: args.statement_ending_balance.clone(),
             currency: CurrencySetting::from(args.currency).try_into()?,
             statement_ref: args.statement_ref.clone(),
@@ -103,7 +114,7 @@ pub struct ListArgs {
 
 /// A validated reconciliation operation.
 pub enum ReconcileRequest {
-    /// Check and record a monthly account statement.
+    /// Check and record an account statement.
     Statement(CompanySlug, StatementInput),
     /// Read statement receipts and gaps.
     List(CompanySlug, Option<AccountCode>, Option<Currency>),
@@ -154,17 +165,21 @@ impl ReconcileRequest {
                     .into_iter()
                     .map(|receipt| CompletedStatement::new(scope.slug(), receipt))
                     .collect();
+                let today = LocalDate::default().into();
                 let months = unreconciled_months(
                     db.read(),
                     scope.slug(),
                     account.as_ref(),
                     currency,
-                    LocalDate::default().into(),
+                    today,
                 )?;
+                let untracked =
+                    untracked_accounts(db.read(), scope.slug(), account.as_ref(), currency, today)?;
                 Ok(ReconcileResponse::List(StatementList::new(
                     scope.slug(),
                     statements,
                     months,
+                    untracked,
                 )))
             }
         }
@@ -177,7 +192,7 @@ impl ReconcileRequest {
 pub enum ReconcileResponse {
     /// Completed account statement and receipt.
     Statement(Box<CompletedStatement>),
-    /// Statement history and outstanding months.
+    /// Statement history and outstanding periods.
     List(StatementList),
     /// Awaiting an independent decision. No statement has been reconciled.
     Pending(PendingStatementApproval),
@@ -225,12 +240,14 @@ impl CompletedStatement {
     }
 }
 
-/// Statements (including undone receipts) and finished months still due.
+/// Statements (including undone receipts), finished periods still due, and
+/// accounts with activity that have never been matched to a statement.
 #[derive(Serialize)]
 pub struct StatementList {
     message: String,
     statements: Vec<CompletedStatement>,
     unreconciled_months: Vec<PendingStatement>,
+    accounts_without_statements: Vec<UntrackedAccount>,
 }
 
 impl StatementList {
@@ -238,9 +255,10 @@ impl StatementList {
         company: &CompanySlug,
         statements: Vec<CompletedStatement>,
         months: Vec<UnreconciledMonth>,
+        accounts_without_statements: Vec<UntrackedAccount>,
     ) -> Self {
         let message = format!(
-            "{} completed statement(s). {} monthly statement(s) still need checking.",
+            "{} completed statement(s). {} statement(s) still need checking.",
             statements
                 .iter()
                 .filter(|row| row.receipt.undo_receipt().is_none())
@@ -263,6 +281,7 @@ impl StatementList {
                     month,
                 })
                 .collect(),
+            accounts_without_statements,
         }
     }
 }
@@ -329,6 +348,9 @@ impl ReconcileResponse {
                     }
                     for pending in &list.unreconciled_months {
                         println!("{}", pending.month);
+                    }
+                    for account in &list.accounts_without_statements {
+                        println!("{account}");
                     }
                 }
             },

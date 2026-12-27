@@ -4,14 +4,14 @@ use std::{fmt, str::FromStr};
 
 use chrono::{Datelike as _, NaiveDate};
 use rusqlite::OptionalExtension;
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
 
 use super::connection::ReadConn;
 use crate::error::CliError;
 
 /// A calendar date representable in the ledger's canonical cutoff format.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "NaiveDate")]
 pub struct PeriodDate(NaiveDate);
 
 impl PeriodDate {

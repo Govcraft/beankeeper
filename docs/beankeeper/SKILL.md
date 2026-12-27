@@ -811,7 +811,7 @@ is healthy. The next close records a certificate.
 | `bk report budget-variance` | Budget vs actual comparison |
 | `bk report ledger` | General ledger / account statement with running balances |
 | `bk report aging` | Receivables/payables aging buckets (allocations and links first with oldest-first fallback by default, or FIFO; by transaction date) |
-| `bk reconcile statement/list` | Match and lock monthly statements, get an undo receipt, and list account months that still need statements |
+| `bk reconcile statement/list` | Match and lock statements that close on any date, get an undo receipt, and list account periods that still need statements |
 | `bk report reconciliation` | Bank balances by default; `--mode settlement --statement ID` compares AR/AP charge applications with statement net, listing short pays, overpays and linked/unmatched credits. Supports metadata filters/grouping |
 | `bk contractor-tax review/profile/worksheet/preview` | Review dated contractor payments, record a classification without a full TIN, and prepare or preview the redacted worksheet |
 | `bk contractor-tax w9/export` | Import private W-9 details or write a protected export with the signed tax-details grant |
@@ -1363,7 +1363,9 @@ keep their original age; unapplied credit is not shown under a filter.
 After marking the statement's entries as cleared, use
 `bk reconcile statement --account CODE --period-end YYYY-MM-DD --statement-ending-balance AMOUNT`
 or the `reconcile_statement` tool. The ending balance is in decimal major
-units and `period_end` is the last calendar day of the month. For MCP, pass
+units and `period_end` is the closing date printed on the statement, on any day
+of the month. Pass `period_start` only when the statement does not start the day
+after the previous one. For MCP, pass
 `company`, `account`, `period_end` and `statement_ending_balance`. Specify
 `currency` for a company with multiple currencies. Optional `statement_ref`
 limits the clearings to that reference. Use `entry_ids` or `references` to
@@ -1376,9 +1378,9 @@ to review the exact entries and totals in the Desktop review queue. Record
 that the statement is complete only after approval. Refresh the evidence and
 submit a new proposal if entries or totals change.
 
-The workflow adds the selected signed clearings dated in the statement month
+The workflow adds the selected signed clearings dated in the statement period
 to the prior completed statement balance. The first run uses net reconciled
-clearings dated before the month as the opening. If a match succeeds, tell the
+clearings dated before the period as the opening. If a match succeeds, tell the
 owner the ending balance and receipt. Offer the Desktop link if they want to
 inspect the activity. Use `audit_undo` or `bk audit undo RECEIPT` to unlock a
 completed statement. The `close_period` option also locks posting for the
@@ -1438,7 +1440,7 @@ JSON retains existing status values and adds `partially_cleared` and each itemâ€
 and as reconciled only when also reconciled on or before it (`--status reconciled
 --date D` records reconciled date `D`). Over-clearing, a `--date` before the
 transaction date, and a reconciled date before the cleared date are `VALIDATION`
-errors. Undo a completed monthly statement by receipt before editing its
+errors. Undo a completed statement by receipt before editing its
 clearings. Individual clearings outside completed statements can still be
 reset with `--status uncleared`. Outstanding items carry `reference`,
 `metadata`, `cleared_amount`, `reconciled_amount`, `remaining_amount` and
