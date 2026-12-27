@@ -149,6 +149,55 @@ pub(crate) fn require_details(db: &Db, actor: &Actor) -> Result<(), CliError> {
     Ok(())
 }
 
+pub(crate) fn record_profile(
+    db: &Db,
+    actor: &Actor,
+    company: &CompanySlug,
+    party: CounterpartyId,
+    classification: TaxClassification,
+    w9_status: W9Status,
+) -> Result<TaxProfile, CliError> {
+    if w9_status == W9Status::Verified {
+        return Err(CliError::Validation(
+            "verified W-9 profiles require contractor-tax w9 with a full taxpayer ID".into(),
+        ));
+    }
+    db.with_audited_tx_for(
+        Operation::ContractorTaxProfile.into(),
+        "contractor_profile",
+        |tx| {
+            super::reserve_ledger_writer(tx)?;
+            let company = Company::bind(tx.read(), company.clone())?;
+            if !find_counterparty(&company, &party)?
+                .role()
+                .includes(CounterpartyRole::Vendor)
+            {
+                return Err(ContractorTaxError::AmbiguousEvidence.into());
+            }
+            let previous = read_profile(&company, &party)?;
+            if previous
+                .as_ref()
+                .is_some_and(|profile| profile.w9_status == W9Status::Verified)
+            {
+                return Err(CliError::Validation(
+                    "a verified W-9 is already stored; record a replacement with contractor-tax w9"
+                        .into(),
+                ));
+            }
+            let profile = TaxProfile {
+                id: previous
+                    .as_ref()
+                    .map_or_else(ContractorTaxProfileId::generate, |prior| prior.id.clone()),
+                party,
+                classification,
+                w9_status,
+            };
+            save_profile(tx, actor, &company, previous.as_ref(), &profile)?;
+            Ok(profile)
+        },
+    )
+}
+
 pub(crate) fn record_w9(
     db: &Db,
     actor: &Actor,

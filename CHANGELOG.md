@@ -6,6 +6,19 @@ releases use `beankeeper-cli-vX.Y.Z`; library releases have independent versions
 
 ## [Unreleased]
 
+### Added
+
+- `bk contractor-tax profile` and MCP `contractor_tax_profile` record a vendor classification with `missing` or `masked` W-9 status without storing a full taxpayer ID. The worksheet can classify those vendors and flags `missing_w9`.
+- Contractor-tax reviews accept `service_use: rent` and the worksheet totals Form 1099-MISC Box 1 rent separately from 1099-NEC.
+
+### Fixed
+
+- `txn recategorize --to-account` applies the destination account's default tax category when `--tax-category` is omitted, matching `--split`. `report tax-summary` then includes those recategorized amounts.
+- `report 1099` counts reportable vendor outflows only: customer receipts and credit-card or processor-settled lines are excluded. Grouping prefers `vendor_id`, then a linked counterparty, then a whitespace-normalized payee. The default threshold is $600 through 2025 and $2,000 from 2026.
+- Contractor-tax review names the cash-classification step when a direct payment leaves an unclassified bank account.
+- `fixed-asset register` accepts an acquisition whose cost debit was established by `txn recategorize`, following the live correction, and explains genuine rejections.
+- `bk loan schedule` never opens, creates, or migrates a ledger, and a closed stdout pipe exits cleanly.
+
 ## [0.47.0] - 2026-12-26
 
 This release advances the ledger schema to v61. CSV statement import accepts

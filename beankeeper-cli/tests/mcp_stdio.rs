@@ -839,6 +839,7 @@ const LEDGER_TOOLS: &[&str] = &[
     "tax_list",
     "tax_report",
     "contractor_tax_review",
+    "contractor_tax_profile",
     "contractor_tax_worksheet",
     "contractor_tax_preview",
     "contractor_tax_w9",
@@ -2911,6 +2912,19 @@ fn tax_reports_over_stdio_match_cli_and_advertise_threshold() -> TestResult {
         .args([
             "--company",
             "acme",
+            "account",
+            "create",
+            "5000",
+            "Office",
+            "--type",
+            "expense",
+        ])
+        .assert()
+        .success();
+    bk(&path)?
+        .args([
+            "--company",
+            "acme",
             "txn",
             "post",
             "-d",
@@ -2918,11 +2932,11 @@ fn tax_reports_over_stdio_match_cli_and_advertise_threshold() -> TestResult {
             "--date",
             "2026-01-01",
             "--debit",
-            "1000:700",
+            "5000:700",
             "--credit",
-            "4000:700",
+            "1000:700",
             "--tax",
-            "4000=sched-c:1",
+            "5000=sched-c:18",
             "--meta",
             "payee=Jordan Key",
             "--meta",

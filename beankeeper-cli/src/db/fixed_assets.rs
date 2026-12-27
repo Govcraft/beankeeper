@@ -380,7 +380,11 @@ pub(crate) fn register(
         };
         validate_terms(&writer.company, &input.terms)?;
         let expected_acquisition = match &input.acquisition {
-            Acquisition::Existing(id) => Some(*id),
+            Acquisition::Existing(id) => Some(resolve_live_acquisition(
+                &writer.company,
+                *id,
+                &input.terms,
+            )?),
             Acquisition::Post { reference, .. } => {
                 transactions::find_reference(tx.read(), writer.company.slug(), reference.as_str())?
             }
@@ -428,8 +432,9 @@ fn acquisition(writer: &Writer<'_>, input: &Register) -> Result<TransactionId, C
     let terms = &input.terms;
     match &input.acquisition {
         Acquisition::Existing(id) => {
-            check_acquisition(&writer.company, terms, *id)?;
-            Ok(*id)
+            let live = resolve_live_acquisition(&writer.company, *id, terms)?;
+            check_acquisition(&writer.company, terms, live)?;
+            Ok(live)
         }
         Acquisition::Post { offset, reference } => {
             if terms.opening_depreciation_minor != 0
@@ -475,19 +480,74 @@ fn has_reversal(company: &Company<'_>, id: TransactionId) -> Result<bool, CliErr
     )?)
 }
 
-fn moved_or_recategorized(company: &Company<'_>, id: TransactionId) -> Result<bool, CliError> {
-    let view = company.read().bookkeeping_audit();
+fn registered_movement(company: &Company<'_>, id: TransactionId) -> Result<bool, CliError> {
     Ok(company.read().query_row(
-        &format!(
-            "SELECT EXISTS(
-           SELECT 1 FROM {view} WHERE company_slug=?1 AND action='recategorize'
-                AND (entity_id=CAST(?2 AS TEXT) OR related_posting=?2)
-           UNION ALL SELECT 1 FROM fixed_asset_movements WHERE company_slug=?1 AND transaction_id=?2
-        )"
-        ),
+        "SELECT EXISTS(SELECT 1 FROM fixed_asset_movements WHERE company_slug=?1 AND transaction_id=?2)",
         params![company.slug(), id],
         |row| row.get(0),
     )?)
+}
+
+fn active_correction(
+    company: &Company<'_>,
+    original: TransactionId,
+) -> Result<Option<TransactionId>, CliError> {
+    let view = company.read().bookkeeping_audit();
+    Ok(company
+        .read()
+        .query_row(
+            &format!(
+                "SELECT related_posting FROM {view}
+                 WHERE company_slug=?1 AND entity='transaction' AND action='recategorize'
+                   AND entity_id=CAST(?2 AS TEXT)
+                   AND related_posting IS NOT NULL
+                   AND CAST(related_posting AS TEXT) NOT IN (
+                     SELECT original_id FROM posting_reversals WHERE company_slug=?1
+                   )
+                 ORDER BY id DESC LIMIT 1"
+            ),
+            params![company.slug(), original],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+fn holds_cost_debit(
+    company: &Company<'_>,
+    id: TransactionId,
+    terms: &Terms,
+) -> Result<bool, CliError> {
+    let (_, entries) = transactions::get_transaction(company, id)?;
+    Ok(entries.iter().any(|entry| {
+        entry.account_code == terms.accounts.cost.as_str()
+            && entry.direction == DebitOrCredit::Debit
+            && entry.amount.minor_units() == terms.cost.minor_units()
+    }))
+}
+
+fn resolve_live_acquisition(
+    company: &Company<'_>,
+    id: TransactionId,
+    terms: &Terms,
+) -> Result<TransactionId, CliError> {
+    let mut current = id;
+    let mut seen = std::collections::BTreeSet::new();
+    loop {
+        if !seen.insert(current) {
+            return Err(invalid(
+                "acquisition recategorization chain is cyclic and cannot be registered",
+            ));
+        }
+        if holds_cost_debit(company, current, terms)?
+            && active_correction(company, current)?.is_none()
+        {
+            return Ok(current);
+        }
+        match active_correction(company, current)? {
+            Some(next) => current = next,
+            None => return Ok(current),
+        }
+    }
 }
 
 fn check_acquisition(
@@ -496,16 +556,37 @@ fn check_acquisition(
     id: TransactionId,
 ) -> Result<(), CliError> {
     let (journal, entries) = transactions::get_transaction(company, id)?;
-    if journal.date != terms.acquired_on
-        || journal.currency != terms.currency
-        || journal.status() != super::holds::EntryStatus::Posted
-        || audit::is_reversal(company.read(), company.slug(), id)?
-        || has_reversal(company, id)?
-        || moved_or_recategorized(company, id)?
-    {
-        return Err(invalid(
-            "acquisition must be a posted, unreversed transaction in the asset currency and date",
-        ));
+    if journal.status() != super::holds::EntryStatus::Posted {
+        return Err(invalid(format!(
+            "acquisition #{id} must be a posted transaction"
+        )));
+    }
+    if journal.currency != terms.currency {
+        return Err(invalid(format!(
+            "acquisition #{id} is in {} but the asset is in {}",
+            journal.currency, terms.currency
+        )));
+    }
+    if journal.date != terms.acquired_on {
+        return Err(invalid(format!(
+            "acquisition #{id} is dated {} but --acquired-on is {}",
+            journal.date, terms.acquired_on
+        )));
+    }
+    if audit::is_reversal(company.read(), company.slug(), id)? || has_reversal(company, id)? {
+        return Err(invalid(format!(
+            "acquisition #{id} is reversed or is itself a reversal"
+        )));
+    }
+    if registered_movement(company, id)? {
+        return Err(invalid(format!(
+            "transaction #{id} is a fixed-asset depreciation or disposal, not an acquisition"
+        )));
+    }
+    if active_correction(company, id)?.is_some() {
+        return Err(invalid(format!(
+            "acquisition #{id} was recategorized; register the live destination transaction that now holds the cost debit"
+        )));
     }
     let targets = [
         (

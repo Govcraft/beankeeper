@@ -169,7 +169,9 @@ impl TryFrom<&crate::commands::report_tax::VendorArgs> for ReportQuery {
         Ok(Self::Vendor1099 {
             dates,
             currency,
-            threshold: args.threshold.clone().unwrap_or_default(),
+            threshold: args.threshold.clone().unwrap_or_else(|| {
+                crate::commands::report_tax::FilingYear::from_period_end(dates.to()).into()
+            }),
         })
     }
 }

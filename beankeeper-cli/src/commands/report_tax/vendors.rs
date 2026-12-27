@@ -1,8 +1,8 @@
-//! Vendor totals: each annotated transaction contributes its full debit total.
+//! Vendor totals: reportable asset outflows grouped by vendor identity.
 
 use std::collections::BTreeMap;
 
-use beankeeper::types::{Currency, Money};
+use beankeeper::types::{AccountType, Currency, DebitOrCredit, Money};
 use comfy_table::Table;
 use serde::Serialize;
 use serde_json::Value;
@@ -77,10 +77,10 @@ impl VendorSummary {
     }
 }
 
-/// Payments attributed to one recorded payee.
+/// Payments attributed to one recorded vendor.
 #[derive(Serialize)]
 pub struct VendorRow {
-    /// Payee name from recorded transaction metadata.
+    /// Display name: linked counterparty, `vendor_id`, or normalized payee.
     pub payee: String,
     /// Taxpayer identification number, when recorded.
     pub tin: Option<String>,
@@ -114,60 +114,202 @@ pub(super) fn build(
     threshold: VendorThreshold,
 ) -> Result<VendorSummary, CliError> {
     let mut vendors = BTreeMap::new();
-    // Input is ordered by transaction ID. Count split debit legs only once.
-    let mut previous_payment = None;
-    for entry in entries.iter().filter(|entry| entry.direction.is_debit()) {
-        let Some(metadata) = entry
-            .metadata
-            .as_deref()
-            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-        else {
+    let mut grouped = BTreeMap::<i64, Vec<&TaxEntry>>::new();
+    for entry in entries {
+        grouped.entry(entry.transaction_id).or_default().push(entry);
+    }
+    for lines in grouped.into_values() {
+        if !reportable_vendor_outflow(&lines) {
+            continue;
+        }
+        let Some(identity) = vendor_identity(&lines)? else {
             continue;
         };
-        let Some(payee) = metadata
-            .get("payee")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-        else {
+        let amount = lines
+            .iter()
+            .filter(|entry| entry.direction.is_debit())
+            .try_fold(0_i64, |total, entry| {
+                let mut next = total;
+                add(&mut next, entry.amount)?;
+                Ok::<_, CliError>(next)
+            })?;
+        if amount == 0 {
             continue;
-        };
-        let tin = optional_detail(&metadata, "tin", payee)?;
-        let address = optional_detail(&metadata, "payee_address", payee)?;
+        }
         let row = vendors
-            .entry(payee.to_owned())
+            .entry(identity.key.clone())
             .or_insert_with(|| AccumulatedVendor {
-                payee: payee.into(),
+                payee: identity.payee.clone(),
                 tin: None,
                 payee_address: None,
                 payment_count: 0,
                 total: 0,
             });
-        merge_detail(&mut row.tin, tin, "tin", payee)?;
-        merge_detail(&mut row.payee_address, address, "payee_address", payee)?;
-        add(&mut row.total, entry.amount)?;
-        if previous_payment != Some(entry.transaction_id) {
-            add(&mut row.payment_count, 1)?;
-        }
-        previous_payment = Some(entry.transaction_id);
+        merge_detail(
+            &mut row.tin,
+            identity.tin.as_deref(),
+            "tin",
+            &identity.payee,
+        )?;
+        merge_detail(
+            &mut row.payee_address,
+            identity.address.as_deref(),
+            "payee_address",
+            &identity.payee,
+        )?;
+        add(&mut row.total, amount)?;
+        add(&mut row.payment_count, 1)?;
     }
     Ok(VendorSummary {
         threshold: MoneyField::new("threshold", threshold.money()),
-        vendors: vendors
-            .into_values()
-            .filter(|row| row.total >= threshold.minor)
-            .map(|row| VendorRow {
-                payee: row.payee,
-                tin: row.tin,
-                payee_address: row.payee_address,
-                payment_count: row.payment_count,
-                total: MoneyField::new(
-                    "total",
-                    Money::from_minor(i128::from(row.total), threshold.currency),
-                ),
-                meets_threshold: true,
-            })
-            .collect(),
+        vendors: {
+            let mut rows: Vec<_> = vendors
+                .into_values()
+                .filter(|row| row.total >= threshold.minor)
+                .map(|row| VendorRow {
+                    payee: row.payee,
+                    tin: row.tin,
+                    payee_address: row.payee_address,
+                    payment_count: row.payment_count,
+                    total: MoneyField::new(
+                        "total",
+                        Money::from_minor(i128::from(row.total), threshold.currency),
+                    ),
+                    meets_threshold: true,
+                })
+                .collect();
+            rows.sort_by(|left, right| left.payee.cmp(&right.payee));
+            rows
+        },
     })
+}
+
+struct VendorIdentity {
+    key: String,
+    payee: String,
+    tin: Option<String>,
+    address: Option<String>,
+}
+
+fn reportable_vendor_outflow(lines: &[&TaxEntry]) -> bool {
+    let credits_asset = lines.iter().any(|entry| {
+        entry.direction == DebitOrCredit::Credit && entry.account_type == AccountType::Asset
+    });
+    let credits_liability = lines.iter().any(|entry| {
+        entry.direction == DebitOrCredit::Credit && entry.account_type == AccountType::Liability
+    });
+    let credits_revenue = lines.iter().any(|entry| {
+        entry.direction == DebitOrCredit::Credit && entry.account_type == AccountType::Revenue
+    });
+    let debits_asset = lines
+        .iter()
+        .any(|entry| entry.direction.is_debit() && entry.account_type == AccountType::Asset);
+    if credits_revenue && debits_asset {
+        return false;
+    }
+    if !credits_asset && credits_liability {
+        return false;
+    }
+    if processor_settled(lines) {
+        return false;
+    }
+    credits_asset
+}
+
+fn processor_settled(lines: &[&TaxEntry]) -> bool {
+    let Some(metadata) = lines.first().and_then(|entry| {
+        entry
+            .metadata
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+    }) else {
+        return false;
+    };
+    matches!(
+        metadata
+            .get("payment_method")
+            .or_else(|| metadata.get("method"))
+            .and_then(Value::as_str),
+        Some("payment_card" | "third_party_network" | "card" | "tpso")
+    )
+}
+
+fn vendor_identity(lines: &[&TaxEntry]) -> Result<Option<VendorIdentity>, CliError> {
+    let first = lines.first().copied().ok_or_else(|| {
+        CliError::Validation("vendor report encountered a transaction with no entries".into())
+    })?;
+    let metadata = first
+        .metadata
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+    let vendor_id = metadata
+        .as_ref()
+        .and_then(|value| optional_text(value, "vendor_id"))
+        .map(normalize_payee)
+        .filter(|value| !value.is_empty());
+    let payee = metadata
+        .as_ref()
+        .and_then(|value| optional_text(value, "payee"))
+        .map(normalize_payee)
+        .filter(|value| !value.is_empty());
+    let counterparty_id = first
+        .counterparty_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned);
+    let counterparty_name = first
+        .counterparty_name
+        .as_deref()
+        .map(normalize_payee)
+        .filter(|value| !value.is_empty());
+    let (key, display) = if let Some(vendor_id) = vendor_id {
+        let display = payee
+            .clone()
+            .or(counterparty_name.clone())
+            .unwrap_or_else(|| vendor_id.clone());
+        (format!("vendor_id:{vendor_id}"), display)
+    } else if let Some(counterparty_id) = counterparty_id {
+        let display = counterparty_name
+            .clone()
+            .or(payee.clone())
+            .unwrap_or(counterparty_id.clone());
+        (format!("party:{counterparty_id}"), display)
+    } else if let Some(payee) = payee.clone() {
+        (format!("payee:{payee}"), payee)
+    } else {
+        return Ok(None);
+    };
+    let tin = metadata
+        .as_ref()
+        .map(|value| optional_detail(value, "tin", &display))
+        .transpose()?
+        .flatten()
+        .map(ToOwned::to_owned);
+    let address = metadata
+        .as_ref()
+        .map(|value| optional_detail(value, "payee_address", &display))
+        .transpose()?
+        .flatten()
+        .map(ToOwned::to_owned);
+    Ok(Some(VendorIdentity {
+        key,
+        payee: display,
+        tin,
+        address,
+    }))
+}
+
+fn optional_text<'a>(metadata: &'a Value, key: &str) -> Option<&'a str> {
+    metadata
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+fn normalize_payee(value: &str) -> String {
+    value.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn optional_detail<'a>(

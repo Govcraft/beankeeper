@@ -98,6 +98,23 @@ fn readme_demo_reports_show_seeded_features() -> TestResult {
     Err("the date changed during both walkthrough runs".into())
 }
 
+fn assert_demo_1099(vendors: &Value) -> TestResult {
+    assert_eq!(vendors["threshold"], 200_000);
+    let rows = vendors["vendors"].as_array().ok_or("1099 vendors")?;
+    assert!(
+        rows.iter()
+            .all(|row| row["payee"] != "Example Design Studio (fictional)"),
+        "2026 default threshold excludes the $1,500 contractor: {vendors}"
+    );
+    let globex = rows
+        .iter()
+        .find(|row| row["payee"] == "Globex Corp (fictional)")
+        .ok_or("Globex vendor")?;
+    assert_eq!(globex["total"], 1_450_000);
+    assert_eq!(globex["payment_count"], 2);
+    Ok(())
+}
+
 fn readme_walkthrough(anchor: DemoAnchor) -> TestResult {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("demo.db");
@@ -137,9 +154,7 @@ fn readme_walkthrough(anchor: DemoAnchor) -> TestResult {
             "tax summary has no {category}: {categories}"
         );
     }
-    let vendors = results.get("report.1099").ok_or("1099 report")?;
-    assert_eq!(vendors["vendors"][0]["total"], 150_000);
-    assert_eq!(vendors["vendors"][0]["payment_count"], 2);
+    assert_demo_1099(results.get("report.1099").ok_or("1099 report")?)?;
 
     let lots = results.get("investment.lots").ok_or("lots report")?;
     assert_eq!(lots.as_array().map(Vec::len), Some(2));

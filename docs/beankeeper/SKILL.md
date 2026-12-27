@@ -806,13 +806,13 @@ is healthy. The next close records a certificate.
 | `bk report balance-sheet` | Assets, Liabilities, Equity sections (incl. computed retained earnings) and balance check as of a date |
 | `bk report tax-summary` | Entries grouped by tax category |
 | `bk report schedule-c` | Schedule C lines plus unmapped/untagged activity |
-| `bk report 1099` | Vendor debit totals from payee metadata, filtered by threshold |
+| `bk report 1099` | Reportable vendor outflows grouped by vendor ID, counterparty, or payee |
 | `bk report budget-variance` | Budget vs actual comparison |
 | `bk report ledger` | General ledger / account statement with running balances |
 | `bk report aging` | Receivables/payables aging buckets (allocations and links first with oldest-first fallback by default, or FIFO; by transaction date) |
 | `bk reconcile statement/list` | Match and lock monthly statements, get an undo receipt, and list account months that still need statements |
 | `bk report reconciliation` | Bank balances by default; `--mode settlement --statement ID` compares AR/AP charge applications with statement net, listing short pays, overpays and linked/unmatched credits. Supports metadata filters/grouping |
-| `bk contractor-tax review/worksheet/preview` | Review dated contractor payments and prepare or preview the redacted 2025 worksheet |
+| `bk contractor-tax review/profile/worksheet/preview` | Review dated contractor payments, record a classification without a full TIN, and prepare or preview the redacted worksheet |
 | `bk contractor-tax w9/export` | Import private W-9 details or write a protected export with the signed tax-details grant |
 | `bk payroll preview/import` | Review and post or propose a finalized aggregate payroll journal |
 | `bk payroll fund/show` | Match a posted withdrawal to a payroll liability and review the outstanding amount |

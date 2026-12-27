@@ -610,6 +610,7 @@ Use the [contractor worksheet](docs/contractor-tax.md) to review actual payments
 | `disbursement_list` | List payment instructions |
 | `document_show`, `document_print`, `document_list`, `document_allocations`, `document_aging`, `document_proposals` | Inspect issued terms, allocations, due-date aging and document proposals |
 | `contractor_tax_review` | Record or revise a reviewed contractor payment against posted evidence |
+| `contractor_tax_profile` | Record a vendor classification with missing or masked W-9 status and no stored TIN |
 | `contractor_tax_worksheet`, `contractor_tax_preview` | Run the redacted 2025 worksheet or preview legacy candidates |
 | `contractor_tax_w9`, `contractor_tax_export` | Import checked identity details and export a protected local artifact using a signed tax-details grant |
 | `document_draft`, `document_amend`, `document_issue`, `document_allocate`, `document_credit`, `document_revoke`, `document_approve`, `document_reject` | Draft, issue, settle and review invoices and bills |

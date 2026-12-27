@@ -220,11 +220,22 @@ pub enum TaxClassification {
 }
 
 /// Status available to preparers without exposing verified identity values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, clap::ValueEnum,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum W9Status {
     Missing,
+    Masked,
     Verified,
+}
+
+impl W9Status {
+    /// True when a full verified TIN is not stored for this profile.
+    #[must_use]
+    pub const fn incomplete(self) -> bool {
+        !matches!(self, Self::Verified)
+    }
 }
 
 /// Redacted profile, versioned by the associated audit receipt.
@@ -249,13 +260,14 @@ pub enum PaymentMethod {
 }
 
 /// What the payment was for: `contractor_services` or `legal_services` (both
-/// count toward Form 1099-NEC box 1), `outside_box_one` (excluded, for example
-/// goods or rent) or `unknown` (left unresolved).
+/// count toward Form 1099-NEC box 1), `rent` (Form 1099-MISC box 1),
+/// `outside_box_one` (excluded, for example goods) or `unknown` (left unresolved).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ServiceUse {
     ContractorServices,
     LegalServices,
+    Rent,
     OutsideBoxOne,
     Unknown,
 }
@@ -336,7 +348,8 @@ pub struct PaymentReview {
     /// count toward Form 1099-NEC.
     pub method: PaymentMethod,
     /// What the payment was for: `contractor_services`, `legal_services`,
-    /// `outside_box_one` (excluded, for example goods or rent) or `unknown`.
+    /// `rent` (Form 1099-MISC box 1), `outside_box_one` (excluded, for example
+    /// goods) or `unknown`.
     pub service_use: ServiceUse,
     /// True when backup withholding was taken from this payment. The worksheet
     /// then leaves the payment unresolved for the preparer.
@@ -389,11 +402,13 @@ enum Outcome {
 #[serde(rename_all = "snake_case")]
 enum Reason {
     EligibleServices,
+    EligibleRent,
     NoncashBill,
     Processor,
     OutsideBoxOne,
     Corporate,
     MissingProfile,
+    MissingW9,
     UnknownClassification,
     UnknownMethod,
     UnknownServiceUse,
@@ -424,6 +439,8 @@ struct EvidenceRow {
 struct Totals {
     #[serde(rename = "included_minor")]
     included: i64,
+    #[serde(rename = "misc_rent_minor")]
+    misc_rent: i64,
     #[serde(rename = "excluded_minor")]
     excluded: i64,
     #[serde(rename = "unresolved_minor")]
@@ -431,7 +448,22 @@ struct Totals {
 }
 
 impl Totals {
-    fn push(&mut self, decision: Outcome, amount: i64) -> Result<(), ContractorTaxError> {
+    fn push(
+        &mut self,
+        decision: Outcome,
+        reason: Reason,
+        service_use: Option<ServiceUse>,
+        amount: i64,
+    ) -> Result<(), ContractorTaxError> {
+        if decision == Outcome::Included
+            && (reason == Reason::EligibleRent || service_use == Some(ServiceUse::Rent))
+        {
+            self.misc_rent = self
+                .misc_rent
+                .checked_add(amount)
+                .ok_or(ContractorTaxError::Overflow)?;
+            return Ok(());
+        }
         let field = match decision {
             Outcome::Included => &mut self.included,
             Outcome::Excluded => &mut self.excluded,
@@ -451,6 +483,8 @@ struct PartyTotal {
     #[serde(flatten)]
     totals: Totals,
     meets_threshold: bool,
+    meets_misc_threshold: bool,
+    missing_w9: bool,
 }
 
 /// Redacted review and threshold worksheet for one calendar year.
@@ -483,25 +517,31 @@ fn payment_outcome(review: &PaymentReview, profile: Option<&TaxProfile>) -> (Out
     match review.service_use {
         ServiceUse::OutsideBoxOne => return (Outcome::Excluded, Reason::OutsideBoxOne),
         ServiceUse::Unknown => return (Outcome::Unresolved, Reason::UnknownServiceUse),
-        ServiceUse::ContractorServices | ServiceUse::LegalServices => (),
+        ServiceUse::ContractorServices | ServiceUse::LegalServices | ServiceUse::Rent => (),
     }
     let Some(profile) = profile else {
         return (Outcome::Unresolved, Reason::MissingProfile);
     };
-    if profile.w9_status == W9Status::Missing {
-        return (Outcome::Unresolved, Reason::MissingProfile);
-    }
-    match profile.classification {
-        TaxClassification::Individual | TaxClassification::Partnership => {
+    let classified = match (profile.classification, review.service_use) {
+        (
+            TaxClassification::Individual
+            | TaxClassification::Partnership
+            | TaxClassification::Corporation,
+            ServiceUse::Rent,
+        ) => (Outcome::Included, Reason::EligibleRent),
+        (TaxClassification::Individual | TaxClassification::Partnership, _)
+        | (TaxClassification::Corporation, ServiceUse::LegalServices) => {
             (Outcome::Included, Reason::EligibleServices)
         }
-        TaxClassification::Corporation if review.service_use == ServiceUse::LegalServices => {
-            (Outcome::Included, Reason::EligibleServices)
-        }
-        TaxClassification::Corporation => (Outcome::Excluded, Reason::Corporate),
-        TaxClassification::Other | TaxClassification::Unknown => {
+        (TaxClassification::Corporation, _) => (Outcome::Excluded, Reason::Corporate),
+        (TaxClassification::Other | TaxClassification::Unknown, _) => {
             (Outcome::Unresolved, Reason::UnknownClassification)
         }
+    };
+    if classified.0 == Outcome::Included && profile.w9_status.incomplete() {
+        (Outcome::Included, Reason::MissingW9)
+    } else {
+        classified
     }
 }
 
@@ -630,22 +670,32 @@ pub(crate) fn classify_payments(
         if !policy.contains(row.date) {
             continue;
         }
-        totals.push(row.decision, row.amount_minor)?;
+        let service_use = row.review.as_ref().map(|review| review.service_use);
+        totals.push(row.decision, row.reason, service_use, row.amount_minor)?;
         if let Some(party) = &row.party {
-            parties
-                .entry(party.clone())
-                .or_default()
-                .push(row.decision, row.amount_minor)?;
+            parties.entry(party.clone()).or_default().push(
+                row.decision,
+                row.reason,
+                service_use,
+                row.amount_minor,
+            )?;
         }
         evidence.push(row);
     }
     let parties = parties
         .into_iter()
-        .map(|(party, totals)| PartyTotal {
-            profile: profiles.get(&party).cloned(),
-            party,
-            meets_threshold: totals.included >= policy.threshold_minor,
-            totals,
+        .map(|(party, totals)| {
+            let profile = profiles.get(&party).cloned();
+            PartyTotal {
+                missing_w9: profile
+                    .as_ref()
+                    .is_none_or(|profile| profile.w9_status.incomplete()),
+                meets_threshold: totals.included >= policy.threshold_minor,
+                meets_misc_threshold: totals.misc_rent >= policy.threshold_minor,
+                profile,
+                party,
+                totals,
+            }
         })
         .collect();
     Ok(ContractorWorksheet {
@@ -822,6 +872,7 @@ mod tests {
         ];
         let worksheet = classify_payments(&rows, &profiles, policy)?;
         assert_eq!(worksheet.totals.included, 60_000);
+        assert_eq!(worksheet.totals.misc_rent, 0);
         assert!(worksheet.parties[0].meets_threshold);
         assert_eq!(worksheet.evidence.len(), 3);
         assert_eq!(worksheet.evidence[1].amount_minor, -5_000);
@@ -830,6 +881,29 @@ mod tests {
             classify_payments(&[rows[0].clone(), rows[0].clone()], &profiles, policy),
             Err(ContractorTaxError::AmbiguousEvidence)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn missing_w9_profiles_classify_without_a_stored_tin() -> Result<(), CliError> {
+        let party = CounterpartyId::generate();
+        let profile = TaxProfile {
+            id: ContractorTaxProfileId::generate(),
+            party: party.clone(),
+            classification: TaxClassification::Individual,
+            w9_status: W9Status::Missing,
+        };
+        let terms = review(&party, 60_000, 1)?;
+        assert_eq!(
+            payment_outcome(&terms, Some(&profile)),
+            (Outcome::Included, Reason::MissingW9)
+        );
+        let mut rent = terms.clone();
+        rent.service_use = ServiceUse::Rent;
+        assert_eq!(
+            payment_outcome(&rent, Some(&profile)),
+            (Outcome::Included, Reason::MissingW9)
+        );
         Ok(())
     }
 }
