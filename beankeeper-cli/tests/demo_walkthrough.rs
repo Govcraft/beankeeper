@@ -98,20 +98,14 @@ fn readme_demo_reports_show_seeded_features() -> TestResult {
     Err("the date changed during both walkthrough runs".into())
 }
 
-fn assert_demo_1099(vendors: &Value) -> TestResult {
-    assert_eq!(vendors["threshold"], 200_000);
-    let rows = vendors["vendors"].as_array().ok_or("1099 vendors")?;
-    assert!(
-        rows.iter()
-            .all(|row| row["payee"] != "Example Design Studio (fictional)"),
-        "2026 default threshold excludes the $1,500 contractor: {vendors}"
-    );
-    let globex = rows
-        .iter()
-        .find(|row| row["payee"] == "Globex Corp (fictional)")
-        .ok_or("Globex vendor")?;
-    assert_eq!(globex["total"], 1_450_000);
-    assert_eq!(globex["payment_count"], 2);
+fn assert_demo_1099(report: &Value) -> TestResult {
+    let vendors = report["vendors"].as_array().ok_or("1099 vendors")?;
+    let [studio] = vendors.as_slice() else {
+        return Err(format!("only the contractor belongs in the 1099 report: {report}").into());
+    };
+    assert_eq!(studio["payee"], "Example Design Studio (fictional)");
+    assert_eq!(studio["total"], 150_000);
+    assert_eq!(studio["payment_count"], 2);
     Ok(())
 }
 
