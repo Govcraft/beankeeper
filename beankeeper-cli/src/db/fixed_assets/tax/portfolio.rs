@@ -237,10 +237,11 @@ impl Holding {
         )
     }
 
-    /// Whether the asset was in service at any time in a calendar year.
+    /// Whether the asset was in service and in these books at any time in a
+    /// calendar year.
     pub(super) fn held_in(&self, year: i32) -> bool {
         self.in_service_year() <= year
-            && self.asset.terms.acquired_on.year() <= year
+            && self.asset.terms.recorded_on().year() <= year
             && self.disposed_on().is_none_or(|date| date.year() >= year)
     }
 

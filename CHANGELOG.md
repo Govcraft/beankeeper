@@ -13,6 +13,7 @@ releases use `beankeeper-cli-vX.Y.Z`; library releases have independent versions
 - `bk owner-basis setup`, `year`, `worksheet` and `show`, with MCP tools `owner_basis_setup`, `owner_basis_year`, `owner_basis_worksheet` and `owner_basis_show`, track the tax basis of S corporation shareholders and partners for 2025 and 2026. Shareholders get Form 7203 stock and loan basis, an S corporation gets Schedule M-2 with the dividend part of its distributions, and partners get outside basis with their share of partnership liabilities. Suspended losses carry forward by item. See [owner basis](docs/owner-basis.md).
 - `bk verify` checks owner basis records against the audit history as `owner_basis`.
 - `bk contractor-tax profile` and MCP `contractor_tax_profile` record a vendor classification with `missing` or `masked` W-9 status without storing a full taxpayer ID. The worksheet can classify those vendors and flags `missing_w9`.
+- `bk fixed-asset register --opening-date` and MCP `opening_date` register an asset owned before the books start with its original acquisition and in-service dates. The acquisition transaction must carry the opening date, and book charges start after it.
 - Contractor-tax reviews accept `service_use: rent` and the worksheet totals Form 1099-MISC Box 1 rent separately from 1099-NEC. Rent paid to a corporation is excluded.
 
 ### Fixed

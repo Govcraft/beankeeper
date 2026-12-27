@@ -3964,6 +3964,12 @@
             "null"
           ]
         },
+        "opening_date": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "opening_depreciation_minor": {
           "default": 0,
           "format": "int64",

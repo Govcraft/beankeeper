@@ -28,8 +28,24 @@ Amounts named `*_minor` are in the currency's minor units. For example,
 `--acquisition-transaction ID` instead of the offset and reference. That
 transaction must match the asset's acquisition date, currency, exact cost
 debit and, if nonzero, the `--opening-depreciation-minor` credit. Each journal
-can be registered against one asset. Set the explicit in-service date and
-remaining life for imported opening assets.
+can be registered against one asset.
+
+For an asset owned before the books start, keep its original dates and give the
+opening journal's date as `--opening-date`:
+
+```sh
+bk --company acme fixed-asset register --name Truck --currency USD \
+  --acquired-on 2019-07-01 --in-service 2019-07-01 --opening-date 2024-12-31 \
+  --cost-minor 4200000 --opening-depreciation-minor 3850000 --life-months 6 \
+  --cost-account 1200 --accumulated-account 1210 --expense-account 5100 \
+  --acquisition-transaction "$OPENING_JOURNAL_ID"
+```
+
+The opening depreciation covers everything before the opening date, and
+`--life-months` is the life left at that date. New charges start with the first
+whole calendar month after it, so the truck's first charge is dated
+January 31, 2025. The asset joins the as-of list on its opening date. The
+original dates are also the defaults for [tax facts](#record-the-tax-facts).
 
 Depreciation begins with the first whole calendar month. If service begins on
 January 15, the first charge is dated the last day of February. The calculation

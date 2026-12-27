@@ -96,6 +96,9 @@ pub(crate) struct Terms {
     pub(crate) name: AccountName,
     pub(crate) currency: Currency,
     pub(crate) acquired_on: NaiveDate,
+    /// Date of the opening journal for an asset owned before these books start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) opening_date: Option<NaiveDate>,
     pub(crate) in_service: NaiveDate,
     pub(crate) cost: PositiveMinorUnits,
     pub(crate) salvage_minor: i64,
@@ -112,6 +115,9 @@ impl Terms {
         if self.in_service < self.acquired_on {
             return Err(invalid("in-service date cannot precede acquisition"));
         }
+        if self.recorded_on() < self.acquired_on {
+            return Err(invalid("opening date cannot precede acquisition"));
+        }
         let basis = AssetBasis {
             cost: self.cost.minor_units(),
             opening_depreciation: self.opening_depreciation_minor,
@@ -126,7 +132,17 @@ impl Terms {
             }
             return Ok(Vec::new());
         };
-        Ok(depreciation_schedule(basis, self.in_service, life)?)
+        Ok(depreciation_schedule(basis, self.active_from(), life)?)
+    }
+
+    /// Date of the journal that brought the asset into these books.
+    pub(super) fn recorded_on(&self) -> NaiveDate {
+        self.opening_date.unwrap_or(self.acquired_on)
+    }
+
+    /// First date these books can depreciate or dispose of the asset.
+    fn active_from(&self) -> NaiveDate {
+        self.in_service.max(self.recorded_on())
     }
 
     /// Whether the ledger carries tax depreciation for this asset.
@@ -471,7 +487,7 @@ pub(crate) fn register(
                     ));
                 }
             }
-            return AssetView::with_history(&previous, &[], previous.terms.acquired_on);
+            return AssetView::with_history(&previous, &[], previous.terms.recorded_on());
         }
         let id = acquisition(&writer, &input)?;
         let asset = Asset {
@@ -480,7 +496,7 @@ pub(crate) fn register(
             terms: input.terms,
         };
         audit::fixed_assets::store_asset(tx, actor, writer.company.slug(), &asset)?;
-        AssetView::with_history(&asset, &[], asset.terms.acquired_on)
+        AssetView::with_history(&asset, &[], asset.terms.recorded_on())
     })
 }
 
@@ -500,6 +516,11 @@ fn acquisition(writer: &Writer<'_>, input: &Register) -> Result<TransactionId, C
             Ok(live)
         }
         Acquisition::Post { offset, reference } => {
+            if terms.opening_date.is_some() {
+                return Err(invalid(
+                    "an opening date needs the existing opening journal as the acquisition",
+                ));
+            }
             if terms.opening_depreciation_minor != 0
                 || [&terms.accounts.cost, &terms.accounts.accumulated].contains(&offset)
             {
@@ -630,11 +651,20 @@ fn check_acquisition(
             journal.currency, terms.currency
         )));
     }
-    if journal.date != terms.acquired_on {
-        return Err(invalid(format!(
-            "acquisition #{id} is dated {} but --acquired-on is {}",
-            journal.date, terms.acquired_on
-        )));
+    match terms.opening_date {
+        Some(opening) if journal.date != opening => {
+            return Err(invalid(format!(
+                "acquisition #{id} is dated {} but --opening-date is {opening}",
+                journal.date
+            )));
+        }
+        None if journal.date != terms.acquired_on => {
+            return Err(invalid(format!(
+                "acquisition #{id} is dated {} but --acquired-on is {}; for an opening journal, give its date as --opening-date",
+                journal.date, terms.acquired_on
+            )));
+        }
+        _ => {}
     }
     if audit::is_reversal(company.read(), company.slug(), id)? || has_reversal(company, id)? {
         return Err(invalid(format!(
@@ -919,8 +949,10 @@ pub(crate) fn dispose(
             }
             return AssetView::with_history(&asset, &history, input.date);
         }
-        if input.date < asset.terms.in_service {
-            return Err(invalid("disposal cannot precede service"));
+        if input.date < asset.terms.active_from() {
+            return Err(invalid(
+                "disposal cannot precede service or the opening journal",
+            ));
         }
         if asset.terms.is_tax_basis() {
             history = writer.close_tax_basis(&asset, input.date)?;
@@ -1003,9 +1035,9 @@ pub(crate) fn show(
     as_of: NaiveDate,
 ) -> Result<AssetView, CliError> {
     let asset = get(company, id)?;
-    if asset.terms.acquired_on > as_of {
+    if asset.terms.recorded_on() > as_of {
         return Err(CliError::NotFound(format!(
-            "asset {id} had not been acquired by {as_of}"
+            "asset {id} was not in these books by {as_of}"
         )));
     }
     AssetView::with_history(&asset, &movements(company, id)?, as_of)
