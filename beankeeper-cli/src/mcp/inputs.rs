@@ -2549,7 +2549,7 @@ pub(crate) struct OwnerBasisYearInput {
 #[serde(deny_unknown_fields)]
 pub(crate) struct OwnerBasisWorksheetInput {
     pub company: Company,
-    pub year: crate::db::owner_basis::BasisYear,
+    pub year: crate::db::tax_facts::FactYear,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]

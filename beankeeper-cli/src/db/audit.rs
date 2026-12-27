@@ -92,6 +92,7 @@ pub(super) mod savepoint;
 pub mod setup;
 pub(crate) mod statement;
 pub(crate) mod tax_codes;
+pub(super) mod tax_facts;
 pub mod txn_links;
 
 pub(super) use attachment::store_attachment;

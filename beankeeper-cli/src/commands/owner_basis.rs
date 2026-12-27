@@ -17,9 +17,9 @@ use crate::{
         companies::{Company, CompanySlug},
         ids::ReceiptId,
         owner_basis::{
-            self, BasisRecords, BasisSetup, BasisWorksheet, BasisYear, BasisYearFacts, SetupRecord,
-            YearRecord,
+            self, BasisRecords, BasisSetup, BasisWorksheet, BasisYearFacts, SetupRecord, YearRecord,
         },
+        tax_facts::FactYear,
     },
     error::CliError,
     operation::Operation,
@@ -49,7 +49,7 @@ pub enum OwnerBasisCommand {
     Worksheet {
         /// Calendar tax year, 2025 or 2026.
         #[arg(long)]
-        year: BasisYear,
+        year: FactYear,
     },
     /// Show the recorded setup and yearly facts with their receipts.
     Show,
@@ -69,7 +69,7 @@ impl OwnerBasisCommand {
 pub(crate) enum OwnerBasisAction {
     Setup(Box<BasisSetup>, Option<ReceiptId>),
     Year(Box<BasisYearFacts>, Option<ReceiptId>),
-    Worksheet(BasisYear),
+    Worksheet(FactYear),
     Show,
 }
 

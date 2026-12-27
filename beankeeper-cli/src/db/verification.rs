@@ -221,7 +221,7 @@ fn verify_commercial_subledgers(
     Check::OwnerBasis.when(
         version >= schema::OWNER_BASIS_SCHEMA_VERSION,
         checks,
-        || audit::owner_basis::verify(reader),
+        || audit::tax_facts::OWNER_BASIS.verify(reader),
     )?;
     Check::Projects.when(version >= schema::PROJECT_SCHEMA_VERSION, checks, || {
         audit::projects::verify(reader)

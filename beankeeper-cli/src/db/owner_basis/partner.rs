@@ -4,10 +4,10 @@
 use std::collections::BTreeMap;
 
 use super::{
-    proration::{Cents, split},
     shareholder::{LossResult, Losses, loss_rows},
     terms::BasisItem,
 };
+use crate::db::tax_facts::cents::{Cents, split};
 
 /// A partner's share of the year, with losses as positive amounts.
 #[derive(Debug, Clone, Default)]
