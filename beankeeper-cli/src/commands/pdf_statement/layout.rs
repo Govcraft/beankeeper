@@ -30,6 +30,14 @@ struct Column {
     right: f64,
 }
 
+/// A heading over text.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct TextColumn {
+    left: f64,
+    /// Amounts under it, such as fees, are not part of a description.
+    is_figure: bool,
+}
+
 /// Where the rows print the reference the caller asked for.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum ReferencePlace {
@@ -44,8 +52,8 @@ const COLUMN_SLACK: f64 = 3.0;
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Header {
     columns: Vec<Column>,
-    /// The left edges of headings over text, such as "Description".
-    text: Vec<f64>,
+    /// Headings over text, such as "Description".
+    text: Vec<TextColumn>,
     reference: Option<ReferencePlace>,
     /// Headings that name a date.
     dates: usize,
@@ -103,7 +111,12 @@ impl Header {
                         .iter()
                         .any(|column| column.left <= word.left && word.right <= column.right)
             })
-            .map(|(_, word)| word.left)
+            .map(|(index, word)| TextColumn {
+                left: word.left,
+                is_figure: ["fee", "tax", "rate", "tip", "interest"]
+                    .iter()
+                    .any(|name| names[index].starts_with(name)),
+            })
             .collect();
         let dates = names.iter().filter(|name| name.ends_with("date")).count()
             + names
@@ -146,7 +159,7 @@ impl Header {
             .columns
             .first()
             .map_or(f64::INFINITY, |column| column.left);
-        self.has_text() && self.text.iter().all(|&left| left > first)
+        self.has_text() && self.text.iter().all(|column| column.left > first)
     }
 
     pub(super) const fn has_reference(&self) -> bool {
@@ -186,6 +199,9 @@ impl Header {
                     return Err("it has more than one amount under a heading");
                 }
                 Some(index) => assigned.push((self.columns[index].kind, amount)),
+                None if self.is_figure(amount.left) => {
+                    return Err("it has an amount under a heading that is not for its own amount");
+                }
                 None if self.is_text(amount.left) => {}
                 None => return Err("its amounts do not line up with the headings"),
             }
@@ -222,6 +238,17 @@ impl Header {
         )
     }
 
+    /// Whether the last text heading before this place is over other figures.
+    fn is_figure(&self, left: f64) -> bool {
+        self.is_text(left)
+            && self
+                .text
+                .iter()
+                .filter(|column| column.left <= left + self.height)
+                .max_by(|a, b| a.left.total_cmp(&b.left))
+                .is_some_and(|column| column.is_figure)
+    }
+
     /// Whether the last heading that starts before this place is over text.
     fn is_text(&self, left: f64) -> bool {
         let before = |starts: &mut dyn Iterator<Item = f64>| {
@@ -229,7 +256,7 @@ impl Header {
                 .filter(|start| *start <= left + self.height)
                 .fold(f64::NEG_INFINITY, f64::max)
         };
-        before(&mut self.text.iter().copied())
+        before(&mut self.text.iter().map(|column| column.left))
             > before(&mut self.columns.iter().map(|column| column.left))
     }
 }
@@ -332,7 +359,7 @@ impl BalanceTable {
 }
 
 /// Words of one line that stand closer together than table columns do.
-fn phrases(line: &Line) -> Vec<Vec<Word>> {
+pub(super) fn phrases(line: &Line) -> Vec<Vec<Word>> {
     let mut phrases: Vec<Vec<Word>> = Vec::new();
     for word in &line.words {
         match phrases.last_mut().filter(|phrase| {

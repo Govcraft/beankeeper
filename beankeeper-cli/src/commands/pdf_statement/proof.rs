@@ -15,6 +15,7 @@ use super::{
     BalanceStatus, OtherAccount, PdfStatement, PdfStatementError, ReadOptions, StatementCheck,
     StatementRow, UnreadLine,
     amounts::{Mark, PrintedAmount},
+    explain,
     layout::{BalanceKind, Flow, OwedSign},
     reader::{Movement, PrintedBalance, ReadRow, Reading, Scope, SectionTitle},
 };
@@ -57,6 +58,13 @@ impl Reading {
         options: &ReadOptions<'_>,
         owed: bool,
     ) -> Result<PdfStatement, PdfStatementError> {
+        let signs = Signs::of(&self.rows, &self.sections, options);
+        let amounts = self
+            .rows
+            .iter()
+            .map(|row| signs.inflow(row.movement).0)
+            .collect::<Vec<_>>();
+        explain::check_amounts(&mut self, &amounts);
         let sections = std::mem::take(&mut self.sections);
         let totals = std::mem::take(&mut self.totals);
         let periods = self.periods;
@@ -89,6 +97,7 @@ impl Reading {
         };
         let mut check = proof.balances(&selected.balances);
         check.problems.extend(proof.order_problem());
+        check.problems.extend(proof.repetition_problem());
         check
             .problems
             .extend(proof.account_type_problem(&selected.owed, options));
@@ -228,8 +237,8 @@ impl Reading {
         let mut unread = self
             .unread
             .into_iter()
-            .filter(|(account, _)| account.is_none() || is_only || keeps(*account))
-            .map(|(_, line)| line)
+            .filter(|unread| unread.account.is_none() || is_only || keeps(unread.account))
+            .map(|unread| unread.line)
             .collect::<Vec<_>>();
         let mut rows = Vec::new();
         for row in self.rows {
@@ -485,6 +494,23 @@ impl Proof<'_> {
         })
     }
 
+    /// The same rows printed twice match balances that do not change.
+    fn repetition_problem(&self) -> Option<String> {
+        let half = self.rows.len() / 2;
+        let is_same = |(first, second): (&ReadRow, &ReadRow)| {
+            first.date == second.date
+                && first.description == second.description
+                && first.movement == second.movement
+        };
+        (half > 1
+            && self.rows.len() == half * 2
+            && self.rows[..half]
+                .iter()
+                .zip(&self.rows[half..])
+                .all(is_same))
+        .then(|| "The statement prints all of its rows twice.".to_owned())
+    }
+
     /// Check every running balance. Returns whether they prove each row.
     fn running_balances(&self, check: &mut StatementCheck) -> bool {
         let printed = self
@@ -590,7 +616,7 @@ impl Proof<'_> {
 }
 
 impl Movement {
-    const fn section(self) -> Option<usize> {
+    pub(super) const fn section(self) -> Option<usize> {
         match self {
             Self::Signed { section, .. } => section,
             Self::Moved(..) => None,

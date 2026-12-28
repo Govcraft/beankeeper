@@ -192,10 +192,16 @@ impl StatementAccount {
         })
     }
 
+    pub(super) const fn is_numbered(&self) -> bool {
+        !self.digits.is_empty()
+    }
+
     /// Whether both name one account. A hidden number shows only its last digits.
     fn same_number(&self, other: &Self) -> bool {
         !self.digits.is_empty()
             && !other.digits.is_empty()
+            // Two kinds of account can share the last digits of their numbers.
+            && (self.kind.is_none() || other.kind.is_none() || self.kind == other.kind)
             && (self.digits.ends_with(&other.digits) || other.digits.ends_with(&self.digits))
     }
 
@@ -245,6 +251,27 @@ pub(super) struct Accounts {
 }
 
 impl Accounts {
+    /// Whether a heading names an account that is already known.
+    pub(super) fn knows(&self, heading: &StatementAccount) -> bool {
+        self.is_current(heading)
+            || self
+                .known
+                .iter()
+                .any(|known| known.same_number(heading) || known.same_kind(heading))
+    }
+
+    /// Whether a heading names the account whose rows are being read.
+    pub(super) fn is_current(&self, heading: &StatementAccount) -> bool {
+        self.current
+            .is_some_and(|current| self.known[current].continues(heading))
+    }
+
+    /// Whether some account is known by its number, so a heading that names
+    /// only a kind of account does not say which one it means.
+    pub(super) fn has_numbered(&self) -> bool {
+        self.known.iter().any(StatementAccount::is_numbered)
+    }
+
     /// Continue below an account's heading. Returns whether the account changed.
     pub(super) fn enter(&mut self, heading: StatementAccount) -> bool {
         if let Some(current) = self.current

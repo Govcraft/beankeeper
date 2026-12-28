@@ -1382,12 +1382,13 @@ of the file can import. Replaying the same reference is a duplicate.
 
 A PDF needs selectable text and an asset or liability `--account`. Its rows must
 add up from the printed opening balance to the closing balance, and no row, sign,
-date or account may be in doubt; otherwise the import exits 3, posts nothing, and
-says what is in doubt. JSON results add a signed `amount` to every PDF row
+date or account may be in doubt. A line that nothing explains, above a row or with
+an amount, is also a doubt. Then the import exits 3, posts nothing, and says what
+is in doubt. JSON results add a signed `amount` to every PDF row
 (negative is money out) and `statement` with `balance_check` (`matched`,
 `mismatched` or `not_found`), `opening_balance`, `closing_balance`, `problems`,
 `account`, `other_accounts` (`account` and `rows`) and `unread_lines` (`page`,
-`text`, and `problem` for a line that looks like a transaction). If the PDF holds
+`text`, and `problem` for a line that stops the import). If the PDF holds
 several accounts, pass `--statement-account`. If the message says positive amounts
 mean the opposite, confirm with the owner and retry with `--positive-amount
 outflow`. `--allow-unverified` works only with `--dry-run`.

@@ -360,7 +360,6 @@ Date    Description    Amount
         "Offer valid from April 1, 2026 to May 31, 2027\n",
     ] {
         for page in [
-            format!("{period}{balances}{notice}{table}"),
             format!("{period}{notice}{balances}{table}"),
             format!("{notice}{period}{balances}{table}"),
         ] {
@@ -378,6 +377,16 @@ Date    Description    Amount
             );
         }
     }
+
+    // A notice between the balances and the rows could be about the rows.
+    let ledger = Ledger::new()?;
+    let page = format!("{period}{balances}Offer valid through 06/30/2027\n{table}");
+    let message = ledger.refusal(
+        &pdf::statement(&[&page]),
+        "2100",
+        &["--positive-amount", "outflow"],
+    )?;
+    assert!(message.contains("nothing explains this line"), "{message}");
 
     // Two periods a year apart leave the year open, although the balances match.
     let ledger = Ledger::new()?;
@@ -528,7 +537,205 @@ fn accounts_in_one_file_are_imported_one_at_a_time() -> TestResult {
 
 /// Every statement here adds up to its closing balance, but leaves open
 /// whether its rows, signs, dates, or account are right.
-const DOUBTS: [(&str, &str, &str); 20] = [
+const DOUBTS: [(&str, &str, &str); 36] = [
+    (
+        "a title that does not say the rows are posted",
+        "\
+Opening balance 100.00
+Closing balance 110.00
+Date       Description     Amount
+10/27/26   Customer         10.00
+Memo items
+10/28/26   Transfer        200.00
+10/28/26   Transfer       -200.00
+",
+        "nothing explains this line",
+    ),
+    (
+        "a title in the preamble's place",
+        "\
+EXAMPLE BANK
+Transaction history
+Memo items
+Date       Description     Amount
+10/27/26   Customer         10.00
+10/28/26   Transfer        200.00
+10/28/26   Transfer       -200.00
+Opening balance 100.00
+Closing balance 110.00
+",
+        "nothing explains this line",
+    ),
+    (
+        "transactions after the closing date",
+        "\
+Opening balance 100.00
+Closing balance 110.00
+Date       Description     Amount
+10/27/26   Customer         10.00
+Transactions after the closing date
+10/28/26   Transfer        200.00
+10/28/26   Transfer       -200.00
+",
+        "nothing explains this line",
+    ),
+    (
+        "two accounts under names of their own",
+        "\
+Beginning Balance 1,500.00
+Ending Balance 1,560.00
+REGULAR SHARES ID 0001
+10/27/26   Transfer          (200.00)
+SHARE DRAFT ID 0075
+10/27/26   Transfer            200.00
+10/28/26   Customer             60.00
+",
+        "nothing explains this line",
+    ),
+    (
+        "balances of several accounts together",
+        "\
+Combined Opening Balance 100.00
+Closing balance 110.00
+Date       Description     Amount
+10/27/26   Customer         10.00
+",
+        "nothing explains what this amount is",
+    ),
+    (
+        "balances for all accounts",
+        "\
+Beginning Balance (all accounts) 100.00
+Ending Balance (all accounts) 110.00
+Date       Description     Amount
+10/27/26   Customer         10.00
+",
+        "nothing explains what this amount is",
+    ),
+    (
+        "one number with two names",
+        "\
+Opening balance 100.00
+Closing balance 110.00
+Account 123456 Payroll
+Date       Description     Amount
+10/27/26   Customer         10.00
+Account 123456 Tax
+10/28/26   Transfer        200.00
+10/28/26   Transfer       -200.00
+",
+        "nothing explains this line",
+    ),
+    (
+        "a summary that repeats rows",
+        "\
+Opening balance 100.00
+Closing balance 110.00
+Date       Description     Amount
+10/27/26   Customer         10.00
+Fee summary for this period
+10/28/26   Transfer        200.00
+10/28/26   Transfer       -200.00
+",
+        "announces a summary",
+    ),
+    (
+        "undated rows after a total",
+        "\
+Opening balance 100.00
+Closing balance 110.00
+Date       Description     Amount
+10/27/26   Customer         10.00
+Total 10.00
+Fee        -35.00
+Fee returned         35.00
+",
+        "does not follow from the rows",
+    ),
+    (
+        "an undated row that starts like a total",
+        "\
+Opening balance 100.00
+Closing balance 110.00
+Date       Description     Amount
+10/27/26   Customer         10.00
+TOTAL WINE 221       -20.00
+TOTAL WINE 221        20.00
+",
+        "nothing explains what this amount is",
+    ),
+    (
+        "text above a dated line",
+        "\
+Opening balance 100.00
+Closing balance 110.00
+Date       Description     Amount
+10/27/26   Customer         10.00
+
+           Example Cafe
+10/28/26   Transfer        200.00
+10/28/26   Transfer       -200.00
+",
+        "nothing explains this line",
+    ),
+    (
+        "a note about a row",
+        "\
+Opening balance 100.00
+Closing balance 110.00
+Date       Description     Amount
+10/27/26   Customer         10.00
+10/28/26   Transfer        200.00  *
+10/28/26   Transfer       -200.00  *
+",
+        "refers to a note",
+    ),
+    (
+        "a fee beside an amount",
+        "\
+Opening balance 100.00
+Closing balance 110.00
+Date       Description     Fee       Amount
+10/27/26   Customer        1.00       10.00
+",
+        "a heading that is not for its own amount",
+    ),
+    (
+        "a heading without a known meaning",
+        "\
+Opening balance 100.00
+Closing balance 110.00
+Date       Description     Hold      Amount
+10/27/26   Customer                   10.00
+",
+        "headings is not known",
+    ),
+    (
+        "all rows printed twice",
+        "\
+Opening balance 100.00
+Closing balance 100.00
+Date       Description     Amount
+10/28/26   Transfer        200.00
+10/28/26   Transfer       -200.00
+Transactions
+10/28/26   Transfer        200.00
+10/28/26   Transfer       -200.00
+Transactions
+",
+        "prints all of its rows twice",
+    ),
+    (
+        "a summary row for an account with a name of its own",
+        "\
+Statement period October 1, 2026 through October 31, 2026
+Account                       Beginning Balance    Ending Balance
+Example Plus Fund                     500.00            560.00
+Checking - 1000000001
+10/27/26   Customer             60.00
+",
+        "nothing explains what this amount is",
+    ),
     (
         "a card statement for a bank account",
         "\
@@ -813,7 +1020,7 @@ fn unread_transactions_come_before_totals_in_the_refusal() -> TestResult {
     let ledger = Ledger::new()?;
     let page = [
         "Opening balance 100.00\nClosing balance 110.00\n",
-        &"Fees this month:  1.00\n".repeat(12),
+        &"Average balance:  1.00\n".repeat(12),
         "10/27/26   Customer 5.00 Refund 6.00 10.00\n",
     ]
     .concat();
@@ -846,5 +1053,74 @@ Closing balance 105.00
     let imported = ledger.success(&pdf::statement(&months), "1000", &[])?;
     assert_eq!(imported["imported"], 2);
     assert_eq!(imported["statement"]["closing_balance"], 10_500);
+    Ok(())
+}
+
+#[test]
+fn a_heading_that_leaves_the_account_open_is_refused() -> TestResult {
+    let ledger = Ledger::new()?;
+    let checking = "\
+Account Number: 1000000001
+Statement period October 1, 2026 through October 31, 2026
+Beginning Balance 100.00
+Ending Balance 110.00
+10/27/26   Customer             10.00
+Savings - 1000000002
+10/27/26   Transfer            200.00
+";
+    // Page 2 repeats the letterhead, but goes on with the savings account.
+    let letterhead = "\
+Account Number: 1000000001
+Statement period October 1, 2026 through October 31, 2026
+10/28/26   Transfer           (200.00)
+10/29/26   Transfer            200.00
+";
+    // A heading without a number does not say which account goes on.
+    let kind = "\
+Loan Account Activity (continued)
+10/28/26   Transfer           (200.00)
+10/29/26   Transfer            200.00
+";
+    for (page, line) in [
+        (letterhead, "Account Number: 1000000001 (nothing explains"),
+        (kind, "Loan Account Activity (continued) (nothing explains"),
+    ] {
+        let pdf = pdf::statement(&[checking, page]);
+        for account in ["0001", "0002"] {
+            let message = ledger.refusal(&pdf, "1000", &["--statement-account", account])?;
+            assert!(message.contains(line), "{message}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn text_below_a_row_joins_only_its_own_description() -> TestResult {
+    let ledger = Ledger::new()?;
+    let pages = [
+        "\
+Opening balance 100.00
+Closing balance 104.00
+Date       Description     Amount
+10/27/26   Customer         10.00
+           Invoice 7
+           Continued on next page
+",
+        "\
+Date       Description     Amount
+10/28/26   Cafe             -6.00
+           Withdrawals
+Date       Description     Amount
+10/29/26   Refund            0.00
+",
+    ];
+    let preview = ledger.success(&pdf::statement(&pages), "1000", &["--dry-run"])?;
+    let descriptions = preview["transactions"]
+        .as_array()
+        .ok_or("no transactions")?
+        .iter()
+        .map(|row| row["description"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(descriptions, ["Customer Invoice 7", "Cafe", "Refund"]);
     Ok(())
 }

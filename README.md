@@ -1579,10 +1579,14 @@ Nothing is posted when, for example:
   statement period
 - the statement looks like a card statement but the account is an asset, or the
   reverse
-- a title says that the rows below it are pending
+- a title or another line above a row has words that statements do not normally
+  print about themselves, such as "Memo posted items" or an unknown account name
+- an amount elsewhere, such as a total, does not follow from the rows
+- a title says that the rows below it are pending, or repeat other rows
 - a page is a picture, or amounts are in another currency
 
-The error lists the lines that look like unread transactions first. To see what
+So a valid statement can be refused, for example because a notice stands between
+its rows. The error lists the lines in doubt first. To see what
 was read, add `--allow-unverified --dry-run`. Rows that could not be verified
 can only be previewed, never posted.
 

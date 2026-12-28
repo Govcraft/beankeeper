@@ -8,9 +8,11 @@
 mod accounts;
 mod amounts;
 mod dates;
+mod explain;
 mod layout;
 mod proof;
 mod reader;
+mod surroundings;
 mod text;
 
 use std::fmt;
@@ -210,12 +212,12 @@ pub(crate) enum BalanceStatus {
     NotFound,
 }
 
-/// A statement line that has an amount but was not imported.
+/// A statement line that was not imported, but has an amount or is in doubt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct UnreadLine {
     page: usize,
     text: String,
-    /// Why a line that looks like a transaction could not be read.
+    /// Why the line stops the import.
     #[serde(skip_serializing_if = "Option::is_none")]
     problem: Option<&'static str>,
 }
@@ -333,7 +335,7 @@ impl fmt::Display for StatementCheck {
         if lines.is_empty() {
             return Ok(());
         }
-        f.write_str("\nLines with amounts that were not read as transactions:")?;
+        f.write_str("\nLines that were not read as transactions:")?;
         for line in lines.iter().take(QUOTED_LINES) {
             write!(f, "\n  page {}: {}", line.page, line.text)?;
             if let Some(problem) = line.problem {

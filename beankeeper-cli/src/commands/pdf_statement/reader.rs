@@ -9,8 +9,10 @@ use super::{
     accounts::{Accounts, StatementAccount},
     amounts::{self, Mark, PrintedAmount},
     dates::{DateFormats, Period, PrintedDate},
+    explain::{self, Furniture},
     layout::{self, BalanceKind, BalanceTable, ColumnKind, Flow, HEADING_LINES, Header, OwedSign},
-    text::{self, Document, Line, Word},
+    surroundings::Surroundings,
+    text::{self, Document, Line, Page, Word},
 };
 use crate::commands::reference::{TransactionReference, check_new};
 
@@ -51,6 +53,15 @@ pub(super) struct Interruption {
     pub(super) names_transactions: bool,
 }
 
+/// A line that is not a row or a balance.
+pub(super) struct Unread {
+    /// The account it belongs to, if that is known.
+    pub(super) account: Option<usize>,
+    pub(super) line: UnreadLine,
+    /// Its amounts in minor units, which must follow from the rows.
+    pub(super) figures: Vec<i64>,
+}
+
 /// The account a printed balance belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Scope {
@@ -78,8 +89,7 @@ pub(super) struct SectionTitle {
 /// Everything read from the document.
 pub(super) struct Reading {
     pub(super) rows: Vec<ReadRow>,
-    /// Unread lines with the account they belong to, if that is known.
-    pub(super) unread: Vec<(Option<usize>, UnreadLine)>,
+    pub(super) unread: Vec<Unread>,
     pub(super) balances: Vec<PrintedBalance>,
     pub(super) accounts: Accounts,
     /// The first page that names each account.
@@ -144,6 +154,7 @@ pub(super) struct Reader<'a> {
     last_left: Option<f64>,
     /// The lines without amounts just above, which may be table headings.
     headings: Vec<Line>,
+    surroundings: Surroundings,
     balance_table: Option<BalanceTable>,
     interruption: Option<Interruption>,
     reading: Reading,
@@ -188,6 +199,7 @@ impl<'a> Reader<'a> {
             listing: Listing::Transactions,
             last_left: None,
             headings: Vec::new(),
+            surroundings: Surroundings::new(Furniture::read(&document.pages)),
             balance_table: None,
             interruption: None,
             reading: Reading {
@@ -206,34 +218,33 @@ impl<'a> Reader<'a> {
 
     pub(super) fn read(mut self, document: &Document) -> Result<Reading, PdfStatementError> {
         if document.unsupported_font {
-            self.reading.unread.push((
-                None,
-                UnreadLine {
-                    page: 1,
-                    text: "(the whole document)".into(),
-                    problem: Some("some text uses a font that cannot be read"),
-                },
-            ));
+            self.doubt(
+                1,
+                "(the whole document)".into(),
+                "some text uses a font that cannot be read",
+            );
         }
         for page in &document.pages {
             self.last_row = None;
             self.headings.clear();
             if let Some(gap) = page.gap {
-                self.reading.unread.push((
-                    None,
-                    UnreadLine {
-                        page: page.number,
-                        text: "(the whole page)".into(),
-                        problem: Some(gap),
-                    },
-                ));
+                self.doubt(page.number, "(the whole page)".into(), gap);
             }
-            for line in &page.lines {
-                self.read_line(page.number, line);
+            if is_repeated(document, page) {
+                self.doubt(
+                    page.number,
+                    "(the whole page)".into(),
+                    "it repeats an earlier page",
+                );
+            }
+            let mut lines = page.lines.iter().peekable();
+            while let Some(line) = lines.next() {
+                self.read_line(page.number, line, lines.peek().copied());
             }
         }
         let unread = &self.reading.unread;
-        if self.reading.rows.is_empty() && unread.iter().all(|(_, line)| line.problem.is_none()) {
+        if self.reading.rows.is_empty() && unread.iter().all(|unread| unread.line.problem.is_none())
+        {
             return Err(PdfStatementError::NoTransactions);
         }
         if let Some(name) = self.options.reference.filter(|_| !self.reference_found) {
@@ -242,18 +253,40 @@ impl<'a> Reader<'a> {
         Ok(self.reading)
     }
 
+    /// Stop the import whichever account the caller chose.
+    fn doubt(&mut self, page: usize, text: String, problem: &'static str) {
+        self.reading.unread.push(Unread {
+            account: None,
+            line: UnreadLine {
+                page,
+                text,
+                problem: Some(problem),
+            },
+            figures: Vec::new(),
+        });
+    }
+
     fn unread(&mut self, page: usize, line: &Line, problem: Option<&'static str>) {
-        self.reading.unread.push((
-            self.reading.accounts.current,
-            UnreadLine {
+        self.reading.unread.push(Unread {
+            account: self.reading.accounts.current,
+            line: UnreadLine {
                 page,
                 text: line.text(),
                 problem,
             },
-        ));
+            figures: Vec::new(),
+        });
     }
 
-    fn read_line(&mut self, page: usize, line: &Line) {
+    /// Keep a line whose amounts must follow from the rows.
+    fn figures(&mut self, page: usize, line: &Line, amounts: &[PrintedAmount]) {
+        self.unread(page, line, None);
+        if let Some(unread) = self.reading.unread.last_mut() {
+            unread.figures = amounts.iter().map(|amount| amount.minor).collect();
+        }
+    }
+
+    fn read_line(&mut self, page: usize, line: &Line, next: Option<&Line>) {
         if let Some(header) = Header::read(line, self.options.reference) {
             self.read_header(page, line, header);
             return;
@@ -272,7 +305,7 @@ impl<'a> Reader<'a> {
             if let Some(problem) = self.missed_amount(line, body) {
                 self.unread(page, line, Some(problem));
             }
-            self.read_text(page, line);
+            self.read_text(page, line, next);
             return;
         }
         self.last_row = None;
@@ -303,13 +336,30 @@ impl<'a> Reader<'a> {
                 let scope = self.scope();
                 self.note_balance(page, line, kind, amount, scope);
             }
-            Ok(Outcome::DailyBalance) => self.unread(page, line, None),
+            Ok(Outcome::DailyBalance) => self.figures(page, line, &amounts),
             Err(problem) => self.unread(page, line, Some(problem)),
         }
     }
 
     fn read_header(&mut self, page: usize, line: &Line, header: Header) {
         self.reference_found |= header.has_reference();
+        self.surroundings.start_table();
+        let names = line
+            .words
+            .iter()
+            .filter(|word| {
+                // The caller vouches for the reference heading.
+                self.options.reference.is_none_or(|name| {
+                    !name
+                        .split_whitespace()
+                        .any(|part| part.eq_ignore_ascii_case(&word.text))
+                })
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        if !explain::is_explained(&names) {
+            self.doubt(page, line.text(), "one of its headings is not known");
+        }
         self.last_row = None;
         self.headings.clear();
         self.balance_table = None;
@@ -347,6 +397,10 @@ impl<'a> Reader<'a> {
         self.listing = self.listing.without_balances();
         self.balance_table = None;
         self.interruption = None;
+        self.surroundings.start_table();
+        for (page, text) in self.surroundings.take_unknown() {
+            self.doubt(page, text, explain::UNKNOWN_TEXT);
+        }
         self.reading.rows.push(row);
     }
 
@@ -439,7 +493,13 @@ impl<'a> Reader<'a> {
             })
             .map(|(_, word)| word.clone())
             .collect::<Vec<_>>();
-        // Footnote and check image symbols are not a description.
+        if words
+            .last()
+            .is_some_and(|word| matches!(word.text.as_str(), "*" | "**" | "†" | "‡"))
+        {
+            return Err("a mark beside it refers to a note that may change what it means");
+        }
+        // Check image symbols are not a description.
         while words
             .last()
             .is_some_and(|word| !word.text.contains(char::is_alphanumeric))
@@ -466,6 +526,9 @@ impl<'a> Reader<'a> {
         }
         if self.listing == Listing::Pending {
             return Err("the title above it says that it has not posted");
+        }
+        if self.surroundings.in_summary() {
+            return Err("the title above it announces a summary, which can repeat other rows");
         }
         Ok(Outcome::Row(Box::new(ReadRow {
             // The caller replaces the date once the year is known.
@@ -611,12 +674,13 @@ impl<'a> Reader<'a> {
     }
 
     /// Read a line without amounts: a heading or a wrapped description.
-    fn read_text(&mut self, page: usize, line: &Line) {
+    fn read_text(&mut self, page: usize, line: &Line, next: Option<&Line>) {
         let left = line.words.first().map_or(0.0, |word| word.left);
         if let (Some(last), Some(row)) = (self.last_row, self.reading.rows.last_mut())
-            && (left - last.description_left).abs() < line.height
+            && (left - last.description_left).abs() < line.height / 2.0
             && line.baseline - last.baseline < line.height * 1.8
             && has_letters(&line.words)
+            && !is_title(line, last.baseline, next)
         {
             let _ = write!(row.description, " {}", line.text());
             self.last_row = Some(LastRow {
@@ -648,12 +712,20 @@ impl<'a> Reader<'a> {
         if let Some(table) = BalanceTable::read(&self.headings) {
             self.balance_table = Some(table);
             self.in_table = false;
+            self.surroundings.note(page, line);
             return;
         }
-        if let Some(account) = StatementAccount::read(&line.words) {
-            self.enter_account(page, account);
+        if let Some(account) = StatementAccount::read(&line.words)
+            .filter(|account| account.is_numbered() || !explain::is_summary(&line.words))
+        {
+            if self.is_certain_heading(line, &account) {
+                self.enter_account(page, account);
+            } else {
+                self.surroundings.doubt(page, line);
+            }
             return;
         }
+        self.surroundings.note(page, line);
         if layout::is_pending(&line.words) {
             self.listing = Listing::Pending;
             return;
@@ -668,6 +740,24 @@ impl<'a> Reader<'a> {
         if line.words.len() <= 7 && layout::mentions_balance(&line.words) {
             self.listing = Listing::Balances;
         }
+    }
+
+    /// Whether a heading leaves no doubt about which account it names.
+    fn is_certain_heading(&mut self, line: &Line, account: &StatementAccount) -> bool {
+        let accounts = &self.reading.accounts;
+        let is_certain = if accounts.is_current(account) {
+            self.surroundings.knows_names(&line.words)
+        } else {
+            // A kind alone does not say which numbered account it means, and
+            // the number in a letterhead does not end another account's rows.
+            (account.is_numbered() || !accounts.has_numbered())
+                && (accounts.current.is_none() || !self.surroundings.is_furniture(line))
+                && (!accounts.knows(account) || self.surroundings.knows_names(&line.words))
+        };
+        if is_certain {
+            self.surroundings.enter_account(&line.words);
+        }
+        is_certain
     }
 
     fn enter_account(&mut self, page: usize, account: StatementAccount) {
@@ -715,6 +805,9 @@ impl<'a> Reader<'a> {
             .and_then(|table| table.row(amounts));
         let is_table = table.is_some();
         let balances = table.unwrap_or_else(|| layout::balances(&line.words, amounts));
+        let names_account = account.is_some();
+        let labels = self.read_labels(page, line, amounts, names_account);
+        self.surroundings.start_figures();
         let scope = match account {
             Some(account) if is_table => {
                 let index = self.reading.accounts.find_or_add(account);
@@ -722,19 +815,24 @@ impl<'a> Reader<'a> {
                 Scope::Account(index)
             }
             Some(account) => {
-                self.enter_account(page, account);
+                if self.is_certain_heading(line, &account) {
+                    self.enter_account(page, account);
+                } else {
+                    self.doubt(
+                        page,
+                        line.text(),
+                        "it does not say clearly which account it is about",
+                    );
+                }
                 self.scope()
             }
             None if is_total => Scope::Total,
             None => self.scope(),
         };
         if balances.is_empty() {
-            self.reading
-                .totals
-                .extend(layout::printed_total(&line.words, amounts));
-            let problem = (self.is_undated_row(line, amounts) && !is_total)
-                .then_some("it has an amount in the transaction table but no date");
-            self.unread(page, line, problem);
+            self.read_figures(page, line, amounts, &labels, is_total);
+        } else if !names_account && !explain::is_label(&labels) {
+            self.doubt(page, line.text(), explain::UNKNOWN_LABEL);
         }
         // Rows do not follow a total or the closing balance without a heading or a date.
         if is_total
@@ -746,6 +844,72 @@ impl<'a> Reader<'a> {
         }
         for (kind, amount) in balances {
             self.note_balance(page, line, kind, amount.clone(), scope);
+        }
+    }
+
+    /// The words beside each amount. Words in other places of the line, such as
+    /// an address next to the balances, are read as lines of their own.
+    fn read_labels(
+        &mut self,
+        page: usize,
+        line: &Line,
+        amounts: &[PrintedAmount],
+        names_account: bool,
+    ) -> Vec<Word> {
+        let mut labels = Vec::new();
+        let mut from = 0;
+        let ends = amounts
+            .iter()
+            .map(|amount| (amount.words.start, amount.words.end))
+            .chain([(line.words.len(), line.words.len())]);
+        for (start, end) in ends {
+            let words = line.words[from..start].to_vec();
+            let is_last = start == line.words.len();
+            from = end;
+            let mut phrases = layout::phrases(&Line {
+                words,
+                ..line.clone()
+            });
+            if !is_last || names_account {
+                labels.extend(phrases.pop().unwrap_or_default());
+            }
+            if names_account {
+                continue;
+            }
+            for words in phrases {
+                self.surroundings.note(
+                    page,
+                    &Line {
+                        words,
+                        ..line.clone()
+                    },
+                );
+            }
+        }
+        labels
+    }
+
+    /// Read a line whose amounts are not balances, such as a total.
+    fn read_figures(
+        &mut self,
+        page: usize,
+        line: &Line,
+        amounts: &[PrintedAmount],
+        labels: &[Word],
+        is_total: bool,
+    ) {
+        self.reading
+            .totals
+            .extend(layout::printed_total(&line.words, amounts));
+        if !is_total && self.is_undated_row(line, amounts) {
+            let problem = "it has an amount in the transaction table but no date";
+            self.unread(page, line, Some(problem));
+        } else if explain::is_prose(line, amounts) || explain::is_figure(labels) {
+            self.unread(page, line, None);
+        } else if explain::is_label(labels) {
+            self.figures(page, line, amounts);
+        } else {
+            self.doubt(page, line.text(), explain::UNKNOWN_LABEL);
         }
     }
 
@@ -837,6 +1001,34 @@ fn trailing_amounts<'a>(words: &[Word], amounts: &'a [PrintedAmount]) -> &'a [Pr
         end = amounts[start].words.start;
     }
     &amounts[start..]
+}
+
+/// Whether text below a row is about the page or the rows that follow, so it
+/// does not continue the row's description.
+fn is_title(line: &Line, above: f64, next: Option<&Line>) -> bool {
+    explain::is_page_note(&line.words)
+        || next.is_some_and(|next| {
+            Header::read(next, None).is_some()
+                || (next.baseline - line.baseline) < (line.baseline - above) - line.height / 10.0
+        })
+}
+
+/// Whether an earlier page has the same lines, so its rows would count twice.
+fn is_repeated(document: &Document, page: &Page) -> bool {
+    let same = |other: &Page| {
+        other.lines.len() == page.lines.len()
+            && other
+                .lines
+                .iter()
+                .zip(&page.lines)
+                .all(|(other, line)| other.text() == line.text())
+    };
+    !page.lines.is_empty()
+        && document
+            .pages
+            .iter()
+            .take_while(|other| other.number < page.number)
+            .any(same)
 }
 
 fn has_letters(words: &[Word]) -> bool {
