@@ -1918,7 +1918,10 @@ statement or statement clearings, `transfer` links, and payments reviewed in
 counts when the books do not show that it is not a vendor's.
 JSON `left_out` lists every payment not counted, including vendors under the
 threshold, with `payee`, `reason`, `payment_count`, `total`, `recorded_payees`
-and `transaction_ids`. The table and CSV standard error summarize it by reason.
+and `transaction_ids`. `left_out_totals` has one row per `reason` with
+`payment_count` and `total`; the table and CSV standard error show the same totals.
+Over MCP, `left_out` omits `charged_to_liability`, `money_received` and
+`no_payment` rows, where no money left an account, unless `detail` is true.
 Each included transaction contributes its full debit total, counted once even
 with split debit legs. JSON includes `threshold` and `vendors` with
 payee/details, payment count, total, `recorded_payees`, and `meets_threshold`. CSV carries all vendor

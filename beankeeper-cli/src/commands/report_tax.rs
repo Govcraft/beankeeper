@@ -24,7 +24,8 @@ use crate::error::CliError;
 use crate::output::json::serialize_display;
 
 pub use super::report_dates::DateRange as Period;
-pub use left_out::{LeftOutReason, LeftOutRow};
+pub(crate) use left_out::LeftOutDetail;
+pub use left_out::{LeftOutReason, LeftOutRow, LeftOutTotal};
 pub(super) use partnership::render as render_partnership;
 pub use schedule::{ScheduleRow, ScheduleSummary, render_csv as render_schedule_c_csv};
 pub use vendors::{VendorRow, VendorSummary, VendorThreshold, render_csv as render_vendors_csv};
@@ -207,7 +208,7 @@ pub fn build_vendors(
 ) -> Result<TaxReport<VendorSummary>, CliError> {
     db.read_snapshot(|reader| {
         let company = Company::bind(reader, company.parse()?)?;
-        build_vendors_on(reader, &company, period, threshold)
+        build_vendors_on(reader, &company, period, threshold, LeftOutDetail::Every)
     })
 }
 
@@ -216,6 +217,7 @@ pub(super) fn build_vendors_on(
     company: &Company<'_>,
     period: Period,
     threshold: VendorThreshold,
+    detail: LeftOutDetail,
 ) -> Result<TaxReport<VendorSummary>, CliError> {
     let currency = threshold.money().currency();
     let entries = load_entries(
@@ -229,7 +231,7 @@ pub(super) fn build_vendors_on(
     Ok(TaxReport {
         period,
         currency,
-        summary: vendors::build(&postings, &evidence, period, threshold)?,
+        summary: vendors::build(&postings, &evidence, period, threshold)?.with_detail(detail),
     })
 }
 
@@ -252,14 +254,16 @@ pub(super) fn render_vendors(
     report: &TaxReport<VendorSummary>,
     output: &mut ReportOutput<'_>,
 ) -> Result<(), CliError> {
-    let table = match output.format {
-        OutputFormat::Table => vendors::render_table(report)?,
-        OutputFormat::Csv | OutputFormat::Json => String::new(),
-    };
-    render_tax(context, report, output, |_| table, vendors::render_csv)?;
+    render_tax(
+        context,
+        report,
+        output,
+        vendors::render_table,
+        vendors::render_csv,
+    )?;
     if matches!(output.format, OutputFormat::Csv)
         && !context.quiet
-        && let Some(note) = report.summary.left_out_note()?
+        && let Some(note) = report.summary.left_out_note()
     {
         eprintln!("[warn] {note}");
     }

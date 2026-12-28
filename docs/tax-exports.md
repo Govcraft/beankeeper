@@ -171,7 +171,9 @@ with [`contractor-tax review`](contractor-tax.md) and
 method `payment_card` or `third_party_network` does the same.
 
 If the books do not show that a payment is not a vendor's, it counts. A vendor's
-advance stays on the list, and applying it to the bill does not count again.
+advance stays on the list, and applying it to the bill does not count again. If
+the advance was linked as a transfer or reviewed as `outside_box_one`, applying it
+to the bill is what counts.
 
 JSON lists every payment that is not counted in `left_out`, whatever the
 threshold. Each row has `payee` (null when none is recorded), `reason`,
@@ -194,6 +196,12 @@ CSV output writes the same note to standard error. Reasons:
 | `no_payment` | No account shows money leaving |
 
 A posting without a payee is listed only when money left an account.
+
+`left_out_totals` has one row per reason with `payment_count`, `total` and
+`total_display`, and covers every payment left out. Over MCP, `left_out` omits
+the `charged_to_liability`, `money_received` and `no_payment` rows, where no
+money left an account, unless the call sets `detail` to true. The totals still
+count them. `--json` always lists every row.
 
 Missing payees do not affect Schedule C or `tax-summary` inclusion.
 

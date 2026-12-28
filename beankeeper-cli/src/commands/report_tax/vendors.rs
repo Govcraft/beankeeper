@@ -10,7 +10,7 @@ use comfy_table::Table;
 use serde::Serialize;
 use serde_json::Value;
 
-use super::left_out::{Evidence, LeftOutReason, LeftOutRow, Posting};
+use super::left_out::{Evidence, LeftOutDetail, LeftOutReason, LeftOutRow, LeftOutTotal, Posting};
 use super::{Period, TaxReport, add, csv_error, finish_csv};
 use crate::db::ids::TransactionId;
 use crate::error::CliError;
@@ -66,6 +66,7 @@ pub struct VendorSummary {
     #[serde(flatten)]
     threshold: MoneyField,
     vendors: Vec<VendorRow>,
+    left_out_totals: Vec<LeftOutTotal>,
     left_out: Vec<LeftOutRow>,
 }
 
@@ -89,28 +90,37 @@ impl VendorSummary {
         &self.left_out
     }
 
-    /// One line per reason with its payment count and total, or none.
-    ///
-    /// # Errors
-    /// Returns [`CliError`] when a total exceeds the supported range.
-    pub(super) fn left_out_note(&self) -> Result<Option<String>, CliError> {
-        let mut reasons = BTreeMap::<LeftOutReason, (i64, i64)>::new();
-        for row in &self.left_out {
-            let (count, total) = reasons.entry(row.reason).or_default();
-            add(count, row.payment_count)?;
-            let amount =
-                i64::try_from(row.total().amount().minor_units()).map_err(|_| super::overflow())?;
-            add(total, amount)?;
+    /// Count and total for each reason, covering every payment left out even
+    /// when [`Self::left_out`] lists only some of them.
+    #[must_use]
+    pub fn left_out_totals(&self) -> &[LeftOutTotal] {
+        &self.left_out_totals
+    }
+
+    /// Keep the left-out rows the caller asked for. The totals stay complete.
+    pub(super) fn with_detail(mut self, detail: LeftOutDetail) -> Self {
+        if detail == LeftOutDetail::MoneyPaid {
+            self.left_out.retain(|row| row.reason.moves_money());
         }
-        if reasons.is_empty() {
-            return Ok(None);
+        self
+    }
+
+    /// One line per reason with its payment count and total, or none.
+    pub(super) fn left_out_note(&self) -> Option<String> {
+        if self.left_out_totals.is_empty() {
+            return None;
         }
         let mut note = String::from("Left out (--json lists payees and transactions):");
-        for (reason, (count, total)) in reasons {
-            let total = Money::from_minor(i128::from(total), self.threshold().currency());
-            let _ = write!(note, "\n- {reason}: {count} for {}", format_money(total));
+        for row in &self.left_out_totals {
+            let _ = write!(
+                note,
+                "\n- {}: {} for {}",
+                row.reason,
+                row.payment_count,
+                format_money(row.total())
+            );
         }
-        Ok(Some(note))
+        Some(note)
     }
 }
 
@@ -240,6 +250,7 @@ pub(super) fn build(
     Ok(VendorSummary {
         threshold: MoneyField::new("threshold", threshold.money()),
         vendors,
+        left_out_totals: LeftOutTotal::sum(&left_out, threshold.currency)?,
         left_out,
     })
 }
@@ -304,7 +315,7 @@ fn merge_detail(
     Ok(())
 }
 
-pub(super) fn render_table(report: &TaxReport<VendorSummary>) -> Result<String, CliError> {
+pub(super) fn render_table(report: &TaxReport<VendorSummary>) -> String {
     let mut table = Table::new();
     table.load_preset(comfy_table::presets::UTF8_FULL);
     table.set_header([
@@ -333,11 +344,11 @@ pub(super) fn render_table(report: &TaxReport<VendorSummary>) -> Result<String, 
         report.summary.threshold.decimal(),
         report.currency()
     );
-    if let Some(note) = report.summary.left_out_note()? {
+    if let Some(note) = report.summary.left_out_note() {
         rendered.push_str("\n\n");
         rendered.push_str(&note);
     }
-    Ok(rendered)
+    rendered
 }
 
 /// Export a typed vendor book summary using the CLI's CSV columns.

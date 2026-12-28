@@ -714,6 +714,71 @@ fn report_1099_keeps_prepaid_vendors_whose_bill_is_settled_from_the_advance() ->
 }
 
 #[test]
+fn report_1099_counts_a_bill_paid_from_an_advance_that_did_not_count() -> TestResult {
+    let named = ["--meta", "payee=Jane Doe"];
+    let seed = |books: &Books| -> Result<Value, Box<dyn Error>> {
+        let advance = books.post("Advance", "2025-03-03", "1050:3000", "1000:3000", &named)?;
+        books.post("Bill", "2025-03-05", "5000:3000", "2100:3000", &named)?;
+        books.post("Applied", "2025-03-06", "2100:3000", "1050:3000", &named)?;
+        Ok(advance["id"].clone())
+    };
+    let counts_once = |books: &Books, reason: &str| -> TestResult {
+        let report = books.report_1099("2025")?;
+        assert_eq!(report["vendors"][0]["payee"], "Jane Doe");
+        assert_eq!(report["vendors"][0]["total"], 300_000);
+        let left_out = report["left_out"].as_array().ok_or("left out")?;
+        assert!(left_out.iter().any(|row| row["reason"] == reason));
+        assert!(
+            left_out
+                .iter()
+                .all(|row| row["reason"] != "advance_applied")
+        );
+        Ok(())
+    };
+
+    let books = Books::with_clearing()?;
+    let advance = seed(&books)?;
+    let other = books.post("Savings", "2025-03-20", "1210:3000", "1050:3000", &[])?;
+    books.data(&[
+        "--company",
+        "llc",
+        "txn",
+        "link",
+        &advance.to_string(),
+        &other["id"].to_string(),
+        "--kind",
+        "transfer",
+    ])?;
+    counts_once(&books, "linked_transfer")?;
+
+    // A refundable deposit pays nobody until it settles a bill.
+    let books = Books::with_clearing()?;
+    let deposit = seed(&books)?;
+    let jane = books.vendor("Jane Doe")?;
+    books.data(&[
+        "--company",
+        "llc",
+        "counterparty",
+        "associate",
+        &jane,
+        &deposit.to_string(),
+    ])?;
+    books.review(&deposit, &jane, 300_000, "outside_box_one")?;
+    counts_once(&books, "outside_box_one")?;
+
+    // An advance by card stays with the card company's 1099-K.
+    let books = Books::with_clearing()?;
+    let by_card = ["--meta", "payee=Jane Doe", "--meta", "payment_method=card"];
+    books.post("Advance", "2025-03-03", "1050:3000", "1000:3000", &by_card)?;
+    books.post("Applied", "2025-03-06", "2100:3000", "1050:3000", &named)?;
+    let report = books.report_1099("2025")?;
+    assert_eq!(report["vendors"], serde_json::json!([]));
+    assert_eq!(report["left_out"][0]["reason"], "card_or_processor");
+    assert_eq!(report["left_out"][0]["payment_count"], 2);
+    Ok(())
+}
+
+#[test]
 fn report_1099_honors_transfer_links_and_reviews() -> TestResult {
     let books = Books::with_clearing()?;
     let out = books.post(
@@ -909,6 +974,18 @@ fn report_1099_names_every_payment_it_leaves_out() -> TestResult {
     );
     assert_eq!(left_out[6]["transaction_ids"], serde_json::json!([2]));
     assert_eq!(left_out[6]["total_display"], "100.00");
+    let totals = report["left_out_totals"].as_array().ok_or("totals")?;
+    let sum = |rows: &[Value], key: &str| rows.iter().filter_map(|row| row[key].as_i64()).sum();
+    for key in ["payment_count", "total"] {
+        let (listed, totaled): (i64, i64) = (sum(left_out, key), sum(totals, key));
+        assert_eq!(listed, totaled, "{key}");
+    }
+    let linked = totals
+        .iter()
+        .find(|row| row["reason"] == "linked_transfer")
+        .ok_or("linked transfer")?;
+    assert_eq!(linked["payment_count"], 2);
+    assert_eq!(linked["total_display"], "100.00");
 
     let table = books.ok(&args)?;
     assert!(table.contains("- vendor total under the threshold: 1 for 100.00"));

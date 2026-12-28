@@ -15,7 +15,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::{
-    Period, TaxEntry, add,
+    Period, TaxEntry, add, overflow,
     vendors::{Tally, normalize_payee},
 };
 use crate::{
@@ -80,6 +80,60 @@ impl fmt::Display for LeftOutReason {
             Self::ChargedToLiability => "charged to a card or other liability",
             Self::NoPayment => "no money paid",
         })
+    }
+}
+
+/// Which left-out payments a caller wants listed. The totals cover them all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LeftOutDetail {
+    /// Every payment.
+    Every,
+    /// Only the payments where money left an account.
+    MoneyPaid,
+}
+
+impl From<bool> for LeftOutDetail {
+    fn from(detail: bool) -> Self {
+        if detail { Self::Every } else { Self::MoneyPaid }
+    }
+}
+
+/// Everything the summary leaves out for one reason.
+#[derive(Serialize)]
+pub struct LeftOutTotal {
+    /// Why the payments are not counted.
+    pub reason: LeftOutReason,
+    /// Number of payments left out.
+    pub payment_count: i64,
+    #[serde(flatten)]
+    total: MoneyField,
+}
+
+impl LeftOutTotal {
+    /// Add up rows by reason, in the order of [`LeftOutReason`].
+    pub(super) fn sum(rows: &[LeftOutRow], currency: Currency) -> Result<Vec<Self>, CliError> {
+        let mut reasons = BTreeMap::<LeftOutReason, (i64, i64)>::new();
+        for row in rows {
+            let (count, total) = reasons.entry(row.reason).or_default();
+            add(count, row.payment_count)?;
+            let amount =
+                i64::try_from(row.total().amount().minor_units()).map_err(|_| overflow())?;
+            add(total, amount)?;
+        }
+        Ok(reasons
+            .into_iter()
+            .map(|(reason, (payment_count, total))| Self {
+                reason,
+                payment_count,
+                total: MoneyField::from_minor("total", total, currency),
+            })
+            .collect())
+    }
+
+    /// Total left out in the report currency.
+    #[must_use]
+    pub const fn total(&self) -> Money {
+        self.total.money()
     }
 }
 
@@ -219,6 +273,17 @@ impl<'a> Posting<'a> {
         )
     }
 
+    /// Why applying this advance to a bill does not count, or none when the
+    /// advance itself was left out, so that only the bill's payment can count.
+    fn applied_reason(&self, recorded: Option<LeftOutReason>) -> Option<LeftOutReason> {
+        match recorded {
+            Some(LeftOutReason::CardOrProcessor) => recorded,
+            Some(_) => None,
+            None if self.processor_settled() => Some(LeftOutReason::CardOrProcessor),
+            None => Some(LeftOutReason::AdvanceApplied),
+        }
+    }
+
     /// Whether the accounts show that no vendor was paid.
     fn direction(&self) -> Result<Option<LeftOutReason>, CliError> {
         // Classified cash settles the direction. Without it, a customer paying
@@ -275,9 +340,10 @@ impl Evidence {
             statement_liabilities: statement_liabilities(reader, company)?,
             billed: billed_payees(reader, company)?,
         };
-        evidence.pair_transfers(postings);
+        let recorded = recorded(reader, company)?;
+        evidence.pair_transfers(postings, &recorded);
         // What the user recorded wins over what the lines suggest.
-        evidence.postings.extend(recorded(reader, company)?);
+        evidence.postings.extend(recorded);
         Ok(evidence)
     }
 
@@ -317,7 +383,11 @@ impl Evidence {
     /// Only a card or loan that receives statements proves an own transfer. For
     /// any other liability the withdrawal counts, as it may be a vendor's
     /// advance, and applying it to the bill does not count again.
-    fn pair_transfers(&mut self, postings: &[Posting<'_>]) {
+    fn pair_transfers(
+        &mut self,
+        postings: &[Posting<'_>],
+        recorded: &BTreeMap<TransactionId, LeftOutReason>,
+    ) {
         let clears = |entry: &TaxEntry| entry.account_type == AccountType::Asset && !entry.is_cash;
         let mut withdrawals = postings
             .iter()
@@ -359,14 +429,17 @@ impl Evidence {
                     withdrawals.remove(first);
                 }
             } else if !payment.names_vendor()
-                && let Some(&(index, _)) = candidates.iter().find(|(_, advance)| {
-                    let payee = advance.payee_key();
-                    payee.is_some()
-                        && (payment.payee_key().is_none() || payment.payee_key() == payee)
+                && let Some((index, reason)) = candidates.iter().find_map(|(index, advance)| {
+                    let payee = advance.payee_key()?;
+                    payment
+                        .payee_key()
+                        .is_none_or(|paid| paid == payee)
+                        .then(|| advance.applied_reason(recorded.get(&advance.id).copied()))
+                        .flatten()
+                        .map(|reason| (*index, reason))
                 })
             {
-                self.postings
-                    .insert(payment.id, LeftOutReason::AdvanceApplied);
+                self.postings.insert(payment.id, reason);
                 withdrawals.remove(index);
             }
         }

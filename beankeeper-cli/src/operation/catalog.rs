@@ -69,7 +69,7 @@ macro_rules! ledger_operations {
 - balance-sheet: to or as_of, currency, compare, explain_change.
 - schedule-c and tax-summary: from, to, currency.
 - form-1065 (alias 1065): year (required, 2025 or 2026). Form 1065 page 1, Schedules K, M-1 and M-2, self-employment earnings and each partner's Schedule K-1 with tax capital. Needs owner_basis_setup for a partnership; rely on the figures only when complete is true.
-- 1099 (alias 1099-nec): from, to, currency, threshold. left_out names every payment not counted, with its reason and transaction IDs.
+- 1099 (alias 1099-nec): from, to, currency, threshold, detail. left_out_totals counts every payment left out, by reason. left_out names each one with its transaction IDs, but omits charged_to_liability, money_received and no_payment rows, where no money left an account, unless detail is true.
 - ledger: account, from, to, currency, filter_metadata.
 - budget-variance: year (required), month or from/to (month numbers), account_type, currency, include_unbudgeted.
 - aging: account (at least one required), as_of, include_children, buckets, group_by_metadata, currency, method, link_key, detail, group_across_accounts, filter_metadata. Ages journal charges on accounts by posting date; for typed invoices and bills by due date, use document_aging. method specific (default) applies document allocations exactly, then each payment to the charge its link names (a payment link, else link_key metadata), then oldest-first; fifo applies all payments oldest-first. Account aging and document_aging agree per typed invoice when its payments are allocated. link_key (default applies_to) is the payment's metadata key pointing at its charge: the charge's reference or txn:<id>.
