@@ -978,27 +978,24 @@ fn whatever_the_balances_leave_open_is_refused() -> TestResult {
         let message = ledger.refusal(&pdf::statement(&[page]), "1000", &[])?;
         assert!(message.contains(expected), "{name}: {message}");
     }
-    // Saying what the statement leaves open settles it.
-    for (name, args) in [(
-        "a date that could be day first",
-        ["--date-format", "%m/%d/%y"],
-    )] {
-        let page = DOUBTS
+    let page = |name: &str| {
+        DOUBTS
             .iter()
             .find(|doubt| doubt.0 == name)
-            .map(|doubt| doubt.1)
-            .ok_or(name)?;
-        let args = [args.as_slice(), &["--dry-run"]].concat();
-        ledger.success(&pdf::statement(&[page]), "1000", &args)?;
-    }
+            .map(|doubt| pdf::statement(&[doubt.1]))
+            .ok_or("missing doubt")
+    };
+    // Saying what the statement leaves open settles it.
+    let month_first = ["--date-format", "%m/%d/%y", "--dry-run"];
+    ledger.success(
+        &page("a date that could be day first")?,
+        "1000",
+        &month_first,
+    )?;
     // Which way the signs go does not show that the rows have posted.
-    let page = DOUBTS
-        .iter()
-        .find(|doubt| doubt.0 == "signed rows that add up to zero")
-        .map(|doubt| doubt.1)
-        .ok_or("missing doubt")?;
+    let signed = page("signed rows that add up to zero")?;
     let inflow = ["--positive-amount", "inflow"];
-    let message = ledger.refusal(&pdf::statement(&[page]), "1000", &inflow)?;
+    let message = ledger.refusal(&signed, "1000", &inflow)?;
     assert!(
         message.contains("groups of rows add up to zero"),
         "{message}"
