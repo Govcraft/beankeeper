@@ -215,6 +215,7 @@ fn report_operation(command: &ReportCommand) -> Operation {
         ReportCommand::BalanceSheet { .. } => Operation::ReportBalanceSheet,
         ReportCommand::TaxSummary { .. } => Operation::ReportTaxSummary,
         ReportCommand::ScheduleC(_) => Operation::ReportScheduleC,
+        ReportCommand::Form1065 { .. } => Operation::ReportForm1065,
         ReportCommand::Vendor1099(_) => Operation::ReportVendor1099,
         ReportCommand::BudgetVariance(_) => Operation::ReportBudgetVariance,
         ReportCommand::Ledger { .. } => Operation::ReportLedger,

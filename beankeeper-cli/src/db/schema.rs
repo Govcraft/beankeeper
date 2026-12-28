@@ -10,12 +10,14 @@ use crate::error::CliError;
 const INITIAL_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(1);
 const RESTORE_VERSION_NUMBER: i64 = 38;
 const STATEMENT_CORRECTIONS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(53);
-const LATEST_VERSION: i64 = 64;
+const LATEST_VERSION: i64 = 65;
 const RULE_STATEMENT_CONDITIONS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(60);
 const INVESTMENT_CORRECTIONS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(61);
 pub(super) const TAX_DEPRECIATION_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(62);
 pub(super) const OWNER_BASIS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(63);
 pub(super) const PASSIVE_LOSS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(64);
+/// Statements that close on any date. Older readers accept only calendar months.
+const STATEMENT_PERIODS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(65);
 pub(super) const PERIOD_CERTIFICATE_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(59);
 const MAINTENANCE_PROPOSALS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::known(55);
 /// Split recategorization receipts and proposals that older readers cannot decode.
@@ -605,6 +607,13 @@ fn apply_late_migrations(conn: &Connection, version: SchemaVersion) -> Result<()
     if version < PASSIVE_LOSS_SCHEMA_VERSION {
         migrate_with_writer(conn, PASSIVE_LOSS_SCHEMA_VERSION, apply_passive_loss_schema)?;
     }
+    if version < STATEMENT_PERIODS_SCHEMA_VERSION {
+        migrate_with_writer(
+            conn,
+            STATEMENT_PERIODS_SCHEMA_VERSION,
+            apply_statement_periods_schema,
+        )?;
+    }
     Ok(())
 }
 
@@ -646,6 +655,21 @@ fn apply_audited_tables(
         conn.execute_batch(tables)?;
         super::verification::verify_foreign_keys(ReadConn::physical(conn))?;
         conn.pragma_update(None, "defer_foreign_keys", false)?;
+        Ok(())
+    })
+}
+
+fn apply_statement_periods_schema(conn: &Connection) -> Result<(), CliError> {
+    super::audit::atomically(conn, || {
+        rebuild_with_dependents(
+            conn,
+            "%statement_%",
+            include_str!("schema/statement_periods.sql"),
+        )?;
+        conn.execute(
+            "INSERT INTO schema_version (version) VALUES (?1)",
+            [STATEMENT_PERIODS_SCHEMA_VERSION],
+        )?;
         Ok(())
     })
 }
@@ -713,30 +737,38 @@ pub(super) fn rules_store_statement_conditions(conn: &Connection) -> Result<bool
 
 /// Rebuild rules, keeping every trigger that names the table.
 fn rebuild_categorization_rules(conn: &Connection, sql: &str) -> Result<(), CliError> {
-    {
-        // Triggers that name the table are restored verbatim after the rebuild.
-        let mut statement = conn.prepare(
-            "SELECT name, sql FROM sqlite_master
-             WHERE type = 'trigger' AND sql LIKE '%categorization_rules%' ORDER BY name",
-        )?;
-        let dependents = statement
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        drop(statement);
-        for (name, _) in &dependents {
-            conn.execute_batch(&format!("DROP TRIGGER \"{}\";", name.replace('"', "\"\"")))?;
-        }
-        conn.pragma_update(None, "defer_foreign_keys", true)?;
-        conn.execute_batch(sql)?;
-        for (_, sql) in &dependents {
-            conn.execute_batch(sql)?;
-        }
-        super::verification::verify_foreign_keys(ReadConn::physical(conn))?;
-        conn.pragma_update(None, "defer_foreign_keys", false)?;
-        Ok(())
+    rebuild_with_dependents(conn, "%categorization_rules%", sql)
+}
+
+/// Run a table rebuild, restoring the triggers and views whose SQL matches
+/// `pattern` verbatim afterwards.
+fn rebuild_with_dependents(conn: &Connection, pattern: &str, sql: &str) -> Result<(), CliError> {
+    let mut statement = conn.prepare(
+        "SELECT type, name, sql FROM sqlite_master
+         WHERE type IN ('trigger', 'view') AND sql LIKE ?1 ORDER BY type DESC, name",
+    )?;
+    let dependents = statement
+        .query_map([pattern], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(statement);
+    // Views sort first, so they are dropped last and restored before their triggers.
+    for (kind, name, _) in dependents.iter().rev() {
+        conn.execute_batch(&format!("DROP {kind} \"{}\";", name.replace('"', "\"\"")))?;
     }
+    conn.pragma_update(None, "defer_foreign_keys", true)?;
+    conn.execute_batch(sql)?;
+    for (_, _, sql) in &dependents {
+        conn.execute_batch(sql)?;
+    }
+    super::verification::verify_foreign_keys(ReadConn::physical(conn))?;
+    conn.pragma_update(None, "defer_foreign_keys", false)?;
+    Ok(())
 }
 
 fn apply_stripe_agent_evidence_schema(conn: &Connection) -> Result<(), CliError> {
@@ -3405,6 +3437,127 @@ mod tests {
         Ok(())
     }
 
+    /// Issue a signed administration credential to `actor`.
+    fn sign_as_admin(
+        db: &crate::db::Db,
+        actor: &crate::db::Actor,
+    ) -> Result<crate::db::Actor, CliError> {
+        use crate::identity;
+
+        Granted::<Admin>::with_db(db, actor, identity::init_root)?;
+        let credential = Granted::<Admin>::with_db(db, actor, |grant| {
+            identity::issue(
+                grant,
+                &identity::IssueRequest {
+                    name: "admin",
+                    capabilities: &["ledger/admin".into()],
+                    ttl: std::time::Duration::from_hours(1),
+                    public_key: None,
+                    generate_key: true,
+                },
+            )
+        })?;
+        let token = credential["token"]
+            .as_str()
+            .ok_or_else(|| CliError::Database("missing test token".into()))?;
+        Ok(actor
+            .clone()
+            .with_identity(identity::verify(db.read(), token)?))
+    }
+
+    #[test]
+    fn statement_periods_upgrade_keeps_every_statement_guard_and_row() -> Result<(), CliError> {
+        use crate::db::{
+            Actor, Db,
+            audit::{
+                corrections::reconciliation, receipts::undo_receipt, statement::StatementInput,
+            },
+            create_company,
+            statement::{StatementClose, StatementSelection},
+            verification::VerifiedLedger,
+        };
+
+        let directory = tempfile::tempdir()?;
+        let key = secrecy::SecretString::from("statement-periods-test");
+        let db = Db::open(&directory.path().join("books.db"), Some(&key))?;
+        let owner = Actor::new("owner".parse()?);
+        let company = "acme".parse()?;
+        Granted::<Admin>::with_db(&db, &owner, |grant| {
+            create_company(grant, &company, &"Acme".parse()?, None)
+        })?;
+        let conn = db.conn();
+        conn.execute_batch(
+            "INSERT INTO accounts(company_slug, code, name, type) VALUES
+                ('acme', '1000', 'Checking', 'asset'), ('acme', '4000', 'Sales', 'revenue');
+             INSERT INTO transactions(company_slug, description, currency, date) VALUES
+                ('acme', 'January', 'USD', '2026-01-10'), ('acme', 'February', 'USD', '2026-02-10');
+             INSERT INTO entries(transaction_id, company_slug, account_code, direction, amount)
+                SELECT id, 'acme', '1000', 'debit', 500 FROM transactions
+                UNION ALL SELECT id, 'acme', '4000', 'credit', 500 FROM transactions;
+             INSERT INTO entry_clearings(entry_id, company_slug, amount, cleared_date, status)
+                SELECT e.id, 'acme', 500, t.date, 'cleared'
+                FROM entries e JOIN transactions t ON t.id = e.transaction_id
+                WHERE e.account_code = '1000';",
+        )?;
+        let complete = |end: &str, ending: u32, close| -> Result<(), CliError> {
+            let input = StatementInput {
+                account: "1000".parse().map_err(beankeeper::error::BeanError::from)?,
+                end: end.parse()?,
+                start: None,
+                ending: ending.into(),
+                currency: Some(beankeeper::types::Currency::USD),
+                statement_ref: None,
+                selection: StatementSelection::default(),
+                close,
+            };
+            reconciliation::complete(&db, &owner, &company, input).map(drop)
+        };
+        complete("2026-01-31", 5, StatementClose::ClosePeriod)?;
+        complete("2026-02-28", 10, StatementClose::ClosePeriod)?;
+        let undone = conn.query_row(
+            "SELECT MAX(receipt) FROM statement_reconciliations",
+            [],
+            |row| row.get(0),
+        )?;
+        let signed = sign_as_admin(&db, &owner)?;
+        Granted::with_db(&db, &signed, |grant| undo_receipt(grant, &company, undone))?;
+        complete("2026-02-28", 10, StatementClose::LeaveOpen)?;
+
+        let rows = |sql: &str| -> Result<Vec<Vec<rusqlite::types::Value>>, CliError> {
+            let mut statement = conn.prepare(sql)?;
+            let columns = statement.column_count();
+            Ok(statement
+                .query_map([], |row| (0..columns).map(|index| row.get(index)).collect())?
+                .collect::<rusqlite::Result<_>>()?)
+        };
+        let state = || -> Result<_, CliError> {
+            Ok((
+                rows("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY 1, 2")?,
+                rows("SELECT * FROM statement_reconciliations ORDER BY receipt")?,
+                rows("SELECT * FROM statement_reconciliation_clearings ORDER BY 1, 2")?,
+            ))
+        };
+        let before = state()?;
+        assert_eq!((before.1.len(), before.2.len()), (3, 3));
+        let original = VerifiedLedger::read(&db)?;
+
+        conn.execute(
+            "DELETE FROM schema_version WHERE version >= ?1",
+            [STATEMENT_PERIODS_SCHEMA_VERSION],
+        )?;
+        ensure_schema(conn)?;
+        assert_eq!(state()?, before);
+        assert_eq!(
+            VerifiedLedger::read(&db)?.audit_head(),
+            original.audit_head()
+        );
+        assert!(
+            conn.execute("DELETE FROM statement_reconciliations", [])
+                .is_err()
+        );
+        Ok(())
+    }
+
     #[test]
     fn bulk_corrections_gate_upgrades_v55_and_v56_books() -> Result<(), CliError> {
         use crate::db::{Actor, Db, create_company};
@@ -3448,6 +3601,7 @@ mod tests {
                 TAX_DEPRECIATION_SCHEMA_VERSION,
                 OWNER_BASIS_SCHEMA_VERSION,
                 PASSIVE_LOSS_SCHEMA_VERSION,
+                STATEMENT_PERIODS_SCHEMA_VERSION,
             ]
             .into_iter()
             .filter(|version| *version > from)
@@ -4589,6 +4743,7 @@ mod tests {
                 TAX_DEPRECIATION_SCHEMA_VERSION,
                 OWNER_BASIS_SCHEMA_VERSION,
                 PASSIVE_LOSS_SCHEMA_VERSION,
+                STATEMENT_PERIODS_SCHEMA_VERSION,
             ]
             .map(i64::from)
         );
@@ -5247,8 +5402,6 @@ mod tests {
             statement::{StatementClose, StatementSelection},
             verification::VerifiedLedger,
         };
-        use crate::identity;
-        use std::time::Duration;
 
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("books.db");
@@ -5272,7 +5425,8 @@ mod tests {
             &company,
             StatementInput {
                 account: "1000".parse().map_err(beankeeper::error::BeanError::from)?,
-                month: "2026-01-31".parse()?,
+                end: "2026-01-31".parse()?,
+                start: None,
                 ending: 0_u32.into(),
                 currency: Some(beankeeper::types::Currency::USD),
                 statement_ref: None,
@@ -5280,19 +5434,7 @@ mod tests {
                 close: StatementClose::default(),
             },
         )?;
-        Granted::<Admin>::with_db(&old, &owner, identity::init_root)?;
-        let credential = Granted::<Admin>::with_db(&old, &owner, |grant| {
-            identity::issue(
-                grant,
-                &identity::IssueRequest {
-                    name: "restore",
-                    capabilities: &["ledger/admin".into()],
-                    ttl: Duration::from_hours(1),
-                    public_key: None,
-                    generate_key: true,
-                },
-            )
-        })?;
+        let owner = sign_as_admin(&old, &owner)?;
         drop(old);
 
         let proof =
@@ -5300,10 +5442,6 @@ mod tests {
         assert_eq!(proof.schema_version(), FX_SCHEMA_VERSION);
         let original = std::fs::read(&backup)?;
         let live = Db::open_after_snapshot(proof, Some(&key))?;
-        let token = credential["token"]
-            .as_str()
-            .ok_or_else(|| CliError::Database("missing test token".into()))?;
-        let owner = owner.with_identity(identity::verify(live.read(), token)?);
         Granted::<Admin>::with_db(&live, &owner, |grant| {
             super::super::create_company(grant, &"extra".parse()?, &"Extra".parse()?, None)
         })?;

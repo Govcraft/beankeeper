@@ -22,7 +22,7 @@ you can use them independently of Desktop.
 | Bank feeds and payments | Review staged Plaid transactions, collect invoices through Stripe, and reconcile approved vendor payments through Wise. [Bank feeds](docs/bank-feeds.md) · [Stripe collections](docs/payment-collection.md) · [Vendor disbursements](docs/disbursements.md) |
 | Cash reporting | Run cash-basis income statements and compare cash forecasts built from postings, open items, and schedules. [Cash basis and forecasts](docs/beankeeper/references/commands.md#cash-basis-and-cash-forecast) |
 | Operating records | Track project costs and billable time, reconcile employee expenses, depreciate fixed assets, and value FIFO stock. [Projects](docs/beankeeper/references/commands.md#project-accounting) · [Expense claims](docs/expense-claims.md) · [Fixed assets](docs/fixed-assets.md) · [Inventory](docs/inventory.md) |
-| Payroll and tax | Import reviewed aggregate payroll, reconcile UK VAT on GBP documents, prepare a 2025 US contractor worksheet, track S corporation shareholder and partner basis, and limit rental losses. [Payroll](docs/beankeeper/references/commands.md#import-finalized-payroll) · [UK VAT](docs/document-vat.md) · [Contractor worksheet](docs/contractor-tax.md) · [Owner basis](docs/owner-basis.md) · [Passive losses](docs/passive-losses.md) |
+| Payroll and tax | Import reviewed aggregate payroll, reconcile UK VAT on GBP documents, prepare a 2025 US contractor worksheet, track S corporation shareholder and partner basis, limit rental losses, and prepare Form 1065 with Schedules K-1. [Payroll](docs/beankeeper/references/commands.md#import-finalized-payroll) · [UK VAT](docs/document-vat.md) · [Contractor worksheet](docs/contractor-tax.md) · [Owner basis](docs/owner-basis.md) · [Passive losses](docs/passive-losses.md) · [Form 1065](docs/form-1065.md) |
 
 The CLI and MCP tool catalog expose these workflows with their applicable
 grants. Provider credentials and private evidence files are configured on the
@@ -610,8 +610,8 @@ Use the [contractor worksheet](docs/contractor-tax.md) to review actual payments
 | `ledger_setup_statement_commit` | Post the reviewed batch with a separate live approval credential |
 | `ledger_setup_statement_receipt` | Read statement provenance and the transaction IDs the batch created |
 | `period_close`, `period_reopen`, `period_list` | Close company posting dates, explicitly reopen with a reason, and inspect cutoffs |
-| `reconcile_statement` | Match and lock a monthly statement using existing clearings. Provide `company`, `account`, `period_end` and `statement_ending_balance`. Returns an audited undo receipt. |
-| `reconcile_list` | List statement receipts and outstanding account months. Provide `company` and optionally filter by `account` or `currency`. |
+| `reconcile_statement` | Match and lock a statement that closes on any date using existing clearings. Provide `company`, `account`, `period_end` and `statement_ending_balance`, and optionally `period_start`. Returns an audited undo receipt. |
+| `reconcile_list` | List statement receipts and outstanding statement periods. Provide `company` and optionally filter by `account` or `currency`. |
 | `company_list`, `company_show` | Inspect companies |
 | `company_create` | Create and audit a company by slug and name, with an optional description |
 | `company_delete` | Confirm and audit deletion of a company with no retained data |
@@ -730,8 +730,8 @@ operation catalog. Input schemas describe nested fields inline. Send objects and
 arrays directly. Clients that encode a structured field as JSON text can send
 the same arguments and receive the same validation. Capability enforcement can
 restrict discovery further. Company-scoped tools require a `company` argument.
-`report` takes a `kind` and its options, with all 14 CLI report kinds available, including `schedule-c`,
-`1099` and `trend`. See the [report-kind list](docs/beankeeper/references/commands.md#report-kinds).
+`report` takes a `kind` and its options, with all 15 CLI report kinds available, including `schedule-c`,
+`form-1065`, `1099` and `trend`. See the [report-kind list](docs/beankeeper/references/commands.md#report-kinds).
 For `trial-balance`, `balance`, `balance-sheet`, and `reconciliation`, use
 `as_of` or `to` in MCP and `--as-of` or `--to` in the CLI. Use `as_of` for
 `aging`. For date-range reports such as `income-statement`, use `from` and `to`.
@@ -1829,11 +1829,11 @@ printf 'POL-123,40\nPOL-124\n' | bk --json --company agency txn clear \
 
 Batches are atomic (all lines or none) and report what was cleared and what was skipped. Each entry is cleared at most once per statement, so re-running a statement batch is a no-op. Clearing more than the remaining amount is rejected, and so is a `--date` before the transaction's date. Every clearing is recorded in the audit trail.
 
-Reconciling records a **reconciled date**: with `--status reconciled`, `--date` (default today) is the day the clearings were locked in. Promoting a statement's clearings keeps their cleared date and sets the reconciled date (it may not be before the cleared date); a clearing created directly as reconciled gets the same cleared and reconciled date. Reconciled clearings are locked: `--status cleared` on them is an error. To redo an individual clearing, use `--status uncleared` with its `--statement`. For a clearing linked to a completed monthly statement, undo the statement receipt first.
+Reconciling records a **reconciled date**: with `--status reconciled`, `--date` (default today) is the day the clearings were locked in. Promoting a statement's clearings keeps their cleared date and sets the reconciled date (it may not be before the cleared date); a clearing created directly as reconciled gets the same cleared and reconciled date. Reconciled clearings are locked: `--status cleared` on them is an error. To redo an individual clearing, use `--status uncleared` with its `--statement`. For a clearing linked to a completed statement, undo the statement receipt first.
 
 An entry's status is derived from its clearings: `cleared` once fully cleared, `reconciled` once fully cleared by reconciled clearings, `uncleared` otherwise (including partially cleared items). Status indicators (`*C*` for cleared, `*R*` for reconciled) appear in `bk txn show` and `bk txn list` table views. In JSON mode, every entry includes a `status` field. `bk txn show` also lists each entry's id, cleared and remaining amounts, and individual clearings (amount, cleared date, reconciled date, statement, status).
 
-Complete the month once its deposits, withdrawals, or card activity have been
+Complete a statement once its deposits, withdrawals, or card activity have been
 matched with `txn clear`.
 
 ```sh
@@ -1843,15 +1843,21 @@ bk --company personal --json reconcile statement --account 1000 \
 bk --company personal --json reconcile list --account 1000
 ```
 
-Use the balance printed on the statement, in major currency units. Beankeeper
-adds the month's signed clearings to the last completed statement's ending
+Use the closing date and balance printed on the statement, in major currency
+units. A statement can close on any date, such as a card that closes on the
+18th. When it and the previous statement both close at a month-end, it covers its
+calendar month. Otherwise it starts the day after the previous statement, and an
+account's first statement covers one monthly cycle. Pass `--period-start` for a
+different first day. Statements for one account cannot overlap.
+
+Beankeeper adds the period's signed clearings to the last completed statement's ending
 balance. For the first statement, the opening balance is the signed total of
 earlier reconciled clearings, or zero when there are none. Use `--currency` if
 the company has multiple currencies. Amounts follow the account's normal
 balance, so a positive credit-card balance means money owed.
 
-Beankeeper counts existing clearings dated in the statement month. An earlier
-posting can count if it cleared during that month. Use `--statement-ref` to
+Beankeeper counts existing clearings dated in the statement period. An earlier
+posting can count if it cleared during that period. Use `--statement-ref` to
 limit the clearings to a statement identifier and repeat `--entry-id` or
 `--reference` to select particular entries or transactions. A difference
 returns `STATEMENT_DISCREPANCY` with the computed ending balance, the supplied
@@ -1859,12 +1865,17 @@ ending balance and their difference in minor units. The statement stays open
 and the clearings stay as they were.
 
 A match locks the included clearings and returns a receipt. `--close-period`
-also advances the company-wide posting cutoff to that month-end and requires
+also advances the company-wide posting cutoff to that closing date and requires
 the same authority as `period close`. Pass the receipt to `bk audit undo` to
 restore the promoted clearings and, with admin authority, restore the prior
 cutoff if the statement still controls it. Undo later statements for the same
 account and currency first. Statement history remains available in
-`reconcile list`, which also shows account months that still need a statement.
+`reconcile list`, which also shows periods that still need a statement, following
+each account's closing day. It asks only for accounts that get statements: cash
+accounts, accounts with a bank feed, and any account you have cleared or
+reconciled before. Other asset and liability accounts with activity, such as
+accumulated depreciation or a card you have not started matching, are named once
+under `accounts_without_statements`.
 
 Managed agents with posting access can run `txn_clear` and
 `reconcile_statement`. The existing `ledger/reconcile` grant also supports
@@ -2142,6 +2153,15 @@ JSON command responses follow a uniform envelope contract for reliable programma
   }
 }
 ```
+
+A failed command writes the error envelope to both stdout and stderr, so a
+script can read every JSON response from stdout. When both streams go to the same
+place, as with `2>&1`, the envelope is written once. `mcp serve` reports startup
+errors on stderr only, because stdout carries the MCP protocol. When
+`txn reconcile` finds orphans, stdout keeps the list with `ok: true`, the error
+goes to stderr and the exit code is 3. Most malformed
+arguments, such as an unknown flag, are rejected before a command runs: they
+print plain usage text on stderr and exit 2. Check the exit code as well as `ok`.
 
 For enveloped responses, the `meta` block is present on both success and error. The `meta.command` field uses dot notation (`company.list`, `txn.post`, `report.trial-balance`). The `meta.company` field is present when the command operates on a specific company. Error codes are: `USAGE`, `VALIDATION`, `DATABASE`, `SCHEMA_MISMATCH`, `NOT_FOUND`, `UNAUTHORIZED`, `FORBIDDEN`, `IO`, `GENERAL`.
 

@@ -558,7 +558,8 @@ fn period_output_rejects_out_of_range_totals_in_every_format() {
             ],
         );
         assert_eq!(run.code, 3, "{format}: {}", run.stderr);
-        assert!(run.stdout.is_empty(), "{format}: {}", run.stdout);
+        let expected = if format == "json" { &run.stderr } else { "" };
+        assert_eq!(run.stdout, expected, "{format}");
         assert!(
             run.stderr
                 .contains("period total exceeds the supported minor-unit range"),

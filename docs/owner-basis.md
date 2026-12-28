@@ -137,6 +137,8 @@ forward, so a correction in 2025 also changes 2026. Nothing computed is stored.
   distributions that do not match share ownership.
 - Each owner's `lines` carry the IRS line numbers. `result` holds the year-end
   basis, dividends, gain on excess distributions and suspended losses.
+- For a partnership, `report form-1065` puts the same figures on the return and
+  on each partner's Schedule K-1. See [Form 1065](form-1065.md).
 - `corporation` holds Schedule M-2 and Schedule K lines 16c, 16d, 16e and 17c.
 - `accounts` and each owner's `movements` show the postings behind the figures.
   Reversed and recategorized lines that cancel within the year are left out.

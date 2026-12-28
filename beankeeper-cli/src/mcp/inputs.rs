@@ -1395,6 +1395,9 @@ pub(crate) enum ReportOptions {
     BalanceSheet(BalanceSheetInput),
     /// Summarise Schedule C tags, including unmapped and untagged activity.
     ScheduleC(TaxPeriodInput),
+    /// Prepare Form 1065 page 1, Schedules K, M-1 and M-2, and each partner's Schedule K-1; it is not a filed form.
+    #[serde(rename = "form-1065", alias = "1065")]
+    Form1065(Form1065Input),
     /// Summarise vendor payments from payee metadata against a threshold; it is not a filed form.
     #[serde(rename = "1099", alias = "1099-nec")]
     Vendor1099(Vendor1099Input),
@@ -1574,6 +1577,12 @@ pub(crate) struct TaxPeriodInput {
     #[serde(default, deserialize_with = "deserialize_optional_currency")]
     #[schemars(with = "Option<Text<Currency>>")]
     pub currency: Option<Currency>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Form1065Input {
+    pub year: crate::db::tax_facts::FactYear,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -2233,15 +2242,17 @@ mod company_scope_tests {
     }
 }
 
-/// Match existing clearings to one calendar-month statement.
+/// Match existing clearings to one account statement.
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReconcileStatement {
     company: Company,
     /// Code of the account the statement belongs to, as listed by `account_list`.
     account: Account,
-    /// Last calendar day of the statement month, as YYYY-MM-DD, such as 2026-01-31.
-    period_end: Text<crate::db::statement::StatementMonth>,
+    /// Closing date printed on the statement, as YYYY-MM-DD, such as 2026-01-31 or 2026-02-18.
+    period_end: Text<crate::db::periods::PeriodDate>,
+    /// First day the statement covers, as YYYY-MM-DD. Defaults to the first of the month when this statement and the previous one both close at a month-end, otherwise to the day after the previous statement. An account's first statement defaults to one monthly cycle.
+    period_start: Option<Text<crate::db::periods::PeriodDate>>,
     /// Ending balance printed on the statement, as a decimal in major units.
     statement_ending_balance: Amount,
     /// ISO 4217 currency of the statement. Defaults to `BEANKEEPER_CURRENCY` or USD.
@@ -2269,7 +2280,8 @@ impl TryFrom<ReconcileStatement> for crate::commands::reconcile::ReconcileReques
             input.company.into_inner(),
             StatementInput {
                 account: input.account.into_inner(),
-                month: input.period_end.into_inner(),
+                end: input.period_end.into_inner(),
+                start: input.period_start.map(Text::into_inner),
                 ending: input.statement_ending_balance.into_inner(),
                 currency: crate::request::CurrencySetting::from(input.currency).try_into()?,
                 statement_ref: input.statement_ref.map(Text::into_inner),
@@ -2286,7 +2298,7 @@ impl TryFrom<ReconcileStatement> for crate::commands::reconcile::ReconcileReques
     }
 }
 
-/// List statement receipts and completed months that still need statements.
+/// List statement receipts, finished periods that still need statements, and accounts never matched to one.
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReconcileList {
@@ -2483,7 +2495,7 @@ pub(crate) struct ContractorTaxProfileInput {
     pub party: crate::db::counterparties::CounterpartyId,
     /// Federal tax classification: individual, partnership, corporation, other or unknown.
     pub classification: crate::db::contractor_tax::TaxClassification,
-    /// missing when no W-9 is on file, or masked when only a redacted W-9 is available.
+    /// missing when no W-9 is on file, or masked when one is on file but its full taxpayer ID is not available.
     pub w9_status: crate::db::contractor_tax::W9Status,
 }
 

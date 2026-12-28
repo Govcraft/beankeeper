@@ -46,7 +46,7 @@ pub enum ContractorTaxCommand {
         party: CounterpartyId,
         #[arg(long, value_enum)]
         classification: TaxClassification,
-        /// missing when no W-9 is on file, or masked when only a redacted W-9 is available.
+        /// missing when no W-9 is on file, or masked when one is on file but its full taxpayer ID is not available.
         #[arg(long, value_enum, default_value = "missing")]
         w9_status: W9Status,
     },

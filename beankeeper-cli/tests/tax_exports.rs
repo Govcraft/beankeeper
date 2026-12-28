@@ -626,7 +626,7 @@ fn conflicting_or_nonstring_vendor_details_fail_without_disclosing_tins() -> Tes
             ],
         )?;
         assert_eq!(out.status.code(), Some(3));
-        assert_eq!(out.stdout, [] as [u8; 0]);
+        assert_eq!(out.stdout, out.stderr);
         let error: Value = serde_json::from_slice(&out.stderr)?;
         let message = error["error"]["message"].as_str().ok_or("message")?;
         assert!(message.contains(&format!("conflicting {key}")));
@@ -678,7 +678,7 @@ fn aggregate_overflow_fails_both_reports_without_partial_output() -> TestResult 
             ],
         )?;
         assert_eq!(out.status.code(), Some(3));
-        assert_eq!(out.stdout, [] as [u8; 0]);
+        assert_eq!(out.stdout, out.stderr);
         let error: Value = serde_json::from_slice(&out.stderr)?;
         assert_eq!(error["error"]["code"], "VALIDATION");
         assert!(

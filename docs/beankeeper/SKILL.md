@@ -810,11 +810,12 @@ is healthy. The next close records a certificate.
 | `bk report balance-sheet` | Assets, Liabilities, Equity sections (incl. computed retained earnings) and balance check as of a date |
 | `bk report tax-summary` | Entries grouped by tax category |
 | `bk report schedule-c` | Schedule C lines plus unmapped/untagged activity |
+| `bk report form-1065` | Form 1065 page 1, Schedules K, M-1 and M-2, and each partner's Schedule K-1 for 2025 or 2026 |
 | `bk report 1099` | Reportable vendor outflows grouped by vendor ID, counterparty, or payee |
 | `bk report budget-variance` | Budget vs actual comparison |
 | `bk report ledger` | General ledger / account statement with running balances |
 | `bk report aging` | Receivables/payables aging buckets (allocations and links first with oldest-first fallback by default, or FIFO; by transaction date) |
-| `bk reconcile statement/list` | Match and lock monthly statements, get an undo receipt, and list account months that still need statements |
+| `bk reconcile statement/list` | Match and lock statements that close on any date, get an undo receipt, and list account periods that still need statements |
 | `bk report reconciliation` | Bank balances by default; `--mode settlement --statement ID` compares AR/AP charge applications with statement net, listing short pays, overpays and linked/unmatched credits. Supports metadata filters/grouping |
 | `bk contractor-tax review/profile/worksheet/preview` | Review dated contractor payments, record a classification without a full TIN, and prepare or preview the redacted worksheet |
 | `bk contractor-tax w9/export` | Import private W-9 details or write a protected export with the signed tax-details grant |
@@ -1253,7 +1254,10 @@ and send `currency` plus `from` and `to`, or `as_of`.
 
 Use `contractor-tax worksheet --year 2025` or MCP `contractor_tax_worksheet`
 for reviewed US contractor settlements. The transaction-tag summaries below
-remain available for estimate and historical review. [Contractor workflow](https://github.com/Govcraft/beankeeper/blob/main/docs/contractor-tax.md)
+remain available for estimate and historical review. Record W-9 status `masked`
+when a W-9 is on file without its full taxpayer ID, and classification `unknown`
+when nothing shows the vendor is exempt; `unknown` vendors count as reportable.
+[Contractor workflow](https://github.com/Govcraft/beankeeper/blob/main/docs/contractor-tax.md)
 
 Use `owner-basis worksheet --year 2025` or MCP `owner_basis_worksheet` for S
 corporation stock and debt basis, Schedule M-2, or partner outside basis. Record
@@ -1261,6 +1265,13 @@ the owners with `owner_basis_setup` and each year's facts with
 `owner_basis_year` first. Take opening figures from the prior return, and ask
 the owner who guarantees each partnership loan instead of assuming it. Report
 the figures as final only when `complete` is true. [Owner basis workflow](https://github.com/Govcraft/beankeeper/blob/main/docs/owner-basis.md)
+
+Use `report form-1065 --year 2025` or MCP `report` kind `form-1065` for a
+partnership return: page 1, Schedules K, M-1 and M-2, self-employment earnings,
+and each partner's Schedule K-1 with tax capital. It reads the owner basis setup,
+which needs a `line` on each ordinary account and each partner's `role` and
+`guaranteed_payments`. Settle everything in `unresolved` before reporting the
+figures as final. [Form 1065 guide](https://github.com/Govcraft/beankeeper/blob/main/docs/form-1065.md)
 
 Use `passive-loss worksheet --year 2025` or MCP `passive_loss_worksheet` for
 Schedule E results by property and the losses that Form 8582 allows or carries
@@ -1276,7 +1287,9 @@ tags. Inspect all three arrays: `lines`, `unmapped`, and `untagged`. Untagged
 income/expense activity stays visible. Use `report 1099` with transaction
 `--meta 'payee=Name'`, optional string `tin` and `payee_address`; total is the
 transaction's full debit amount, with split transactions counted once. Conflicting
-nonempty details per payee fail validation. The default `--threshold 600` is in
+nonempty details per payee fail validation. Link the two sides of an own-account
+transfer with `txn link --kind transfer`, and review a refundable deposit in
+`contractor-tax` as `outside_box_one`, to leave them out. The default `--threshold 600` is in
 major currency units; `--threshold 0` lists everyone. Dates and currency follow
 `tax-summary`. Use `--json`, `--format csv`, or `--output-format csv`.
 MCP `report` accepts kinds `schedule-c` and `1099` with optional `from`, `to`,
@@ -1376,7 +1389,9 @@ keep their original age; unapplied credit is not shown under a filter.
 After marking the statement's entries as cleared, use
 `bk reconcile statement --account CODE --period-end YYYY-MM-DD --statement-ending-balance AMOUNT`
 or the `reconcile_statement` tool. The ending balance is in decimal major
-units and `period_end` is the last calendar day of the month. For MCP, pass
+units and `period_end` is the closing date printed on the statement, on any day
+of the month. Pass `period_start` only when the statement does not start the day
+after the previous one. For MCP, pass
 `company`, `account`, `period_end` and `statement_ending_balance`. Specify
 `currency` for a company with multiple currencies. Optional `statement_ref`
 limits the clearings to that reference. Use `entry_ids` or `references` to
@@ -1389,9 +1404,9 @@ to review the exact entries and totals in the Desktop review queue. Record
 that the statement is complete only after approval. Refresh the evidence and
 submit a new proposal if entries or totals change.
 
-The workflow adds the selected signed clearings dated in the statement month
+The workflow adds the selected signed clearings dated in the statement period
 to the prior completed statement balance. The first run uses net reconciled
-clearings dated before the month as the opening. If a match succeeds, tell the
+clearings dated before the period as the opening. If a match succeeds, tell the
 owner the ending balance and receipt. Offer the Desktop link if they want to
 inspect the activity. Use `audit_undo` or `bk audit undo RECEIPT` to unlock a
 completed statement. The `close_period` option also locks posting for the
@@ -1451,7 +1466,7 @@ JSON retains existing status values and adds `partially_cleared` and each itemâ€
 and as reconciled only when also reconciled on or before it (`--status reconciled
 --date D` records reconciled date `D`). Over-clearing, a `--date` before the
 transaction date, and a reconciled date before the cleared date are `VALIDATION`
-errors. Undo a completed monthly statement by receipt before editing its
+errors. Undo a completed statement by receipt before editing its
 clearings. Individual clearings outside completed statements can still be
 reset with `--status uncleared`. Outstanding items carry `reference`,
 `metadata`, `cleared_amount`, `reconciled_amount`, `remaining_amount` and

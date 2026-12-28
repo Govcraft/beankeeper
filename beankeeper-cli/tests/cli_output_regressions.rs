@@ -280,14 +280,15 @@ fn posting_validation_formats_amounts_in_the_input_currency() {
                 ]);
                 let output = run(&db, &args);
                 assert_eq!(output.status.code(), Some(3));
-                assert_eq!(output.stdout, Vec::<u8>::new());
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 if json {
+                    assert_eq!(output.stdout, output.stderr);
                     let error: serde_json::Value = serde_json::from_str(&stderr)
                         .unwrap_or_else(|e| panic!("JSON error: {e}: {stderr}"));
                     assert_eq!(error["error"]["code"], "VALIDATION");
                     assert_eq!(error["error"]["message"], message);
                 } else {
+                    assert_eq!(output.stdout, Vec::<u8>::new());
                     assert_eq!(stderr.trim(), format!("error: {message}"));
                 }
             }

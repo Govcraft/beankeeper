@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use assert_cmd::prelude::*;
 use serde_json::{Value, json};
 
@@ -86,6 +88,8 @@ fn an_agent_records_partners_and_reads_their_basis() -> TestResult {
         .collect();
     assert_eq!(basis, [&json!(116_667), &json!(63_333)]);
 
+    require_form_1065(&mut client, &path)?;
+
     let shown = client.success("owner_basis_show", &json!({"company": "acme"}))?;
     assert_eq!(shown["setup"]["receipt"], recorded["receipt"]);
     let conflict = client.call(
@@ -104,5 +108,24 @@ fn an_agent_records_partners_and_reads_their_basis() -> TestResult {
     let names = tool_names(&listed)?;
     assert!(names.contains("owner_basis_worksheet") && names.contains("owner_basis_show"));
     assert!(!names.contains("owner_basis_setup") && !names.contains("owner_basis_year"));
+    Ok(())
+}
+
+/// Agents and the CLI read the same Form 1065 report.
+fn require_form_1065(client: &mut Client, path: &Path) -> TestResult {
+    let form = client.success(
+        "report",
+        &json!({"company": "acme", "kind": "form-1065", "year": 2025}),
+    )?;
+    assert_eq!(form["complete"], false);
+    assert_eq!(form["partners"][0]["boxes"][0]["amount_minor"], 60_000);
+    assert_eq!(form["partners"][0]["capital"]["ending_minor"], 50_000);
+    let output = bk(path)?
+        .args(["--json", "--company", "acme", "report", "form-1065"])
+        .args(["--year", "2025"])
+        .assert()
+        .success();
+    let cli: Value = serde_json::from_slice(&output.get_output().stdout)?;
+    assert_eq!(form, cli["data"]);
     Ok(())
 }

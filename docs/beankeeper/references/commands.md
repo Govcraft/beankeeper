@@ -275,8 +275,8 @@ rejected. See the [HTTP client example](../../../README.md#streamable-http) and
 | `ledger_setup_statement_commit` | Approve the exact batch with `company`, `batch_id`, and `preview_sha256` |
 | `ledger_setup_statement_receipt` | Read audited import provenance with `company` and `batch_id` |
 | `period_close`, `period_reopen`, `period_list` | `company`; close requires `through` (YYYY-MM-DD) and accepts `allow_future`, reopen requires nonempty `reason`; close/reopen require `ledger/admin` under enforcement |
-| `reconcile_statement` | Match and lock a monthly statement using existing clearings. Provide `company`, `account`, `period_end` and `statement_ending_balance`. Returns an audited undo receipt. |
-| `reconcile_list` | List statement receipts and outstanding account months. Provide `company` and optionally filter by `account` or `currency`. |
+| `reconcile_statement` | Match and lock a statement that closes on any date using existing clearings. Provide `company`, `account`, `period_end` and `statement_ending_balance`, and optionally `period_start`. Returns an audited undo receipt. |
+| `reconcile_list` | List statement receipts and outstanding statement periods. Provide `company` and optionally filter by `account` or `currency`. |
 | `company_list`, `company_show` | List companies; show accepts `slug` |
 | `company_create` | `slug`, `name`, optional `description`. Uses the same audited insert as CLI creation and setup book creation |
 | `company_delete` | `slug`. This call confirms deletion, records the prior company in the audit log, and returns `{"deleted":"slug"}`. Returns `VALIDATION` for retained data. Requires `ledger/admin` under enforcement |
@@ -709,10 +709,10 @@ file or `-` for stdin in the CLI. Supply bounded content directly to MCP.
 ### Report kinds
 
 `report.kind` accepts `trial-balance`, `balance`,
-`income-statement`, `balance-sheet`, `tax-summary`, `schedule-c`, `1099`, `ledger`, `budget-variance`,
+`income-statement`, `balance-sheet`, `tax-summary`, `schedule-c`, `form-1065`, `1099`, `ledger`, `budget-variance`,
 `cash-flow`, `cash-forecast`, `aging`, `reconciliation`, or `trend`, including their period/comparison and
-metadata options. These are the 13 canonical CLI report kinds; `1099-nec` is an
-alias for `1099`. Trial balance, account balance, balance sheet, and
+metadata options. These are the 15 canonical CLI report kinds; `1099-nec` is an
+alias for `1099`, and `1065` for `form-1065`. `form-1065` takes only `year`. Trial balance, account balance, balance sheet, and
 reconciliation take `as_of` as an alias for `to` (CLI: `--as-of` for `--to`).
 Aging takes `as_of`. Use `from` and `to` for other date-range reports.
 
@@ -1881,6 +1881,21 @@ CSV has a `section` column and includes unmatched rows. JSON/CSV use integer
 minor units; JSON adds decimal display strings. No deduction limits are applied.
 See [the supported line table and full contract](../../tax-exports.md).
 
+### `bk report form-1065`
+
+```sh
+bk --company acme report form-1065 --year 2025 --json
+bk --company acme --format csv report form-1065 --year 2025
+```
+
+Alias: `1065`. `--year` is 2025 or 2026 and required. Global `--format` and
+`--json` choose the output. Needs an `owner-basis setup` for a partnership, with
+a `line` on each ordinary account and each partner's `role` and
+`guaranteed_payments`. JSON `data` includes `complete`, `unresolved`, `notices`,
+`page_1`, `page_1_sources`, `schedule_k`, `self_employment`, `schedule_m1`,
+`schedule_m2` and `partners`. Rely on the figures only when `complete` is true.
+See [Form 1065 and Schedule K-1](../../form-1065.md).
+
 ### `bk report 1099`
 
 ```sh
@@ -1896,7 +1911,10 @@ threshold appear; `0` lists every payee. Annotate transactions with nonempty
 string `payee` and optional string `tin`, `payee_address`, and `vendor_id`.
 Grouping prefers `vendor_id`, then a linked counterparty, then a
 whitespace-normalized payee. Conflicting nonempty details fail validation.
-Customer receipts and credit-card or processor-settled lines are excluded.
+Customer receipts and credit-card or processor-settled lines are excluded. So are
+card payments through a clearing account, payments into a card or loan account
+with a bank feed or reconciled statement, `transfer` links, and payments reviewed
+in `contractor-tax` as `outside_box_one`, such as a refundable deposit.
 Each included transaction contributes its full debit total, counted once even
 with split debit legs. JSON includes `threshold` and `vendors` with
 payee/details, payment count, total, and `meets_threshold`. CSV carries all vendor

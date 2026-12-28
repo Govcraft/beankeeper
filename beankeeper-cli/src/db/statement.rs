@@ -1,76 +1,122 @@
-//! Typed inputs and read models for monthly statement reconciliation.
+//! Typed inputs and read models for statement reconciliation.
 
-use std::{fmt, str::FromStr};
+use std::{cmp::Reverse, fmt, str::FromStr};
 
 use beankeeper::types::{AccountCode, Currency, Money};
-use chrono::{Datelike, NaiveDate};
+use chrono::{Datelike, Days, Months, NaiveDate};
 use rusqlite::{
     Row, params,
     types::{ToSql, ToSqlOutput},
 };
 use serde::{Deserialize, Serialize};
 
-use super::{companies::CompanySlug, connection::ReadConn, ids::EntryId, periods::PeriodDate};
+use super::{
+    companies::CompanySlug, connection::ReadConn, ids::EntryId, periods::PeriodDate, schema,
+};
 use crate::{
     commands::{reference::TransactionReference, txn::MajorAmount},
     error::CliError,
 };
 
-/// An inclusive calendar month-end in the ledger's date format.
+/// The inclusive days one statement covers, closing on any calendar date.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct StatementMonth(PeriodDate);
+pub(super) struct StatementPeriod {
+    start: NaiveDate,
+    end: PeriodDate,
+}
 
-impl TryFrom<PeriodDate> for StatementMonth {
+impl TryFrom<(NaiveDate, PeriodDate)> for StatementPeriod {
     type Error = CliError;
 
-    fn try_from(end: PeriodDate) -> Result<Self, Self::Error> {
-        if end.date().succ_opt().is_some_and(|date| date.day() == 1) {
-            Ok(Self(end))
-        } else {
-            Err(CliError::Validation(
-                "period_end must be the last day of a calendar month".into(),
-            ))
+    fn try_from((start, end): (NaiveDate, PeriodDate)) -> Result<Self, Self::Error> {
+        if start > end.date() {
+            return Err(CliError::Validation(format!(
+                "period_start {start} is after period_end {end}"
+            )));
         }
+        Ok(Self { start, end })
     }
 }
 
-impl FromStr for StatementMonth {
-    type Err = CliError;
-
-    fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        raw.parse::<PeriodDate>()?.try_into()
+impl StatementPeriod {
+    /// Resolve the first day after the last completed statement's closing date.
+    ///
+    /// Without an explicit start, consecutive month-end statements each cover
+    /// their own calendar month, and any other statement continues from the day
+    /// after the previous one. A first statement covers one monthly cycle.
+    pub(super) fn following(
+        previous: Option<NaiveDate>,
+        start: Option<PeriodDate>,
+        end: PeriodDate,
+    ) -> Result<Self, CliError> {
+        let next = previous.and_then(|date| date.succ_opt());
+        let start = match (start, next) {
+            (Some(start), _) => start.date(),
+            (None, Some(next)) if next.day() != 1 || !is_month_end(end.date()) => next,
+            (None, _) => cycle_start(end.date()),
+        };
+        (start, end).try_into()
     }
-}
 
-impl fmt::Display for StatementMonth {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-impl From<StatementMonth> for PeriodDate {
-    fn from(month: StatementMonth) -> Self {
-        month.0
-    }
-}
-
-impl StatementMonth {
-    pub(super) fn start(self) -> NaiveDate {
-        self.end() - chrono::Days::new(u64::from(self.end().day0()))
+    pub(super) const fn start(self) -> NaiveDate {
+        self.start
     }
 
     pub(super) const fn end(self) -> NaiveDate {
-        self.0.date()
+        self.end.date()
+    }
+
+    pub(super) const fn closing(self) -> PeriodDate {
+        self.end
     }
 }
 
-/// Company-local account, currency and calendar month in the audit history.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StatementKey(AccountCode, Currency, StatementMonth);
+fn is_month_end(date: NaiveDate) -> bool {
+    date.succ_opt().is_none_or(|next| next.day() == 1)
+}
 
-impl From<(AccountCode, Currency, StatementMonth)> for StatementKey {
-    fn from((account, currency, month): (AccountCode, Currency, StatementMonth)) -> Self {
-        Self(account, currency, month)
+fn month_end(date: NaiveDate) -> NaiveDate {
+    let days = u32::from(date.num_days_in_month());
+    date.with_day(days).unwrap_or(date)
+}
+
+/// First day of the monthly cycle that closes on `end`.
+fn cycle_start(end: NaiveDate) -> NaiveDate {
+    if is_month_end(end) {
+        return end - Days::new(u64::from(end.day0()));
+    }
+    end.checked_sub_months(Months::new(1))
+        .and_then(|date| date.succ_opt())
+        .unwrap_or(end)
+}
+
+/// Closing date of the monthly cycle containing `date`, on the closing day of
+/// a neighboring statement. Accounts without one follow calendar months.
+fn cycle_end(date: NaiveDate, neighbor: Option<NaiveDate>) -> NaiveDate {
+    let Some(closing) = neighbor.filter(|end| !is_month_end(*end)) else {
+        return month_end(date);
+    };
+    let closing_in = |month: NaiveDate| {
+        month
+            .with_day(closing.day())
+            .unwrap_or_else(|| month_end(month))
+    };
+    let this_month = closing_in(date);
+    if date <= this_month {
+        this_month
+    } else {
+        date.checked_add_months(Months::new(1))
+            .map_or_else(|| month_end(date), closing_in)
+    }
+}
+
+/// Company-local account, currency and closing date in the audit history.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatementKey(AccountCode, Currency, PeriodDate);
+
+impl From<(AccountCode, Currency, PeriodDate)> for StatementKey {
+    fn from((account, currency, end): (AccountCode, Currency, PeriodDate)) -> Self {
+        Self(account, currency, end)
     }
 }
 
@@ -79,11 +125,11 @@ impl FromStr for StatementKey {
 
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
         let (account, rest) = raw.split_once('/').ok_or_else(invalid_key)?;
-        let (currency, month) = rest.split_once('/').ok_or_else(invalid_key)?;
+        let (currency, end) = rest.split_once('/').ok_or_else(invalid_key)?;
         Ok(Self(
             account.parse().map_err(|_| invalid_key())?,
             currency.parse().map_err(|_| invalid_key())?,
-            month.parse()?,
+            end.parse()?,
         ))
     }
 }
@@ -146,7 +192,7 @@ impl fmt::Display for StatementRef {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StatementSelection {
-    /// Include every eligible clearing dated in the statement month.
+    /// Include every eligible clearing dated in the statement period.
     #[default]
     Month,
     /// Include clearings on these entry IDs.
@@ -179,7 +225,7 @@ pub enum StatementClose {
     /// Complete only the account's statement.
     #[default]
     LeaveOpen,
-    /// Close company posting through the statement month-end.
+    /// Close company posting through the statement's closing date.
     ClosePeriod,
 }
 
@@ -333,7 +379,7 @@ impl fmt::Display for StatementDiscrepancy {
 
 impl std::error::Error for StatementDiscrepancy {}
 
-/// An account and calendar month with posted activity and no completed statement.
+/// An account and finished statement period with posted activity and no completed statement.
 #[derive(Debug, Deserialize)]
 pub struct UnreconciledMonth {
     account: AccountCode,
@@ -347,12 +393,14 @@ impl fmt::Display for UnreconciledMonth {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{} ({}, {}) needs its {} statement checked.",
-            self.account_name,
-            self.account,
-            self.currency,
-            self.period_start.format("%B %Y"),
-        )
+            "{} ({}, {}) needs its ",
+            self.account_name, self.account, self.currency,
+        )?;
+        if is_month_end(self.period_end) {
+            write!(f, "{} statement checked.", self.period_end.format("%B %Y"))
+        } else {
+            write!(f, "statement through {} checked.", self.period_end)
+        }
     }
 }
 
@@ -389,6 +437,80 @@ impl UnreconciledMonth {
     }
 }
 
+/// An asset or liability account with activity but no sign that it gets statements.
+#[derive(Debug, Serialize)]
+pub struct UntrackedAccount {
+    account: AccountCode,
+    account_name: String,
+    currency: Currency,
+}
+
+impl fmt::Display for UntrackedAccount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} ({}, {}) has never been matched to a statement.",
+            self.account_name, self.account, self.currency,
+        )
+    }
+}
+
+/// Whether account `a` gets statements: it holds cash, has a bank feed, or has
+/// been cleared against or completed a statement before.
+fn receives_statements(reader: ReadConn<'_>) -> Result<String, CliError> {
+    let version = reader.schema_version()?;
+    let mut evidence = vec![
+        "EXISTS (SELECT 1 FROM entries cleared JOIN entry_clearings c ON c.entry_id = cleared.id
+                 WHERE cleared.company_slug = a.company_slug AND cleared.account_code = a.code)",
+    ];
+    if version >= schema::STATEMENT_RECONCILIATION_SCHEMA_VERSION {
+        evidence.push(
+            "EXISTS (SELECT 1 FROM statement_reconciliations s
+                     WHERE s.company_slug = a.company_slug AND s.account = a.code)",
+        );
+    }
+    if version >= schema::CASH_CLASS_SCHEMA_VERSION {
+        evidence.push("a.cash_class IN ('cash', 'cash_equivalent')");
+    }
+    if version >= schema::BANK_FEED_SCHEMA_VERSION {
+        evidence.push(
+            "EXISTS (SELECT 1 FROM bank_feed_connections feed
+                     WHERE feed.company_slug = a.company_slug AND feed.account_code = a.code)",
+        );
+    }
+    Ok(format!("({})", evidence.join(" OR ")))
+}
+
+pub(crate) fn untracked_accounts(
+    reader: ReadConn<'_>,
+    company: &CompanySlug,
+    account: Option<&AccountCode>,
+    currency: Option<Currency>,
+    as_of: NaiveDate,
+) -> Result<Vec<UntrackedAccount>, CliError> {
+    let receives_statements = receives_statements(reader)?;
+    let mut statement = reader.prepare(&format!(
+        "SELECT DISTINCT a.code, a.name, t.currency
+         FROM posted_transactions t JOIN entries e
+           ON e.transaction_id = t.id AND e.company_slug = t.company_slug
+         JOIN accounts a ON a.company_slug = e.company_slug AND a.code = e.account_code
+         WHERE t.company_slug = ?1 AND a.type IN ('asset', 'liability')
+           AND (?2 IS NULL OR e.account_code = ?2) AND (?3 IS NULL OR t.currency = ?3)
+           AND substr(t.date, 1, 10) <= ?4 AND NOT {receives_statements}
+         ORDER BY a.code, t.currency"
+    ))?;
+    statement
+        .query_map(params![company, account, currency, as_of], |row| {
+            Ok(UntrackedAccount {
+                account: row.get(0)?,
+                account_name: row.get(1)?,
+                currency: row.get(2)?,
+            })
+        })?
+        .collect::<Result<_, _>>()
+        .map_err(Into::into)
+}
+
 pub(crate) fn unreconciled_months(
     reader: ReadConn<'_>,
     company: &CompanySlug,
@@ -396,51 +518,88 @@ pub(crate) fn unreconciled_months(
     currency: Option<Currency>,
     as_of: NaiveDate,
 ) -> Result<Vec<UnreconciledMonth>, CliError> {
-    let completion_filter =
-        if reader.schema_version()? >= super::schema::STATEMENT_RECONCILIATION_SCHEMA_VERSION {
-            "AND NOT EXISTS (
-             SELECT 1 FROM statement_reconciliations s WHERE s.company_slug = ?1
-               AND s.account = m.account AND s.currency = m.currency AND s.period_end = m.period_end
-               AND s.undo_receipt IS NULL
-         )"
+    let receives_statements = receives_statements(reader)?;
+    let completed = "FROM statement_reconciliations s WHERE s.company_slug = ?1
+               AND s.account = d.account AND s.currency = d.currency AND s.undo_receipt IS NULL";
+    // The nearest earlier statement sets the closing day, or else the next one.
+    let (neighbor, uncovered) =
+        if reader.schema_version()? >= schema::STATEMENT_RECONCILIATION_SCHEMA_VERSION {
+            (
+                format!(
+                    "COALESCE((SELECT MAX(s.period_end) {completed} AND s.period_end < d.date),
+                              (SELECT MIN(s.period_end) {completed} AND s.period_end > d.date))"
+                ),
+                format!(
+                    "WHERE NOT EXISTS (SELECT 1 {completed}
+                       AND d.date BETWEEN s.period_start AND s.period_end)"
+                ),
+            )
         } else {
-            ""
+            ("NULL".into(), String::new())
         };
-    let mut statement = reader.prepare(
-        &format!("WITH active_months AS (
+    let mut statement = reader.prepare(&format!(
+        "WITH active_days AS (
              SELECT DISTINCT e.account_code AS account, a.name AS account_name, t.currency AS currency,
-                    date(substr(t.date, 1, 10), 'start of month') AS period_start,
-                    date(substr(t.date, 1, 10), 'start of month', '+1 month', '-1 day') AS period_end
+                    substr(t.date, 1, 10) AS date
              FROM posted_transactions t JOIN entries e
                ON e.transaction_id = t.id AND e.company_slug = t.company_slug
              JOIN accounts a ON a.company_slug = e.company_slug AND a.code = e.account_code
              WHERE t.company_slug = ?1 AND a.type IN ('asset', 'liability')
                AND (?2 IS NULL OR e.account_code = ?2) AND (?3 IS NULL OR t.currency = ?3)
-               AND substr(t.date, 1, 10) <= ?4
+               AND substr(t.date, 1, 10) <= ?4 AND {receives_statements}
          )
-         SELECT m.account, m.currency, m.period_start, m.period_end, m.account_name
-         FROM active_months m
-         WHERE m.period_end < ?4 {completion_filter}
-         ORDER BY m.period_end DESC, m.account, m.currency"),
-    )?;
-    statement
+         SELECT d.account, d.account_name, d.currency, d.date, {neighbor}
+         FROM active_days d {uncovered}
+         ORDER BY d.account, d.currency, d.date"
+    ))?;
+    let mut months = statement
         .query_map(params![company, account, currency, as_of], |row| {
+            let period_end = cycle_end(row.get(3)?, row.get(4)?);
             Ok(UnreconciledMonth {
                 account: row.get(0)?,
-                account_name: row.get(4)?,
-                currency: row.get(1)?,
-                period_start: row.get(2)?,
-                period_end: row.get(3)?,
+                account_name: row.get(1)?,
+                currency: row.get(2)?,
+                period_start: cycle_start(period_end),
+                period_end,
             })
         })?
-        .collect::<Result<_, _>>()
-        .map_err(Into::into)
+        .filter(|month| {
+            month
+                .as_ref()
+                .map_or(true, |month| month.period_end < as_of)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    months.dedup_by(|next, kept| {
+        next.period_end == kept.period_end
+            && next.currency == kept.currency
+            && next.account == kept.account
+    });
+    // The sort is stable, so accounts and currencies stay ordered within a date.
+    months.sort_by_key(|month| Reverse(month.period_end));
+    Ok(months)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{error::ErrorCode, output::json::EnvelopeError};
+
+    #[test]
+    fn monthly_cycles_follow_the_closing_day() -> Result<(), CliError> {
+        let date = |raw: &str| raw.parse::<PeriodDate>().map(PeriodDate::date);
+        for (day, neighbor, start, end) in [
+            ("2026-02-10", None, "2026-02-01", "2026-02-28"),
+            ("2026-02-10", Some("2026-01-31"), "2026-02-01", "2026-02-28"),
+            ("2026-01-18", Some("2025-10-18"), "2025-12-19", "2026-01-18"),
+            ("2026-12-19", Some("2026-10-18"), "2026-12-19", "2027-01-18"),
+            ("2026-01-31", Some("2026-01-30"), "2026-02-01", "2026-02-28"),
+        ] {
+            let closing = cycle_end(date(day)?, neighbor.map(date).transpose()?);
+            assert_eq!(closing, date(end)?, "{day} {neighbor:?}");
+            assert_eq!(cycle_start(closing), date(start)?, "{day} {neighbor:?}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn envelope_error_preserves_statement_discrepancy_details() {

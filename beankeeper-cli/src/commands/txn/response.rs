@@ -9,7 +9,7 @@ use super::super::{
     report_aging::LinkNote,
     txn_clear::ClearanceResponse,
 };
-use super::{PostingOutcome, describe_posting, orphaned_correlations};
+use super::{PostingOutcome, describe_posting};
 use crate::cli::{Cli, OutputFormat, resolve_format};
 use crate::db::{
     AttachmentRow, EntryRow, OrphanedCorrelation, TransactionRow,
@@ -475,7 +475,7 @@ impl TxnResponse {
     pub fn check_reconciliation(&self) -> Result<(), CliError> {
         match &self.data {
             TxnData::Reconciled(orphans) if !orphans.is_empty() => {
-                Err(orphaned_correlations(orphans.len()))
+                Err(CliError::OrphanedCorrelations(orphans.len()))
             }
             _ => Ok(()),
         }
