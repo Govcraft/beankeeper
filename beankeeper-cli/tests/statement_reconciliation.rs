@@ -1658,56 +1658,128 @@ fn a_skipped_calendar_month_stays_on_the_list() {
     );
 }
 
-#[test]
-fn list_asks_only_for_accounts_that_get_statements() {
-    let ledger = seeded();
-    ledger.co(&[
-        "account",
-        "create",
-        "1510",
-        "Accumulated Depreciation",
-        "--type",
-        "asset",
-    ]);
-    for (account, date) in [("1000", "2026-01-12"), ("1510", "2026-01-31")] {
+/// The account codes listed under `key`.
+fn listed<'a>(list: &'a Value, key: &str) -> Vec<&'a str> {
+    list[key]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| row["account"].as_str())
+        .collect()
+}
+
+/// Post 10 from the revenue account to each account in January 2026.
+fn activity(ledger: &Ledger, accounts: &[(&str, &str, &str)]) {
+    for (code, name, ty) in accounts {
+        ledger.co(&["account", "create", code, name, "--type", ty]);
         ledger.co(&[
             "txn",
             "post",
             "-d",
             "Activity",
             "--date",
-            date,
+            "2026-01-12",
             "--debit",
-            &format!("{account}:10"),
+            &format!("{code}:10"),
             "--credit",
             "4000:10",
+            "--reference",
+            code,
         ]);
     }
-    let accounts = |list: &Value, key: &str| -> Vec<String> {
-        list[key]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|row| row["account"].as_str().map(str::to_owned))
-            .collect()
-    };
-    let list = list_statements(&ledger, &[]);
-    assert_eq!(pending_periods(&list), []);
-    assert_eq!(
-        accounts(&list, "accounts_without_statements"),
-        ["1000", "1200", "1510"]
-    );
+}
 
-    // Holding cash or clearing one line against a statement marks the account.
-    ledger.co(&["account", "classify", "1000", "cash"]);
-    ledger.clear_ref("POL-1", &["--date", "2026-01-05", "--statement", "JAN"]);
-    let list = list_statements(&ledger, &[]);
-    assert_eq!(accounts(&list, "unreconciled_months"), ["1000", "1200"]);
-    assert_eq!(accounts(&list, "accounts_without_statements"), ["1510"]);
-    let plain = ledger.co(&["reconcile", "list"]);
-    assert!(
-        plain.contains(
-            "Accumulated Depreciation (1510, USD) has never been matched to a statement."
-        )
+#[test]
+fn list_keeps_asking_about_accounts_without_a_recorded_role() {
+    let ledger = seeded();
+    activity(
+        &ledger,
+        &[
+            ("1300", "Savings", "asset"),
+            ("1400", "Brokerage", "asset"),
+            ("1510", "Accumulated Depreciation", "asset"),
+            ("2010", "Business Visa", "liability"),
+            ("2100", "Truck Loan", "liability"),
+        ],
     );
+    ledger.co(&["account", "classify", "1400", "non_cash"]);
+    let list = list_statements(&ledger, &[]);
+    assert_eq!(
+        listed(&list, "unreconciled_months"),
+        ["1200", "1300", "1400", "1510", "2010", "2100"]
+    );
+    assert_eq!(listed(&list, "accounts_without_statements"), [""; 0]);
+}
+
+#[test]
+fn list_leaves_out_registered_assets_unless_they_were_matched() {
+    let ledger = seeded();
+    activity(
+        &ledger,
+        &[
+            ("1500", "Van", "asset"),
+            ("1510", "Accumulated Depreciation", "asset"),
+        ],
+    );
+    ledger.co(&[
+        "account",
+        "create",
+        "5100",
+        "Depreciation",
+        "--type",
+        "expense",
+    ]);
+    ledger.co(&[
+        "fixed-asset",
+        "register",
+        "--name",
+        "Van",
+        "--currency",
+        "USD",
+        "--acquired-on",
+        "2026-01-15",
+        "--in-service",
+        "2026-01-15",
+        "--cost-minor",
+        "36000",
+        "--life-months",
+        "36",
+        "--cost-account",
+        "1500",
+        "--accumulated-account",
+        "1510",
+        "--expense-account",
+        "5100",
+        "--offset-account",
+        "1200",
+        "--reference",
+        "van-purchase",
+    ]);
+    let list = list_statements(&ledger, &[]);
+    assert_eq!(listed(&list, "unreconciled_months"), ["1200"]);
+    assert_eq!(
+        listed(&list, "accounts_without_statements"),
+        ["1500", "1510"]
+    );
+    let plain = ledger.co(&["reconcile", "list"]);
+    assert!(plain.contains("Accumulated Depreciation (1510, USD) does not get statements."));
+
+    // Cash or a cleared line outweighs the asset register.
+    ledger.co(&["account", "classify", "1500", "cash"]);
+    ledger.co(&[
+        "txn",
+        "clear",
+        "--reference",
+        "1510",
+        "--account",
+        "1510",
+        "--date",
+        "2026-01-12",
+    ]);
+    let list = list_statements(&ledger, &[]);
+    assert_eq!(
+        listed(&list, "unreconciled_months"),
+        ["1200", "1500", "1510"]
+    );
+    assert_eq!(listed(&list, "accounts_without_statements"), [""; 0]);
 }

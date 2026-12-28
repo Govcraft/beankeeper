@@ -393,3 +393,44 @@ fn cash_income_excludes_output_vat_from_a_partial_receipt() -> TestResult {
     assert_eq!(result["recognition"][0]["account"], "4000");
     Ok(())
 }
+
+#[test]
+fn statement_list_leaves_out_vat_and_document_control_accounts() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("statements.db");
+    seed(&path)?;
+    let customer = company(
+        &path,
+        &[
+            "counterparty",
+            "create",
+            "--name",
+            "Buyer",
+            "--role",
+            "customer",
+        ],
+    )?;
+    let rate = configure(&path, "MAIN", "2026-01-01", "20")?;
+    issue(
+        &path,
+        &json!({
+            "kind": "invoice", "number": "SALE-1", "control_account": "1100",
+            "counterparty_id": selector(&customer["party"], "id")?,
+            "lines": [{"description":"Service", "quantity":"1", "unit_price_minor":1000,
+                       "account":"4000", "tax":{"code":selector(&rate, "code")?}}],
+        }),
+    )?;
+    let list = company(&path, &["reconcile", "list"])?;
+    let pending = list["unreconciled_months"]
+        .as_array()
+        .ok_or("missing periods")?;
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0]["account"], "1000");
+    let accounts = list["accounts_without_statements"]
+        .as_array()
+        .ok_or("missing accounts")?;
+    assert_eq!(accounts.len(), 2);
+    assert_eq!(accounts[0]["account"], "1100");
+    assert_eq!(accounts[1]["account"], "2200");
+    Ok(())
+}

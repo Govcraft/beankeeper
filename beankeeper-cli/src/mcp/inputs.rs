@@ -2298,7 +2298,7 @@ impl TryFrom<ReconcileStatement> for crate::commands::reconcile::ReconcileReques
     }
 }
 
-/// List statement receipts, finished periods that still need statements, and accounts never matched to one.
+/// List statement receipts, finished periods that still need statements, and accounts that cannot get one.
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReconcileList {
