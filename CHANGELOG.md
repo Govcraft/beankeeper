@@ -14,7 +14,7 @@ releases use `beankeeper-cli-vX.Y.Z`; library releases have independent versions
 
 - Imports no longer hide a second purchase that has the same date, description and amount as a row from an earlier file. Without a bank reference it looks like a repeat, so it is still skipped, but every import now lists it under `skipped_rows` with the transaction it matched and the key that imports it. Overlapping files stay safe: nothing more is posted unless you confirm it. To find purchases that earlier versions skipped, preview one fresh export of the whole period: see [Skipped rows](docs/beankeeper/references/commands.md#skipped-rows).
 - CSV and OFX imports list a row whose bank reference already belongs to a transaction with other details, instead of only counting it as skipped.
-- A categorization rule added since the last statement no longer makes `bk setup statement-import` and `ledger_setup_statement_import` refuse an overlapping file without bank references.
+- A categorization rule added or changed since the last statement no longer makes `bk setup statement-import`, `ledger_setup_statement_import` and the setup statement preview refuse an overlapping file. A bank reference that returns with another date, amount, direction or description is still refused.
 
 ## [0.47.0] - 2026-12-26
 

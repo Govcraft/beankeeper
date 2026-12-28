@@ -134,12 +134,6 @@ impl<'a> ContentReference<'a> {
     }
 }
 
-/// Whether a reference was derived from the row itself: its date, description,
-/// amount, currency, metadata, and the bank and suspense accounts.
-pub(crate) fn is_content_reference(reference: &str) -> bool {
-    ContentReference::parse(reference).is_some()
-}
-
 /// A skipped row to check: what the file says and the transaction it matched.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkippedRow {
@@ -278,7 +272,7 @@ impl<'a> SkippedRows<'a> {
         transaction_id: TransactionId,
         row: &RowFacts<'_>,
     ) -> Result<(), CliError> {
-        let conflict = if is_content_reference(reference.as_str()) {
+        let conflict = if ContentReference::parse(reference.as_str()).is_some() {
             None
         } else {
             let Some(conflict) = self.conflict(reference, transaction_id, row)? else {
