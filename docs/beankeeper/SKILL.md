@@ -1165,8 +1165,9 @@ when translating the owner's answer to a setting.
 | Invoice a customer or record a vendor bill | Identify the counterparty using `counterparty_list`. Draft and issue with `document_draft` and `document_issue`, then use `document_allocate` for a posted payment and `document_aging` for due-date balances. [Invoices and bills](references/commands.md#invoices-and-bills) |
 | Reconcile new bank activity | Discover authorized feeds with `bank_feed_connections` and stage updates with `bank_feed_sync`. Use `bank_feed_list` and `bank_feed_review` to inspect staged revisions. Link an existing journal with `bank_feed_link`, or post or propose the reviewed entry with `bank_feed_post`. Connection administration uses the host's Plaid credentials and signed admin authority. [Bank feeds](https://github.com/Govcraft/beankeeper/blob/main/docs/bank-feeds.md) |
 | Collect payment or pay a vendor | Use `collection_create_link` for an issued invoice and verified Stripe evidence to reconcile receipts, payouts and refunds. For vendor payments, preview and draft the instruction, obtain signed approval, then use a separate dispatch grant. Inspect uncertain provider results by lookup using the original instruction. [Stripe collection](https://github.com/Govcraft/beankeeper/blob/main/docs/payment-collection.md) · [Vendor payments](https://github.com/Govcraft/beankeeper/blob/main/docs/disbursements.md) · [Wise bridge](https://github.com/Govcraft/beankeeper/blob/main/docs/wise-bridge.md) |
-| Review costs, assets or stock | Use `project_report` for profitability and unbilled costs, `expense_claim_submit` to route a claim for review, `fixed_asset_preview` to preview book depreciation, and `inventory_valuation` for FIFO stock value. [Projects](references/commands.md#project-accounting) · [Expense claims](https://github.com/Govcraft/beankeeper/blob/main/docs/expense-claims.md) · [Fixed assets](https://github.com/Govcraft/beankeeper/blob/main/docs/fixed-assets.md) · [Inventory](https://github.com/Govcraft/beankeeper/blob/main/docs/inventory.md) |
-| Prepare payroll or tax records | Preview aggregate payroll with `payroll_preview`, import with the reviewed digest (put a year of runs in one `runs` export), and match actual withdrawals with `payroll_fund`. Use `tax_report` for UK GBP invoice VAT, and `contractor_tax_worksheet` for the 2025 US Form 1099-NEC worksheet. For US depreciation, record each asset's facts with `fixed_asset_tax_set` and read Form 4562 and Form 4797 amounts from `fixed_asset_tax_worksheet`. Keep W-9 materials on the configured private host path. [Payroll](references/commands.md#import-finalized-payroll) · [VAT](https://github.com/Govcraft/beankeeper/blob/main/docs/document-vat.md) · [Contractor tax](https://github.com/Govcraft/beankeeper/blob/main/docs/contractor-tax.md) · [Tax depreciation](https://github.com/Govcraft/beankeeper/blob/main/docs/fixed-assets.md#tax-depreciation) |
+| Review costs, assets or stock | Use `project_report` for profitability and unbilled costs, `expense_claim_submit` to route a claim for review, `fixed_asset_preview` to preview book depreciation (register an asset owned before the books start with `opening_date`), and `inventory_valuation` for FIFO stock value. [Projects](references/commands.md#project-accounting) · [Expense claims](https://github.com/Govcraft/beankeeper/blob/main/docs/expense-claims.md) · [Fixed assets](https://github.com/Govcraft/beankeeper/blob/main/docs/fixed-assets.md) · [Inventory](https://github.com/Govcraft/beankeeper/blob/main/docs/inventory.md) |
+| Record a loan payment | Read the split with `loan_schedule`, from the lender's schedule as `lender_schedule_csv` when the owner has it, or from `principal`, `rate` and `months` or `payment`. Check it against the lender's statement, then post or propose that payment number with `loan_pay`. If the bank import already posted the payment, use `txn_recategorize` with `split` instead, so it is not recorded twice. [Loans](references/commands.md#loans) |
+| Prepare payroll or tax records | Preview aggregate payroll with `payroll_preview`, import with the reviewed digest (put a year of runs in one `runs` export, or a yearly Gusto summary in `gusto_summary`), and match actual withdrawals with `payroll_fund`. Use `tax_report` for UK GBP invoice VAT, and `contractor_tax_worksheet` for the 2025 or 2026 US Form 1099-NEC worksheet. For US depreciation, record each asset's facts with `fixed_asset_tax_set` and read Form 4562 and Form 4797 amounts from `fixed_asset_tax_worksheet`. Keep W-9 materials on the configured private host path. [Payroll](references/commands.md#import-finalized-payroll) · [Gusto annual summary](references/commands.md#gusto-annual-summary) · [VAT](https://github.com/Govcraft/beankeeper/blob/main/docs/document-vat.md) · [Contractor tax](https://github.com/Govcraft/beankeeper/blob/main/docs/contractor-tax.md) · [Tax depreciation](https://github.com/Govcraft/beankeeper/blob/main/docs/fixed-assets.md#tax-depreciation) |
 
 Each tool description says when to use the tool, which neighbor to use
 otherwise, what a change locks and how it is corrected. Each input in the
@@ -1252,8 +1253,8 @@ and send `currency` plus `from` and `to`, or `as_of`.
 
 ### Tax-oriented exports
 
-Use `contractor-tax worksheet --year 2025` or MCP `contractor_tax_worksheet`
-for reviewed US contractor settlements. The transaction-tag summaries below
+Use `contractor-tax worksheet --year 2025` (or `2026`) or MCP
+`contractor_tax_worksheet` for reviewed US contractor settlements. The transaction-tag summaries below
 remain available for estimate and historical review. Record W-9 status `masked`
 when a W-9 is on file without its full taxpayer ID, and classification `unknown`
 when nothing shows the vendor is exempt; `unknown` vendors count as reportable.
@@ -1289,8 +1290,13 @@ income/expense activity stays visible. Use `report 1099` with transaction
 transaction's full debit amount, with split transactions counted once. Conflicting
 nonempty details per payee fail validation. Link the two sides of an own-account
 transfer with `txn link --kind transfer`, and review a refundable deposit in
-`contractor-tax` as `outside_box_one`, to leave them out. The default `--threshold 600` is in
-major currency units; `--threshold 0` lists everyone. Dates and currency follow
+`contractor-tax` as `outside_box_one`, to leave them out. Read `left_out` in the
+JSON before you rely on the list: it names every payment not counted, with its
+reason and transaction IDs, and vendors under the threshold. `left_out_totals`
+counts them by reason. Over MCP, `left_out` omits `charged_to_liability`,
+`money_received` and `no_payment` rows unless you set `detail` to true.
+`--threshold` is in major currency units and defaults to 600 for a report ending
+in 2025 or earlier and 2000 from 2026; `--threshold 0` lists everyone. Dates and currency follow
 `tax-summary`. Use `--json`, `--format csv`, or `--output-format csv`.
 MCP `report` accepts kinds `schedule-c` and `1099` with optional `from`, `to`,
 `currency`, and decimal-string vendor `threshold`. Trace payments with
@@ -1627,7 +1633,13 @@ against the lender's statement: this helper does not infer payment order,
 check the liability balance, or calculate extra payments, daily interest or
 variable rates. Use a lender schedule for those. Fees are outside this feature. Schedule needs no ledger
 unless an agent token is supplied, in which case normal token verification
-opens the database. Both commands are CLI-only; MCP tools are unchanged.
+opens the database.
+
+Over MCP, `loan_schedule` and `loan_pay` take the same figures in a `loan`
+object, with the lender's schedule as CSV text in `lender_schedule_csv`.
+`loan_schedule` returns 60 payments at a time and totals for the whole loan.
+Propose-only access gets a pending proposal from `loan_pay` and `bk loan pay`;
+approve it with `txn_approve`.
 
 ### Budgeting
 

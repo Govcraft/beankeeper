@@ -300,7 +300,7 @@ rejected. See the [HTTP client example](../../../README.md#streamable-http) and
 | `document_show`, `document_print`, `document_list`, `document_allocations`, `document_aging`, `document_proposals` | Inspect issued terms, allocations, due-date aging and document proposals |
 | `contractor_tax_review` | Record or revise a reviewed contractor payment against posted evidence |
 | `contractor_tax_profile` | Record a vendor classification with missing or masked W-9 status and no stored TIN |
-| `contractor_tax_worksheet`, `contractor_tax_preview` | Run the redacted 2025 worksheet or preview legacy candidates |
+| `contractor_tax_worksheet`, `contractor_tax_preview` | Run the redacted worksheet for 2025 or 2026, or preview legacy candidates |
 | `contractor_tax_w9`, `contractor_tax_export` | Import checked identity details and export a protected local artifact using a signed tax-details grant |
 | `owner_basis_setup`, `owner_basis_year` | Record S corporation or partnership owners, opening tax figures and each year's tax facts |
 | `owner_basis_worksheet`, `owner_basis_show` | Compute shareholder or partner basis for 2025 or 2026, or read the recorded facts and receipts |
@@ -329,6 +329,8 @@ rejected. See the [HTTP client example](../../../README.md#streamable-http) and
 | `txn_bulk_recategorize` | `company`, source `account`, `to_account`; selector filters `from`, `to`, `description`, `amount_gt`, `amount_lt`, `amount_eq`, `currency`, `reference`, `metadata`, `meta`, `tax_category`, `direction`; optional `dry_run`, `selection_token`, `date`, `to_tax_category`, `posting_description`, `posting_reference`, `on_conflict` |
 | `txn_bulk_associate` | `company`, `counterparty`; optional `account`, the same selector filters, `dry_run`, `selection_token` and `replace_existing` |
 | `txn_bulk_attribute` | `company`, revenue or expense `account`, `project`; the same selector filters; optional `dry_run`, `selection_token`, `date`, `billable`, `replace_existing` |
+| `loan_schedule` | `loan` as an object with `principal`, `rate` and `months` or `payment`, or with `lender_schedule_csv`; optional `limit` (default 60 payments) and `offset`. Reads no books |
+| `loan_pay` | `company`, the same `loan` object, `payment_number`, `liability`, `interest_account`, `paying_account`, `reference`; optional `date` (defaults to the due date of a lender's schedule) and `on_conflict`. Posts or proposes one payment |
 | `payroll_preview` | Preview aggregate payroll and return a reviewed import digest |
 | `payroll_import` | Post or propose the exact reviewed aggregate payroll journal |
 | `payroll_show` | Read the payroll liabilities and their reconciled withdrawals |
@@ -720,7 +722,7 @@ Aging takes `as_of`. Use `from` and `to` for other date-range reports.
 
 Read-only mode removes `contractor_tax_review`, `contractor_tax_profile`, `contractor_tax_w9`, `contractor_tax_export`, `owner_basis_setup`, `owner_basis_year`, `passive_loss_setup`, `passive_loss_year`,
 `company_create`, `company_delete`, `tax_configure`, `bank_feed_connect`, `bank_feed_sync`, `bank_feed_disconnect`,
-`bank_feed_post`, `bank_feed_link`, `payroll_import`, `payroll_fund`,
+`bank_feed_post`, `bank_feed_link`, `loan_pay`, `payroll_import`, `payroll_fund`,
 `collection_create_link`, `collection_apply`, `collection_resolve_receipt`, `collection_report_evidence`, `collection_reconcile_payout`, `collection_reconcile_refund`,
 `document_draft`, `document_amend`, `document_issue`, `document_allocate`, `document_credit`, `document_revoke`, `document_approve`, `document_reject`,
 `project_create`, `project_archive`, `project_record`, `project_approve`, `project_split`, `project_budget`, `project_draft_invoice`, `project_cancel_invoice`,
@@ -764,7 +766,6 @@ When `txn post` or `txn_post` omits currency, the posting uses
 | `bk account delete` | Permanent catalog deletion uses local confirmation. |
 | `bk txn attach` | The CLI reads an attachment from a local file. |
 | `bk schedule create`, `bk schedule cancel`, `bk schedule run` | Recurring template management and execution are deferred until the MCP scheduling contract is available. |
-| `bk loan pay` | The dedicated loan-terms input and payment calculation are deferred. Agents can already post a balanced payment through `txn_post`. |
 
 Results match the CLI JSON `data` payload. JSON text content is always included;
 `structuredContent` is also supplied when its shape is supported by the negotiated
@@ -778,7 +779,7 @@ for Claude Desktop and Codex examples without plaintext secrets.
 |---|---|
 | `bk export` | The CLI supports writing a full ledger export to a local file. |
 | `bk agent list`, `bk agent limit show`, `bk policy show` | Owner-managed credential and authorization settings use the local CLI. |
-| `bk schedule list`, `bk loan schedule` | These operations predate a corresponding MCP input contract. |
+| `bk schedule list` | This operation predates a corresponding MCP input contract. |
 
 ## Period close and locking
 
@@ -1674,7 +1675,34 @@ No loan records or schema migrations are introduced. Both commands are
 stateless: the terms or lender schedule and the payment number are explicit, payment order is
 not enforced, and liability balances are not used to recalculate payments.
 Persistent loan tracking and fees are outside scope. The calculator does not
-cover extra payments, daily interest or variable rates; a lender schedule can. These commands do not add MCP tools.
+cover extra payments, daily interest or variable rates; a lender schedule can.
+
+With a propose-only agent credential, `loan pay` saves a proposal instead of
+posting, as `txn post` does. JSON returns the proposal with `status: "pending"`,
+table output prints its ID, and the CSV `status` is `proposed`.
+
+### Loans over MCP
+
+`loan_schedule` and `loan_pay` take the loan as one object. Send the lender's
+schedule as CSV text, at most 128 KiB, instead of a file path:
+
+```json
+{
+  "company": "acme",
+  "loan": {"lender_schedule_csv": "date,payment,principal,interest,balance\n2025-06-15,865.00,623.50,241.50,40776.50\n"},
+  "payment_number": 1,
+  "liability": "2100",
+  "interest_account": "5100",
+  "paying_account": "1000",
+  "reference": "truck-2025-06",
+  "on_conflict": "skip"
+}
+```
+
+`loan_schedule` takes `loan` with optional `limit` and `offset`, and returns 60
+payments by default. Its totals always cover the whole loan. Send
+`_meta.pagination.next_offset` as `offset` for the next page. Other results
+match the CLI JSON `data`.
 
 ## Budgets
 
@@ -1899,7 +1927,7 @@ See [Form 1065 and Schedule K-1](../../form-1065.md).
 ### `bk report 1099`
 
 ```sh
-bk --company llc report 1099 --to 2026-12-31 --threshold 600 --json
+bk --company llc report 1099 --to 2026-12-31 --json
 bk --company llc report 1099 --to 2026-12-31 --threshold 0 --format csv
 ```
 
@@ -1912,12 +1940,19 @@ string `payee` and optional string `tin`, `payee_address`, and `vendor_id`.
 Grouping prefers `vendor_id`, then a linked counterparty, then a
 whitespace-normalized payee. Conflicting nonempty details fail validation.
 Customer receipts and credit-card or processor-settled lines are excluded. So are
-card payments through a clearing account, payments into a card or loan account
-with a bank feed or reconciled statement, `transfer` links, and payments reviewed
-in `contractor-tax` as `outside_box_one`, such as a refundable deposit.
+payments to your own card or loan account when it has a bank feed, a reconciled
+statement or statement clearings, `transfer` links, and payments reviewed in
+`contractor-tax` as `outside_box_one`, such as a refundable deposit. A payment
+counts when the books do not show that it is not a vendor's.
+JSON `left_out` lists every payment not counted, including vendors under the
+threshold, with `payee`, `reason`, `payment_count`, `total`, `recorded_payees`
+and `transaction_ids`. `left_out_totals` has one row per `reason` with
+`payment_count` and `total`; the table and CSV standard error show the same totals.
+Over MCP, `left_out` omits `charged_to_liability`, `money_received` and
+`no_payment` rows, where no money left an account, unless `detail` is true.
 Each included transaction contributes its full debit total, counted once even
 with split debit legs. JSON includes `threshold` and `vendors` with
-payee/details, payment count, total, and `meets_threshold`. CSV carries all vendor
+payee/details, payment count, total, `recorded_payees`, and `meets_threshold`. CSV carries all vendor
 fields, currency, period, and threshold. Monetary fields use minor units, with
 JSON decimal displays. Trace using `txn list --filter-metadata 'payee=Name'`.
 MCP `report` kinds `schedule-c` and `1099` return the same JSON payloads; vendor

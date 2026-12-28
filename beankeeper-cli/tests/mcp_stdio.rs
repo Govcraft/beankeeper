@@ -56,6 +56,9 @@ mod inventory;
 #[path = "mcp_stdio/journal_import.rs"]
 mod journal_import;
 
+#[path = "mcp_stdio/loan.rs"]
+mod loan;
+
 #[path = "mcp_stdio/onboarding.rs"]
 mod onboarding;
 
@@ -959,6 +962,8 @@ const LEDGER_TOOLS: &[&str] = &[
     "expense_claim_void",
     "expense_claim_show",
     "expense_claim_list",
+    "loan_schedule",
+    "loan_pay",
     "payroll_preview",
     "payroll_import",
     "payroll_fund",
@@ -1751,11 +1756,13 @@ fn read_only_router_omits_writes_and_rejects_direct_write_calls() -> TestResult 
     client.initialize()?;
     let listed = client.request("tools/list", &json!({}))?;
     let names = tool_names(&listed)?;
-    assert_eq!(names.len(), 76);
+    assert_eq!(names.len(), 77);
     assert_collection_read_only_tools(&names);
     assert!(names.contains("tax_list"));
     assert!(names.contains("tax_report"));
     assert!(!names.contains("tax_configure"));
+    assert!(names.contains("loan_schedule"));
+    assert!(!names.contains("loan_pay"));
     assert!(names.contains("payroll_preview"));
     assert!(names.contains("payroll_show"));
     assert!(!names.contains("payroll_import"));
@@ -2989,6 +2996,7 @@ fn tax_reports_over_stdio_match_cli_and_advertise_threshold() -> TestResult {
         ];
         if kind == "1099" {
             input["threshold"] = "700.00".into();
+            input["detail"] = true.into();
             args.extend(["--threshold", "700.00"]);
         }
         let actual = client.success("report", &input)?;
@@ -3012,6 +3020,75 @@ fn tax_reports_over_stdio_match_cli_and_advertise_threshold() -> TestResult {
         &json!({"company":"acme", "kind":"1099", "threshold":"-1"}),
     )?;
     assert_eq!(rejected["result"]["isError"], true);
+    Ok(())
+}
+
+#[test]
+fn vendor_report_lists_payments_that_moved_no_money_only_with_detail() -> TestResult {
+    let directory = tempdir()?;
+    let path = directory.path().join("vendors.db");
+    seed(&path)?;
+    let run = |args: &[&str]| -> Result<Value, Box<dyn Error>> {
+        let output = bk(&path)?
+            .args(["--json", "--company", "acme"])
+            .args(args)
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        Ok(serde_json::from_slice(&output.stdout)?)
+    };
+    run(&["account", "create", "2100", "Visa", "--type", "liability"])?;
+    run(&["account", "create", "5000", "Supplies", "--type", "expense"])?;
+    for (payee, debit, credit) in [
+        ("payee=Card Shop", "5000:80", "2100:80"),
+        ("payee=Small Vendor", "5000:100", "1000:100"),
+    ] {
+        run(&[
+            "txn",
+            "post",
+            "--description",
+            payee,
+            "--date",
+            "2026-03-01",
+            "--debit",
+            debit,
+            "--credit",
+            credit,
+            "--meta",
+            payee,
+        ])?;
+    }
+    let mut command = bk(&path)?;
+    command.args(["mcp", "serve", "--read-only"]);
+    let mut client = Client::spawn(command)?;
+    client.initialize()?;
+    let mut input = json!({"company":"acme", "kind":"1099", "to":"2026-12-31"});
+    let brief = client.success("report", &input)?;
+    input["detail"] = true.into();
+    let detailed = client.success("report", &input)?;
+
+    let reasons = |report: &Value, key: &str| -> Vec<Value> {
+        report[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|row| row["reason"].clone())
+            .collect()
+    };
+    assert_eq!(reasons(&brief, "left_out"), ["below_threshold"]);
+    assert_eq!(
+        reasons(&detailed, "left_out"),
+        ["charged_to_liability", "below_threshold"]
+    );
+    // The totals show what the shorter list omits.
+    assert_eq!(brief["left_out_totals"], detailed["left_out_totals"]);
+    assert_eq!(
+        reasons(&brief, "left_out_totals"),
+        ["below_threshold", "charged_to_liability"]
+    );
+    assert_eq!(brief["left_out_totals"][1]["payment_count"], 1);
+    assert_eq!(brief["left_out_totals"][1]["total"], 8_000);
+    let cli = run(&["report", "1099", "--to", "2026-12-31"])?;
+    assert_eq!(cli["data"], detailed);
     Ok(())
 }
 
@@ -3475,7 +3552,9 @@ fn enforced_read_session_filters_tools_and_rechecks_revocation() -> TestResult {
     let mut client = identity_client(&path, &passphrase_file, Some(token), false)?;
     let listed = client.request("tools/list", &json!({}))?;
     let names = tool_names(&listed)?;
-    assert_eq!(names.len(), 76);
+    assert_eq!(names.len(), 77);
+    assert!(names.contains("loan_schedule"));
+    assert!(!names.contains("loan_pay"));
     assert!(names.contains("payroll_preview"));
     assert!(names.contains("payroll_show"));
     assert!(!names.contains("payroll_import"));
@@ -3675,7 +3754,9 @@ fn enforced_post_session_and_process_read_only_ceiling_remain_independent() -> T
     let mut reader = identity_client(&path, &passphrase_file, Some(token), true)?;
     let listed = reader.request("tools/list", &json!({}))?;
     let names = tool_names(&listed)?;
-    assert_eq!(names.len(), 76);
+    assert_eq!(names.len(), 77);
+    assert!(names.contains("loan_schedule"));
+    assert!(!names.contains("loan_pay"));
     assert!(names.contains("payroll_preview"));
     assert!(names.contains("payroll_show"));
     assert!(!names.contains("payroll_import"));

@@ -306,6 +306,8 @@ the current liability balance. The calculator does not cover extra payments,
 daily interest or variable rates; a lender schedule can. Fees and persistent loan
 records are outside this feature. A supplied agent
 token is verified against the database, including for schedule calculations.
+MCP `loan_schedule` and `loan_pay` do the same for an assistant, which sends the
+lender schedule as CSV text. With propose-only access a payment waits for approval.
 See the [command reference](docs/beankeeper/references/commands.md#loans).
 
 ## Install
@@ -654,6 +656,8 @@ Use the [contractor worksheet](docs/contractor-tax.md) to review actual payments
 | `txn_propose`, `txn_proposals`, `txn_approve`, `txn_reject` | Submit, inspect and resolve pending proposals |
 | `security_create`, `security_list`, `security_price` | Register securities and record prices |
 | `investment_buy`, `investment_sell`, `investment_lots`, `investment_holdings` | Trade, inspect lots and value holdings |
+| `loan_schedule` | Split loan payments into principal and interest from the loan terms or the lender's schedule |
+| `loan_pay` | Post or propose one loan payment with that split |
 | `payroll_preview` | Preview aggregate payroll and return a reviewed import digest |
 | `payroll_import` | Post or propose the exact reviewed aggregate payroll journal |
 | `payroll_show` | Read the payroll liabilities and their reconciled withdrawals |

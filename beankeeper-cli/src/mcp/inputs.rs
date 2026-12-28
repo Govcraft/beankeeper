@@ -57,6 +57,7 @@ pub(crate) use crate::commands::collection::wire::{
     CollectionCheckout, CollectionDelivery, CollectionEvidence, CollectionPayout,
     CollectionReceiptResolution, CollectionRefund, CollectionShow,
 };
+pub(crate) use crate::commands::loan::wire::{LoanPay, LoanSchedule};
 pub(crate) use crate::commands::payroll::wire::{
     PayrollFund, PayrollImport, PayrollPreview, PayrollShow,
 };
@@ -88,14 +89,14 @@ fn deserialize_currency<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Cu
     Text::<Currency>::deserialize(deserializer).map(Text::into_inner)
 }
 
-fn deserialize_optional_currency<'de, D: Deserializer<'de>>(
+pub(crate) fn deserialize_optional_currency<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Currency>, D::Error> {
     Option::<Text<Currency>>::deserialize(deserializer).map(|value| value.map(Text::into_inner))
 }
 
 /// Decode JSON text only at fields whose wire shape is an object or array.
-fn deserialize_structured<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+pub(crate) fn deserialize_structured<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: Deserializer<'de>,
     T: de::DeserializeOwned,
@@ -1598,6 +1599,9 @@ pub(crate) struct Vendor1099Input {
     pub currency: Option<Currency>,
     /// Reporting threshold as a nonnegative decimal in major units. Defaults to 600 through 2025 and 2000 from 2026.
     pub threshold: Option<Amount>,
+    /// Set true to also list the `left_out` payments where no money left an account: card purchases, unpaid bills, money received and journals. Defaults to false; `left_out_totals` always counts them.
+    #[serde(default)]
+    pub detail: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]

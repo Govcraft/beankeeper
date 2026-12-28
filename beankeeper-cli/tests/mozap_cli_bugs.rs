@@ -166,6 +166,23 @@ impl Books {
         ])
     }
 
+    fn clear_card(&self, reference: &str, date: &str) -> Result<Value, Box<dyn Error>> {
+        self.data(&[
+            "--company",
+            "llc",
+            "txn",
+            "clear",
+            "--reference",
+            reference,
+            "--account",
+            "2100",
+            "--date",
+            date,
+            "--statement",
+            "VISA-03",
+        ])
+    }
+
     fn report_1099(&self, year: &str) -> Result<Value, Box<dyn Error>> {
         self.data(&[
             "--company",
@@ -593,10 +610,34 @@ fn report_1099_leaves_out_card_payments_through_clearing() -> TestResult {
             received,
             &format!("2100:{amount}"),
             &format!("1050:{amount}"),
-            &["--meta", "payee=PAYMENT - THANK YOU"],
+            &[
+                "--reference",
+                &format!("CARD-{received}"),
+                "--meta",
+                "payee=PAYMENT - THANK YOU",
+            ],
         )?;
     }
-    // One card payment explains one withdrawal of the same amount.
+    // Nothing shows yet that the liability is the company's own card.
+    assert_eq!(
+        books.vendors("2025")?,
+        ["PAYMENT - THANK YOU", "VISA AUTOPAY"]
+    );
+    books.clear_card("CARD-2025-03-20", "2025-03-20")?;
+    assert_eq!(books.vendors("2025")?, Vec::<String>::new());
+    assert_eq!(books.vendors("2026")?, Vec::<String>::new());
+    let left_out = &books.report_1099("2025")?["left_out"];
+    let autopay = left_out
+        .as_array()
+        .ok_or("left out")?
+        .iter()
+        .find(|row| row["payee"] == "VISA AUTOPAY")
+        .ok_or("autopay")?;
+    assert_eq!(autopay["reason"], "card_or_loan_payment");
+    assert_eq!(autopay["payment_count"], 2);
+    assert_eq!(autopay["total"], 223_075);
+
+    // Two payees could have funded the card, so both stay.
     books.post(
         "Uncategorized check",
         "2025-03-19",
@@ -604,8 +645,7 @@ fn report_1099_leaves_out_card_payments_through_clearing() -> TestResult {
         "1000:1250.75",
         &["--meta", "payee=Corner Welding"],
     )?;
-    assert_eq!(books.vendors("2025")?, ["Corner Welding"]);
-    assert_eq!(books.vendors("2026")?, Vec::<String>::new());
+    assert_eq!(books.vendors("2025")?, ["Corner Welding", "VISA AUTOPAY"]);
     Ok(())
 }
 
@@ -650,6 +690,19 @@ fn report_1099_keeps_prepaid_vendors_whose_bill_is_settled_from_the_advance() ->
         assert_eq!(report["vendors"].as_array().map(Vec::len), Some(1));
     }
 
+    // Nothing links the vendor, and the bill differs in amount and payee.
+    let books = Books::with_clearing()?;
+    books.post("Advance", "2025-03-03", "1050:3000", "1000:3000", &named)?;
+    books.post(
+        "Bill",
+        "2025-03-05",
+        "5000:5000",
+        "2100:5000",
+        &["--meta", "payee=J. Doe Consulting"],
+    )?;
+    books.post("Applied", "2025-03-06", "2100:3000", "1050:3000", &[])?;
+    assert_eq!(books.vendors("2025")?, ["Jane Doe"]);
+
     // The vendor stays when only the settlement names her.
     let books = Books::with_clearing()?;
     let funding = ["--meta", "payee=ONLINE TRANSFER"];
@@ -657,6 +710,71 @@ fn report_1099_keeps_prepaid_vendors_whose_bill_is_settled_from_the_advance() ->
     books.post("Bill", "2025-03-05", "5000:3000", "2100:3000", &named)?;
     books.post("Paid", "2025-03-06", "2100:3000", "1050:3000", &named)?;
     assert!(books.vendors("2025")?.contains(&"Jane Doe".to_owned()));
+    Ok(())
+}
+
+#[test]
+fn report_1099_counts_a_bill_paid_from_an_advance_that_did_not_count() -> TestResult {
+    let named = ["--meta", "payee=Jane Doe"];
+    let seed = |books: &Books| -> Result<Value, Box<dyn Error>> {
+        let advance = books.post("Advance", "2025-03-03", "1050:3000", "1000:3000", &named)?;
+        books.post("Bill", "2025-03-05", "5000:3000", "2100:3000", &named)?;
+        books.post("Applied", "2025-03-06", "2100:3000", "1050:3000", &named)?;
+        Ok(advance["id"].clone())
+    };
+    let counts_once = |books: &Books, reason: &str| -> TestResult {
+        let report = books.report_1099("2025")?;
+        assert_eq!(report["vendors"][0]["payee"], "Jane Doe");
+        assert_eq!(report["vendors"][0]["total"], 300_000);
+        let left_out = report["left_out"].as_array().ok_or("left out")?;
+        assert!(left_out.iter().any(|row| row["reason"] == reason));
+        assert!(
+            left_out
+                .iter()
+                .all(|row| row["reason"] != "advance_applied")
+        );
+        Ok(())
+    };
+
+    let books = Books::with_clearing()?;
+    let advance = seed(&books)?;
+    let other = books.post("Savings", "2025-03-20", "1210:3000", "1050:3000", &[])?;
+    books.data(&[
+        "--company",
+        "llc",
+        "txn",
+        "link",
+        &advance.to_string(),
+        &other["id"].to_string(),
+        "--kind",
+        "transfer",
+    ])?;
+    counts_once(&books, "linked_transfer")?;
+
+    // A refundable deposit pays nobody until it settles a bill.
+    let books = Books::with_clearing()?;
+    let deposit = seed(&books)?;
+    let jane = books.vendor("Jane Doe")?;
+    books.data(&[
+        "--company",
+        "llc",
+        "counterparty",
+        "associate",
+        &jane,
+        &deposit.to_string(),
+    ])?;
+    books.review(&deposit, &jane, 300_000, "outside_box_one")?;
+    counts_once(&books, "outside_box_one")?;
+
+    // An advance by card stays with the card company's 1099-K.
+    let books = Books::with_clearing()?;
+    let by_card = ["--meta", "payee=Jane Doe", "--meta", "payment_method=card"];
+    books.post("Advance", "2025-03-03", "1050:3000", "1000:3000", &by_card)?;
+    books.post("Applied", "2025-03-06", "2100:3000", "1050:3000", &named)?;
+    let report = books.report_1099("2025")?;
+    assert_eq!(report["vendors"], serde_json::json!([]));
+    assert_eq!(report["left_out"][0]["reason"], "card_or_processor");
+    assert_eq!(report["left_out"][0]["payment_count"], 2);
     Ok(())
 }
 
@@ -745,6 +863,136 @@ fn report_1099_leaves_out_payments_to_a_reconciled_card() -> TestResult {
         "-300",
     ])?;
     assert_eq!(books.vendors("2025")?, Vec::<String>::new());
+    Ok(())
+}
+
+/// Books with every way a payment can miss the vendor list.
+fn seed_left_out(books: &Books) -> TestResult {
+    let post = |payee: &str, debit: &str, credit: &str, extra: &[&str]| {
+        let payee = format!("payee={payee}");
+        let mut args = vec!["--meta", payee.as_str()];
+        args.extend_from_slice(extra);
+        books.post(&payee, "2025-05-01", debit, credit, &args)
+    };
+    post("Big Vendor", "5000:900", "1000:900", &[])?;
+    post("Small Vendor", "5000:100", "1000:100", &[])?;
+    post("Tenant", "1000:900", "4000:900", &[])?;
+    post("Card Shop", "5000:80", "2100:80", &[])?;
+    post(
+        "Stripe Seller",
+        "5000:70",
+        "1000:70",
+        &["--meta", "payment_method=card"],
+    )?;
+    post("Accrual", "2100:20", "5000:20", &[])?;
+    post("Owner Paid", "5000:700", "3000:700", &[])?;
+    books.post("Nameless", "2025-05-01", "5000:60", "1000:60", &[])?;
+    let out = post("Savings", "1050:50", "1000:50", &[])?;
+    let back = post("Savings back", "1210:50", "1050:50", &[])?;
+    books.data(&[
+        "--company",
+        "llc",
+        "txn",
+        "link",
+        &out["id"].to_string(),
+        &back["id"].to_string(),
+        "--kind",
+        "transfer",
+    ])?;
+    let landlord = books.vendor("Landlord")?;
+    let deposit = post("Check 2041", "1200:3400", "1000:3400", &[])?;
+    books.data(&[
+        "--company",
+        "llc",
+        "counterparty",
+        "associate",
+        &landlord,
+        &deposit["id"].to_string(),
+    ])?;
+    books.review(&deposit["id"], &landlord, 340_000, "outside_box_one")?;
+    Ok(())
+}
+
+#[test]
+fn report_1099_names_every_payment_it_leaves_out() -> TestResult {
+    let books = Books::with_clearing()?;
+    books.ok(&[
+        "--company",
+        "llc",
+        "account",
+        "create",
+        "3000",
+        "Owner capital",
+        "--type",
+        "equity",
+    ])?;
+    seed_left_out(&books)?;
+    let dates = ["--from", "2025-01-01", "--to", "2025-12-31"];
+    let mut args = vec!["--company", "llc", "report", "1099"];
+    args.extend(dates);
+    let report = books.data(&args)?;
+    let vendors = report["vendors"].as_array().ok_or("vendors")?;
+    let listed: Vec<_> = vendors.iter().map(|row| &row["payee"]).collect();
+    assert_eq!(listed, ["Big Vendor", "Owner Paid"]);
+    let left_out = report["left_out"].as_array().ok_or("left out")?;
+    let rows: Vec<_> = left_out
+        .iter()
+        .map(|row| {
+            (
+                row["payee"].as_str(),
+                row["reason"].as_str(),
+                row["total"].as_i64(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (None, Some("no_payee"), Some(6_000)),
+            (Some("Accrual"), Some("no_payment"), Some(2_000)),
+            (Some("Card Shop"), Some("charged_to_liability"), Some(8_000)),
+            (Some("Landlord"), Some("outside_box_one"), Some(340_000)),
+            (Some("Savings"), Some("linked_transfer"), Some(5_000)),
+            (Some("Savings back"), Some("linked_transfer"), Some(5_000)),
+            (Some("Small Vendor"), Some("below_threshold"), Some(10_000)),
+            (
+                Some("Stripe Seller"),
+                Some("card_or_processor"),
+                Some(7_000)
+            ),
+            (Some("Tenant"), Some("money_received"), Some(90_000)),
+        ]
+    );
+    // The bank's text stays findable under the linked party's name.
+    assert_eq!(
+        left_out[3]["recorded_payees"],
+        serde_json::json!(["Check 2041"])
+    );
+    assert_eq!(
+        vendors[0]["recorded_payees"],
+        serde_json::json!(["Big Vendor"])
+    );
+    assert_eq!(left_out[6]["transaction_ids"], serde_json::json!([2]));
+    assert_eq!(left_out[6]["total_display"], "100.00");
+    let totals = report["left_out_totals"].as_array().ok_or("totals")?;
+    let sum = |rows: &[Value], key: &str| rows.iter().filter_map(|row| row[key].as_i64()).sum();
+    for key in ["payment_count", "total"] {
+        let (listed, totaled): (i64, i64) = (sum(left_out, key), sum(totals, key));
+        assert_eq!(listed, totaled, "{key}");
+    }
+    let linked = totals
+        .iter()
+        .find(|row| row["reason"] == "linked_transfer")
+        .ok_or("linked transfer")?;
+    assert_eq!(linked["payment_count"], 2);
+    assert_eq!(linked["total_display"], "100.00");
+
+    let table = books.ok(&args)?;
+    assert!(table.contains("- vendor total under the threshold: 1 for 100.00"));
+    args.extend(["--format", "csv"]);
+    let csv = bk(&books.path)?.args(&args).output()?;
+    assert_eq!(String::from_utf8(csv.stdout)?.trim().lines().count(), 3);
+    assert!(String::from_utf8(csv.stderr)?.contains("linked transfer: 2 for 100.00"));
     Ok(())
 }
 

@@ -186,7 +186,7 @@ include its company and transaction ID.
 
 For sign-off, issue the credential with `bk agent issue --write-mode propose-only`.
 This replaces `ledger/post` with `ledger/propose` and signs the restriction into
-the credential. It requires one of those two grants at issuance and is
+the credential. `bk loan pay` and `loan_pay` follow the same rule. It requires one of those two grants at issuance and is
 incompatible with approval, reversal, administration and setup grants. The
 restriction applies with enforcement off too. The same post command or tool
 returns the proposal payload with `status: "pending"`, a `proposal_…` `id`, and

@@ -10,7 +10,7 @@ use crate::commands::{
     report_cash_basis::BasisMode,
     report_periods::{CompareArg, PeriodArg},
     report_reconciliation::ReconciliationSelection,
-    report_tax::{TaxArgs, VendorMinimum},
+    report_tax::{LeftOutDetail, TaxArgs, VendorMinimum},
     report_trend::TrendMetric,
 };
 use crate::db::{
@@ -174,6 +174,7 @@ impl TryFrom<&crate::commands::report_tax::VendorArgs> for ReportQuery {
             threshold: args.threshold.clone().unwrap_or_else(|| {
                 crate::commands::report_tax::FilingYear::from_period_end(dates.to()).into()
             }),
+            detail: LeftOutDetail::Every,
         })
     }
 }
@@ -237,6 +238,7 @@ pub(crate) enum ReportQuery {
         dates: DateRange,
         currency: Option<Currency>,
         threshold: VendorMinimum,
+        detail: LeftOutDetail,
     },
     Ledger {
         scope: ReportScope,

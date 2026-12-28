@@ -145,8 +145,9 @@ Each eligible posted transaction contributes its **total debit amount** in the
 selected period/currency. Split debit legs add to the total but count as one
 payment. When a transaction uses an account classified as cash, it is included
 only if more cash left than arrived. Otherwise it is included when it credits an
-asset and is not a revenue deposit. That second rule cannot tell a customer
-paying an invoice from a purchase, so classify bank accounts with
+asset, or when it credits equity for an expense, as an owner can pay a vendor
+from outside the books. That second rule cannot tell a customer paying an
+invoice from a purchase, so classify bank accounts with
 `bk account classify CODE cash` first. Credit-card and other
 liability-settled purchases are excluded, as are rows whose metadata
 `payment_method` or `method` is `payment_card`, `third_party_network`, `card`,
@@ -154,17 +155,14 @@ or `tpso`. Refunds and accruals that do not credit an asset are omitted.
 
 Payments that only move the company's own money are left out too:
 
-- Both sides of a card payment that passes through a clearing account: a
-  withdrawal from classified cash, and a payment of the same amount into a
-  liability within seven days. Each withdrawal pairs with one payment. A posting
-  with a `vendor_id` or a linked vendor always counts. So does a withdrawal that
-  looks like a prepaid bill: a payee of the pair also appears on an expense or on
-  a charge to that liability, or one expense charged the liability by the same
-  amount. The advance then counts once.
-  If a card had a single charge, its autopay is listed; link the two sides as a
-  `transfer`.
-- A payment into a card or loan account that has a bank feed or a reconciled
-  statement.
+- A payment into your own card or loan account. The account must show that it
+  receives statements: a bank feed, a reconciled statement, or lines cleared with
+  `bk txn clear --statement`. An account that holds typed bills never qualifies,
+  and neither does a payment to a linked vendor, a `vendor_id`, or a payee that
+  the books charge for something.
+- The bank withdrawal behind such a payment when it passes through a clearing
+  account: the same account and amount, within seven days, and only one payee it
+  could belong to.
 - Transactions joined by `bk txn link SOURCE TARGET --kind transfer`.
 
 A ledger cannot tell a refundable deposit from other asset purchases. Review it
@@ -172,10 +170,45 @@ with [`contractor-tax review`](contractor-tax.md) and
 `"service_use":"outside_box_one"`, and the report leaves it out. A review with
 method `payment_card` or `third_party_network` does the same.
 
+If the books do not show that a payment is not a vendor's, it counts. A vendor's
+advance stays on the list, and applying it to the bill does not count again. If
+the advance was linked as a transfer or reviewed as `outside_box_one`, applying it
+to the bill is what counts.
+
+JSON lists every payment that is not counted in `left_out`, whatever the
+threshold. Each row has `payee` (null when none is recorded), `reason`,
+`payment_count`, `total`, `total_display`, `recorded_payees` and
+`transaction_ids`. The table ends with a count and total for each reason, and
+CSV output writes the same note to standard error. Reasons:
+
+| `reason` | Meaning |
+|---|---|
+| `below_threshold` | The vendor's total is under `--threshold` |
+| `no_payee` | Nothing on the posting names a payee |
+| `card_or_processor` | `payment_method`, `method` or a review says a card or processor paid |
+| `outside_box_one` | A review put the payment outside the 1099 boxes |
+| `linked_transfer` | One side of a `transfer` link |
+| `own_transfer` | Money moved between classified cash accounts |
+| `card_or_loan_payment` | Your own card or loan was paid |
+| `advance_applied` | An advance already counted was applied to a bill |
+| `money_received` | A customer receipt or a refund |
+| `charged_to_liability` | A card purchase or an unpaid bill |
+| `no_payment` | No account shows money leaving |
+
+A posting without a payee is listed only when money left an account.
+
+`left_out_totals` has one row per reason with `payment_count`, `total` and
+`total_display`, and covers every payment left out. Over MCP, `left_out` omits
+the `charged_to_liability`, `money_received` and `no_payment` rows, where no
+money left an account, unless the call sets `detail` to true. The totals still
+count them. `--json` always lists every row.
+
 Missing payees do not affect Schedule C or `tax-summary` inclusion.
 
 The `vendors` array contains `payee`, nullable `tin` and `payee_address`,
-`payment_count`, `total`, and `meets_threshold`, sorted by exact payee string.
+`payment_count`, `total`, `meets_threshold`, and `recorded_payees`, sorted by
+exact payee string. `recorded_payees` holds the payee text on the payments, which
+differs from `payee` when a linked party or `vendor_id` groups them.
 Missing optional details can be filled by another payment to the same payee.
 Conflicting nonempty TINs or addresses for a payee fail the whole report with a
 validation error rather than silently choosing a value. Correct annotations with

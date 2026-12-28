@@ -154,6 +154,7 @@ impl TryFrom<ReportOptions> for ReportQuery {
                     dates,
                     currency: scope.into(),
                     threshold,
+                    detail: input.detail.into(),
                 }
             }
             ReportOptions::Ledger(input) => Self::Ledger {
