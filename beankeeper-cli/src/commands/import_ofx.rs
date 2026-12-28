@@ -74,7 +74,7 @@ impl fmt::Display for OfxImportError {
             ),
             Self::CannotDetectFormat { path } => write!(
                 f,
-                "cannot detect import format from file '{path}'; specify --format explicitly"
+                "cannot detect import format from file '{path}'; specify --input-format explicitly"
             ),
         }
     }

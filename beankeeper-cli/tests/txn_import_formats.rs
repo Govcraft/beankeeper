@@ -618,6 +618,20 @@ fn stdin_explicit_formats_and_legacy_alias_work() -> TestResult {
 }
 
 #[test]
+fn an_unknown_file_type_names_the_input_format_flag() -> TestResult {
+    let ledger = Ledger::new()?;
+    let output = ledger.import("statement.txt", "", BANK_FLAGS)?;
+    assert_eq!(output.status.code(), Some(2));
+    let message = String::from_utf8(output.stderr)?;
+    assert!(
+        message.contains("specify --input-format explicitly"),
+        "{message}"
+    );
+    assert_eq!(ledger.count("transactions")?, 0);
+    Ok(())
+}
+
+#[test]
 fn references_are_scoped_to_company_and_distinguish_identical_rows() -> TestResult {
     let ledger = Ledger::new()?;
     let input = json!([journal(Some("first")), journal(Some("second"))]).to_string();
