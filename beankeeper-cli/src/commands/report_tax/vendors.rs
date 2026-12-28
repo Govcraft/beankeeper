@@ -1,16 +1,20 @@
-//! Vendor totals: reportable asset outflows grouped by vendor identity.
+//! Vendor totals: payments grouped by vendor identity.
 
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write,
+};
 
-use beankeeper::types::{AccountType, Currency, DebitOrCredit, Money};
+use beankeeper::types::{Currency, Money};
 use comfy_table::Table;
 use serde::Serialize;
 use serde_json::Value;
 
-use super::{TaxEntry, TaxReport, add, csv_error, finish_csv};
+use super::left_out::{Evidence, LeftOutReason, LeftOutRow, Posting};
+use super::{Period, TaxReport, add, csv_error, finish_csv};
 use crate::db::ids::TransactionId;
 use crate::error::CliError;
-use crate::output::amounts::MoneyField;
+use crate::output::amounts::{MoneyField, format_money};
 
 /// Nonnegative minimum paid to a vendor, in one currency.
 #[derive(Debug, Clone, Copy)]
@@ -62,6 +66,7 @@ pub struct VendorSummary {
     #[serde(flatten)]
     threshold: MoneyField,
     vendors: Vec<VendorRow>,
+    left_out: Vec<LeftOutRow>,
 }
 
 impl VendorSummary {
@@ -76,6 +81,37 @@ impl VendorSummary {
     pub fn vendors(&self) -> &[VendorRow] {
         &self.vendors
     }
+
+    /// Payments the summary does not count, ordered by payee and reason. The
+    /// threshold does not apply to these rows.
+    #[must_use]
+    pub fn left_out(&self) -> &[LeftOutRow] {
+        &self.left_out
+    }
+
+    /// One line per reason with its payment count and total, or none.
+    ///
+    /// # Errors
+    /// Returns [`CliError`] when a total exceeds the supported range.
+    pub(super) fn left_out_note(&self) -> Result<Option<String>, CliError> {
+        let mut reasons = BTreeMap::<LeftOutReason, (i64, i64)>::new();
+        for row in &self.left_out {
+            let (count, total) = reasons.entry(row.reason).or_default();
+            add(count, row.payment_count)?;
+            let amount =
+                i64::try_from(row.total().amount().minor_units()).map_err(|_| super::overflow())?;
+            add(total, amount)?;
+        }
+        if reasons.is_empty() {
+            return Ok(None);
+        }
+        let mut note = String::from("Left out (--json lists payees and transactions):");
+        for (reason, (count, total)) in reasons {
+            let total = Money::from_minor(i128::from(total), self.threshold().currency());
+            let _ = write!(note, "\n- {reason}: {count} for {}", format_money(total));
+        }
+        Ok(Some(note))
+    }
 }
 
 /// Payments attributed to one recorded vendor.
@@ -89,6 +125,8 @@ pub struct VendorRow {
     pub payee_address: Option<String>,
     /// Number of payments counted for the payee.
     pub payment_count: i64,
+    /// Payee text on the payments, which can differ from the display name.
+    pub recorded_payees: BTreeSet<String>,
     #[serde(flatten)]
     total: MoneyField,
     meets_threshold: bool,
@@ -106,213 +144,126 @@ struct AccumulatedVendor {
     payee: String,
     tin: Option<String>,
     payee_address: Option<String>,
-    payment_count: i64,
-    total: i64,
+    tally: Tally,
+}
+
+/// Payments gathered into one report row.
+#[derive(Default)]
+pub(super) struct Tally {
+    pub(super) payment_count: i64,
+    pub(super) total: i64,
+    pub(super) recorded_payees: BTreeSet<String>,
+    pub(super) transaction_ids: Vec<TransactionId>,
+}
+
+impl Tally {
+    fn push(&mut self, posting: &Posting<'_>) -> Result<(), CliError> {
+        add(&mut self.total, posting.amount()?)?;
+        add(&mut self.payment_count, 1)?;
+        self.recorded_payees.extend(posting.text("payee"));
+        self.transaction_ids.push(posting.id);
+        Ok(())
+    }
 }
 
 pub(super) fn build(
-    entries: &[TaxEntry],
+    postings: &[Posting<'_>],
+    evidence: &Evidence,
+    period: Period,
     threshold: VendorThreshold,
 ) -> Result<VendorSummary, CliError> {
     let mut vendors = BTreeMap::new();
-    let mut grouped = BTreeMap::<TransactionId, Vec<&TaxEntry>>::new();
-    for entry in entries {
-        grouped.entry(entry.transaction_id).or_default().push(entry);
-    }
-    for lines in grouped.into_values() {
-        if !reportable_vendor_outflow(&lines)? {
-            continue;
-        }
-        let Some(identity) = vendor_identity(&lines)? else {
+    let mut skipped = BTreeMap::<_, Tally>::new();
+    for posting in postings
+        .iter()
+        .filter(|posting| (period.from()..=period.to()).contains(&posting.date))
+    {
+        let name = vendor_name(posting);
+        let reason = evidence.reason(posting)?;
+        let (Some((key, payee)), None) = (&name, reason) else {
+            // Without a payee, only money that was paid out is worth a look.
+            let reason = match (&name, reason) {
+                (None, Some(reason)) if !reason.moves_money() => continue,
+                (_, reason) => reason.unwrap_or(LeftOutReason::NoPayee),
+            };
+            skipped
+                .entry((name.map(|(_, payee)| payee), reason))
+                .or_default()
+                .push(posting)?;
             continue;
         };
-        let amount = lines
-            .iter()
-            .filter(|entry| entry.direction.is_debit())
-            .try_fold(0_i64, |total, entry| {
-                let mut next = total;
-                add(&mut next, entry.amount)?;
-                Ok::<_, CliError>(next)
-            })?;
-        if amount == 0 {
-            continue;
-        }
         let row = vendors
-            .entry(identity.key.clone())
+            .entry(key.clone())
             .or_insert_with(|| AccumulatedVendor {
-                payee: identity.payee.clone(),
+                payee: payee.clone(),
                 tin: None,
                 payee_address: None,
-                payment_count: 0,
-                total: 0,
+                tally: Tally::default(),
             });
-        merge_detail(
-            &mut row.tin,
-            identity.tin.as_deref(),
-            "tin",
-            &identity.payee,
-        )?;
-        merge_detail(
-            &mut row.payee_address,
-            identity.address.as_deref(),
-            "payee_address",
-            &identity.payee,
-        )?;
-        add(&mut row.total, amount)?;
-        add(&mut row.payment_count, 1)?;
+        if let Some(metadata) = &posting.metadata {
+            let tin = optional_detail(metadata, "tin", payee)?;
+            let address = optional_detail(metadata, "payee_address", payee)?;
+            merge_detail(&mut row.tin, tin, "tin", payee)?;
+            merge_detail(&mut row.payee_address, address, "payee_address", payee)?;
+        }
+        row.tally.push(posting)?;
     }
+    let (listed, below): (Vec<_>, Vec<_>) = vendors
+        .into_values()
+        .partition(|row| row.tally.total >= threshold.minor);
+    let mut vendors: Vec<_> = listed
+        .into_iter()
+        .map(|row| VendorRow {
+            payee: row.payee,
+            tin: row.tin,
+            payee_address: row.payee_address,
+            payment_count: row.tally.payment_count,
+            recorded_payees: row.tally.recorded_payees,
+            total: MoneyField::from_minor("total", row.tally.total, threshold.currency),
+            meets_threshold: true,
+        })
+        .collect();
+    vendors.sort_by(|left, right| left.payee.cmp(&right.payee));
+    let mut left_out: Vec<_> = skipped
+        .into_iter()
+        .map(|((payee, reason), tally)| LeftOutRow::new(payee, reason, tally, threshold.currency))
+        .chain(below.into_iter().map(|row| {
+            LeftOutRow::new(
+                Some(row.payee),
+                LeftOutReason::BelowThreshold,
+                row.tally,
+                threshold.currency,
+            )
+        }))
+        .collect();
+    left_out.sort_by(|left, right| (&left.payee, left.reason).cmp(&(&right.payee, right.reason)));
     Ok(VendorSummary {
         threshold: MoneyField::new("threshold", threshold.money()),
-        vendors: {
-            let mut rows: Vec<_> = vendors
-                .into_values()
-                .filter(|row| row.total >= threshold.minor)
-                .map(|row| VendorRow {
-                    payee: row.payee,
-                    tin: row.tin,
-                    payee_address: row.payee_address,
-                    payment_count: row.payment_count,
-                    total: MoneyField::new(
-                        "total",
-                        Money::from_minor(i128::from(row.total), threshold.currency),
-                    ),
-                    meets_threshold: true,
-                })
-                .collect();
-            rows.sort_by(|left, right| left.payee.cmp(&right.payee));
-            rows
-        },
+        vendors,
+        left_out,
     })
 }
 
-struct VendorIdentity {
-    key: String,
-    payee: String,
-    tin: Option<String>,
-    address: Option<String>,
-}
-
-fn reportable_vendor_outflow(lines: &[&TaxEntry]) -> Result<bool, CliError> {
-    if processor_settled(lines) {
-        return Ok(false);
-    }
-    // Classified cash settles the direction. Without it, a customer paying an
-    // invoice and a vendor being paid for equipment have the same shape.
-    if lines.iter().any(|entry| entry.is_cash) {
-        let mut paid = 0;
-        let mut received = 0;
-        for entry in lines.iter().filter(|entry| entry.is_cash) {
-            let side = if entry.direction.is_debit() {
-                &mut received
-            } else {
-                &mut paid
-            };
-            add(side, entry.amount)?;
-        }
-        return Ok(paid > received);
-    }
-    let credits_asset = lines.iter().any(|entry| {
-        entry.direction == DebitOrCredit::Credit && entry.account_type == AccountType::Asset
+/// Grouping key and display name: `vendor_id`, then party, then payee.
+fn vendor_name(posting: &Posting<'_>) -> Option<(String, String)> {
+    let payee = posting.text("payee");
+    let party = posting.vendor.map(|(id, name)| {
+        (
+            id,
+            name.map(normalize_payee).filter(|name| !name.is_empty()),
+        )
     });
-    let credits_revenue = lines.iter().any(|entry| {
-        entry.direction == DebitOrCredit::Credit && entry.account_type == AccountType::Revenue
-    });
-    let debits_asset = lines
-        .iter()
-        .any(|entry| entry.direction.is_debit() && entry.account_type == AccountType::Asset);
-    Ok(credits_asset && !(credits_revenue && debits_asset))
-}
-
-fn processor_settled(lines: &[&TaxEntry]) -> bool {
-    let Some(metadata) = lines.first().and_then(|entry| {
-        entry
-            .metadata
-            .as_deref()
-            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-    }) else {
-        return false;
-    };
-    matches!(
-        metadata
-            .get("payment_method")
-            .or_else(|| metadata.get("method"))
-            .and_then(Value::as_str),
-        Some("payment_card" | "third_party_network" | "card" | "tpso")
-    )
-}
-
-fn vendor_identity(lines: &[&TaxEntry]) -> Result<Option<VendorIdentity>, CliError> {
-    let first = lines.first().copied().ok_or_else(|| {
-        CliError::Validation("vendor report encountered a transaction with no entries".into())
-    })?;
-    let metadata = first
-        .metadata
-        .as_deref()
-        .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
-    let vendor_id = metadata
-        .as_ref()
-        .and_then(|value| optional_text(value, "vendor_id"))
-        .map(normalize_payee)
-        .filter(|value| !value.is_empty());
-    let payee = metadata
-        .as_ref()
-        .and_then(|value| optional_text(value, "payee"))
-        .map(normalize_payee)
-        .filter(|value| !value.is_empty());
-    let counterparty_id = first
-        .vendor_party_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(ToOwned::to_owned);
-    let counterparty_name = first
-        .vendor_party_name
-        .as_deref()
-        .map(normalize_payee)
-        .filter(|value| !value.is_empty());
-    let (key, display) = if let Some(vendor_id) = vendor_id {
+    if let Some(vendor_id) = posting.text("vendor_id") {
         let display = payee
-            .clone()
-            .or(counterparty_name.clone())
+            .or(party.and_then(|(_, name)| name))
             .unwrap_or_else(|| vendor_id.clone());
-        (format!("vendor_id:{vendor_id}"), display)
-    } else if let Some(counterparty_id) = counterparty_id {
-        let display = counterparty_name
-            .clone()
-            .or(payee.clone())
-            .unwrap_or(counterparty_id.clone());
-        (format!("party:{counterparty_id}"), display)
-    } else if let Some(payee) = payee.clone() {
-        (format!("payee:{payee}"), payee)
+        Some((format!("vendor_id:{vendor_id}"), display))
+    } else if let Some((id, name)) = party {
+        let display = name.or(payee).unwrap_or_else(|| id.to_owned());
+        Some((format!("party:{id}"), display))
     } else {
-        return Ok(None);
-    };
-    let tin = metadata
-        .as_ref()
-        .map(|value| optional_detail(value, "tin", &display))
-        .transpose()?
-        .flatten()
-        .map(ToOwned::to_owned);
-    let address = metadata
-        .as_ref()
-        .map(|value| optional_detail(value, "payee_address", &display))
-        .transpose()?
-        .flatten()
-        .map(ToOwned::to_owned);
-    Ok(Some(VendorIdentity {
-        key,
-        payee: display,
-        tin,
-        address,
-    }))
-}
-
-fn optional_text<'a>(metadata: &'a Value, key: &str) -> Option<&'a str> {
-    metadata
-        .get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
+        payee.map(|payee| (format!("payee:{payee}"), payee))
+    }
 }
 
 pub(super) fn normalize_payee(value: &str) -> String {
@@ -353,7 +304,7 @@ fn merge_detail(
     Ok(())
 }
 
-pub(super) fn render_table(report: &TaxReport<VendorSummary>) -> String {
+pub(super) fn render_table(report: &TaxReport<VendorSummary>) -> Result<String, CliError> {
     let mut table = Table::new();
     table.load_preset(comfy_table::presets::UTF8_FULL);
     table.set_header([
@@ -374,14 +325,19 @@ pub(super) fn render_table(report: &TaxReport<VendorSummary>) -> String {
             row.meets_threshold.to_string(),
         ]);
     }
-    format!(
+    let mut rendered = format!(
         "1099 vendor book summary ({} to {}) ({})\nThreshold: {} {}\nNot tax advice; not a filed form.\n\n{table}",
         report.period().from(),
         report.period().to(),
         report.currency(),
         report.summary.threshold.decimal(),
         report.currency()
-    )
+    );
+    if let Some(note) = report.summary.left_out_note()? {
+        rendered.push_str("\n\n");
+        rendered.push_str(&note);
+    }
+    Ok(rendered)
 }
 
 /// Export a typed vendor book summary using the CLI's CSV columns.
