@@ -1,22 +1,32 @@
 //! Stateless monthly loan calculator and audited payment helper.
 
 mod lender;
+pub(crate) mod wire;
 
-use crate::operation::Operation;
 use beankeeper::loan::{
     AmortizationSchedule, AnnualRate, LoanError, LoanPayment, LoanTerm, LoanTerms,
 };
-use beankeeper::types::{Amount, Currency, Money};
+use beankeeper::types::{AccountType, Amount, Currency, Money};
 use chrono::NaiveDate;
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 
+use super::posting_output::ProposalCreationJson;
+use super::txn::{PostingDraft, PostingLine, PostingOutcome, PostingRequest};
 use crate::cli::{
     Cli, LoanCalculationArgs, LoanCommand, LoanPayArgs, OutputFormat, require_company,
     resolve_format,
 };
+use crate::db::{
+    Actor, Db, PostResult,
+    companies::{Company, CompanySlug},
+    proposals::ProposalCreation,
+    transactions::ConflictStrategy,
+};
 use crate::error::CliError;
+use crate::operation::Operation;
 use crate::output::amounts::MoneyField;
-use crate::output::json;
+use crate::output::json::{self, Pagination};
+use crate::request::LedgerRequest;
 
 #[derive(Serialize)]
 struct PaymentData {
@@ -46,8 +56,9 @@ impl PaymentData {
     }
 }
 
+/// A loan's totals and its payments.
 #[derive(Serialize)]
-struct ScheduleData {
+pub struct ScheduleData {
     currency: Currency,
     #[serde(flatten)]
     principal: MoneyField,
@@ -94,6 +105,46 @@ impl ScheduleData {
                 .collect::<Result<_, _>>()?,
         })
     }
+
+    /// Keep one page of payments. The totals still describe the whole loan.
+    fn page(mut self, page: &SchedulePage) -> (Self, Pagination) {
+        let total = self.payments.len();
+        let (limit, offset) = (i64::from(page.limit), i64::from(page.offset));
+        self.payments
+            .retain(|row| (offset + 1..=offset + limit).contains(&i64::from(row.number)));
+        let total = i64::try_from(total).unwrap_or(i64::MAX);
+        let pagination =
+            Pagination::new(limit, offset, self.payments.len(), total).with_next_offset();
+        (self, pagination)
+    }
+
+    fn render(&self, cli: &Cli) -> Result<(), CliError> {
+        match resolve_format(None, cli) {
+            OutputFormat::Json => println!(
+                "{}",
+                json::envelope_ok(cli.meta(Operation::LoanSchedule, None), self)?
+            ),
+            _ if cli.verbosity.quiet => {}
+            OutputFormat::Csv => print_csv(&self.payments)?,
+            OutputFormat::Table => {
+                // Only a lender's schedule has no stated rate.
+                let label = if self.annual_rate.is_some() {
+                    "Monthly payment"
+                } else {
+                    "First payment"
+                };
+                println!(
+                    "{label}: {} {}; total interest: {}; total paid: {}",
+                    self.regular_payment.decimal(),
+                    self.currency,
+                    self.total_interest.decimal(),
+                    self.total_paid.decimal()
+                );
+                print_table(&self.payments);
+            }
+        }
+        Ok(())
+    }
 }
 
 fn validation(error: impl std::fmt::Display) -> CliError {
@@ -107,49 +158,317 @@ fn checked_money(amount: Amount, currency: Currency) -> Result<Money, CliError> 
     Ok(Money::new(amount, currency))
 }
 
-fn calculate(args: &LoanCalculationArgs) -> Result<(Currency, ScheduleData), CliError> {
-    let currency = crate::request::CurrencySetting::from(args.currency).try_into()?;
-    let schedule = match &args.lender_schedule {
-        Some(source) => {
-            let schedule = lender::read(&source.read_text()?, currency)?;
-            ScheduleData::new(&schedule, None, schedule.payments.len(), currency)?
-        }
-        None => amortize(args, currency)?,
-    };
-    Ok((currency, schedule))
+/// Loan figures as a transport supplies them, before parsing.
+struct Terms<'a> {
+    principal: &'a str,
+    rate: &'a str,
+    months: Option<u32>,
+    payment: Option<&'a str>,
 }
 
-fn amortize(args: &LoanCalculationArgs, currency: Currency) -> Result<ScheduleData, CliError> {
-    let (Some(principal), Some(rate)) = (&args.principal, &args.rate) else {
-        return Err(CliError::Usage(
-            "loan terms need --principal and --rate, or use --lender-schedule".into(),
-        ));
-    };
-    let amount = |raw: &str| {
-        super::txn::parse_amount_to_minor(raw, currency)
-            .map(|minor_units| Amount::new(i128::from(minor_units)))
-    };
-    let principal = amount(principal)?;
-    let rate: AnnualRate = rate.parse().map_err(validation)?;
-    let payment = args.payment.as_deref().map(amount).transpose()?;
-    let term = match (args.months, payment) {
-        (Some(months), _) => LoanTerm::new(months),
-        (None, Some(payment)) => LoanTerm::to_repay(principal, rate, payment),
-        (None, None) => {
-            return Err(CliError::Usage(
-                "loan terms need --months or --payment".into(),
-            ));
+/// Where a loan's payments come from.
+enum LoanSource<'a> {
+    /// CSV text of the lender's own schedule.
+    Lender(&'a str),
+    Terms(Terms<'a>),
+}
+
+impl LoanSource<'_> {
+    fn calculate(&self, currency: Currency) -> Result<ScheduleData, CliError> {
+        match self {
+            Self::Lender(content) => {
+                let schedule = lender::read(content, currency)?;
+                ScheduleData::new(&schedule, None, schedule.payments.len(), currency)
+            }
+            Self::Terms(terms) => terms.amortize(currency),
         }
     }
-    .map_err(validation)?;
-    let terms = LoanTerms::new(principal, rate, term).map_err(validation)?;
-    let schedule = match payment {
-        Some(payment) => terms.schedule_with_payment(payment),
-        None => terms.schedule(),
+}
+
+impl Terms<'_> {
+    fn amortize(&self, currency: Currency) -> Result<ScheduleData, CliError> {
+        let amount = |raw: &str| {
+            super::txn::parse_amount_to_minor(raw, currency)
+                .map(|minor_units| Amount::new(i128::from(minor_units)))
+        };
+        let principal = amount(self.principal)?;
+        let rate: AnnualRate = self.rate.parse().map_err(validation)?;
+        let payment = self.payment.map(amount).transpose()?;
+        let term = match (self.months, payment) {
+            (Some(months), _) => LoanTerm::new(months),
+            (None, Some(payment)) => LoanTerm::to_repay(principal, rate, payment),
+            (None, None) => {
+                return Err(CliError::Usage("loan terms need months or payment".into()));
+            }
+        }
+        .map_err(validation)?;
+        let terms = LoanTerms::new(principal, rate, term).map_err(validation)?;
+        let schedule = match payment {
+            Some(payment) => terms.schedule_with_payment(payment),
+            None => terms.schedule(),
+        }
+        .map_err(validation)?;
+        let months = usize::try_from(term.months()).map_err(validation)?;
+        ScheduleData::new(&schedule, Some(rate), months, currency)
     }
-    .map_err(validation)?;
-    let months = usize::try_from(term.months()).map_err(validation)?;
-    ScheduleData::new(&schedule, Some(rate), months, currency)
+}
+
+fn calculate(args: &LoanCalculationArgs) -> Result<ScheduleData, CliError> {
+    let currency = crate::request::CurrencySetting::from(args.currency).try_into()?;
+    match (&args.lender_schedule, &args.principal, &args.rate) {
+        (Some(source), ..) => LoanSource::Lender(&source.read_text()?).calculate(currency),
+        (None, Some(principal), Some(rate)) => LoanSource::Terms(Terms {
+            principal,
+            rate,
+            months: args.months,
+            payment: args.payment.as_deref(),
+        })
+        .calculate(currency),
+        (None, ..) => Err(CliError::Usage(
+            "loan terms need --principal and --rate, or use --lender-schedule".into(),
+        )),
+    }
+}
+
+/// The payment to record and the accounts it moves between.
+struct PaymentOrder {
+    number: u32,
+    liability: String,
+    interest_account: String,
+    paying_account: String,
+    date: Option<NaiveDate>,
+    reference: String,
+    on_conflict: ConflictStrategy,
+}
+
+impl From<&LoanPayArgs> for PaymentOrder {
+    fn from(args: &LoanPayArgs) -> Self {
+        Self {
+            number: args.payment_number,
+            liability: args.liability.clone(),
+            interest_account: args.interest_account.clone(),
+            paying_account: args.paying_account.clone(),
+            date: args.date.map(Into::into),
+            reference: args.reference.clone(),
+            on_conflict: args.on_conflict.into(),
+        }
+    }
+}
+
+impl PaymentOrder {
+    /// Take the split and any missing date from the loan's schedule.
+    fn for_loan(self, schedule: ScheduleData) -> Result<ScheduledPayment, CliError> {
+        let count = schedule.payments.len();
+        let row = schedule
+            .payments
+            .into_iter()
+            .find(|row| row.number == self.number)
+            .ok_or_else(|| {
+                CliError::Validation(format!(
+                    "payment number must be from 1 to {count} for this loan"
+                ))
+            })?;
+        let date = self
+            .date
+            .or(row.due_on)
+            .ok_or_else(|| CliError::Usage("supply the payment date".into()))?;
+        Ok(ScheduledPayment {
+            currency: schedule.currency,
+            row,
+            date,
+            order: self,
+        })
+    }
+}
+
+/// One payment of a calculated or lender's schedule, ready to post.
+pub struct ScheduledPayment {
+    currency: Currency,
+    row: PaymentData,
+    date: NaiveDate,
+    order: PaymentOrder,
+}
+
+impl ScheduledPayment {
+    fn check_accounts(&self, company: &Company<'_>) -> Result<(), CliError> {
+        for (code, expected) in [
+            (&self.order.liability, AccountType::Liability),
+            (&self.order.interest_account, AccountType::Expense),
+            (&self.order.paying_account, AccountType::Asset),
+        ] {
+            let account = crate::db::accounts::get_account(company, code)?;
+            if account.account_type != expected {
+                return Err(CliError::Validation(format!(
+                    "loan account '{code}' must have type {}, found {}",
+                    expected.code(),
+                    account.account_type.code()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn posting(&self) -> Result<PostingRequest, CliError> {
+        let Self { row, order, .. } = self;
+        let line = |code: &str, amount: MoneyField| {
+            Ok::<_, CliError>(PostingLine {
+                account_code: super::txn::account_code(code)?,
+                amount: Amount::new(amount.minor_units()).try_into()?,
+                memo: None,
+            })
+        };
+        let debit = [
+            (&order.liability, row.principal),
+            (&order.interest_account, row.interest),
+        ]
+        .into_iter()
+        .filter(|(_, amount)| amount.minor_units() > 0)
+        .map(|(code, amount)| line(code, amount))
+        .collect::<Result<Vec<_>, _>>()?;
+        let credit = vec![line(&order.paying_account, row.payment)?];
+        let reference = order
+            .reference
+            .parse()
+            .map_err(|error| CliError::Validation(format!("invalid reference: {error}")))?;
+        PostingRequest::try_from(PostingDraft {
+            status: crate::db::holds::EntryStatus::default(),
+            description: format!("Loan payment {} ({})", row.number, order.reference.trim()),
+            debit,
+            credit,
+            metadata: None,
+            annotations: Vec::new(),
+            currency: self.currency,
+            date: self.date.into(),
+            correlate: None,
+            reference: Some(reference),
+            on_conflict: order.on_conflict,
+            tax: std::collections::HashMap::new(),
+        })
+    }
+}
+
+/// The payments to return from a schedule.
+pub struct SchedulePage {
+    limit: u32,
+    offset: u32,
+}
+
+/// A loan calculation, or one payment for a single company.
+pub enum LoanRequest {
+    /// Return one page of a calculated or lender's schedule.
+    Schedule(Box<ScheduleData>, SchedulePage),
+    /// Post one payment, or propose it with proposal-only access.
+    Pay(CompanySlug, Box<ScheduledPayment>),
+}
+
+/// A loan schedule page or the outcome of a payment.
+pub enum LoanResponse {
+    /// Totals for the whole loan and the requested payments.
+    Schedule(Box<ScheduleData>, Pagination),
+    /// The posted, proposed or skipped payment.
+    Payment(CompanySlug, PaymentOutcome),
+}
+
+/// The ledger's answer to one payment.
+pub struct PaymentOutcome(PostingOutcome);
+
+impl LoanRequest {
+    pub(crate) const fn operation(&self) -> Operation {
+        match self {
+            Self::Schedule(..) => Operation::LoanSchedule,
+            Self::Pay(..) => Operation::LoanPay,
+        }
+    }
+
+    pub(crate) fn execute(self, db: &Db, actor: &Actor) -> Result<LoanResponse, CliError> {
+        match self {
+            Self::Schedule(schedule, page) => {
+                let (schedule, pagination) = schedule.page(&page);
+                Ok(LoanResponse::Schedule(Box::new(schedule), pagination))
+            }
+            Self::Pay(company, payment) => {
+                payment.check_accounts(&Company::bind(db.read(), company.clone())?)?;
+                let outcome =
+                    super::txn::execute_posting(db, &company, &payment.posting()?, actor)?;
+                Ok(LoanResponse::Payment(company, PaymentOutcome(outcome)))
+            }
+        }
+    }
+}
+
+impl LoanResponse {
+    pub(crate) const fn pagination(&self) -> Option<&Pagination> {
+        match self {
+            Self::Schedule(_, pagination) => Some(pagination),
+            Self::Payment(..) => None,
+        }
+    }
+
+    pub(crate) fn render(&self, cli: &Cli) -> Result<(), CliError> {
+        match self {
+            Self::Schedule(schedule, _) => schedule.render(cli),
+            Self::Payment(company, outcome) => outcome.render(cli, company),
+        }
+    }
+}
+
+impl Serialize for LoanResponse {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Schedule(schedule, _) => schedule.serialize(serializer),
+            Self::Payment(_, outcome) => outcome.serialize(serializer),
+        }
+    }
+}
+
+impl Serialize for PaymentOutcome {
+    // On a skipped reference the existing transaction may have different terms;
+    // return only its identity/status, never claim that it contains this split.
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match &self.0 {
+            PostingOutcome::Posted(result) => {
+                json::post_result_payload(*result).serialize(serializer)
+            }
+            PostingOutcome::Proposed(result) => ProposalCreationJson(result).serialize(serializer),
+        }
+    }
+}
+
+impl PaymentOutcome {
+    fn render(&self, cli: &Cli, company: &CompanySlug) -> Result<(), CliError> {
+        let format = resolve_format(None, cli);
+        if format == OutputFormat::Json {
+            let meta = cli.meta(Operation::LoanPay, Some(company.as_str()));
+            println!("{}", json::envelope_ok(meta, self)?);
+            return Ok(());
+        }
+        if cli.verbosity.quiet {
+            return Ok(());
+        }
+        let (kind, id, status) = match &self.0 {
+            PostingOutcome::Posted(PostResult::Created(id)) => {
+                ("transaction #", id.to_string(), "created")
+            }
+            PostingOutcome::Proposed(ProposalCreation::Created(proposal)) => {
+                ("proposal ", proposal.id.to_string(), "proposed")
+            }
+            PostingOutcome::Posted(PostResult::Skipped(id))
+            | PostingOutcome::Proposed(ProposalCreation::Skipped(id)) => {
+                ("transaction #", id.to_string(), "skipped")
+            }
+        };
+        if format == OutputFormat::Table {
+            println!("{status} {kind}{id}");
+            return Ok(());
+        }
+        let mut writer = csv::Writer::from_writer(std::io::stdout());
+        writer
+            .write_record(["id", "status"])
+            .and_then(|()| writer.write_record([id.as_str(), status]))
+            .map_err(|error| CliError::General(error.to_string()))?;
+        writer.flush()?;
+        Ok(())
+    }
 }
 
 /// Run the database-free calculator or a company-scoped audited payment.
@@ -159,137 +478,16 @@ fn amortize(args: &LoanCalculationArgs, currency: Currency) -> Result<ScheduleDa
 /// generated schedule, invalid dates/references, or failed audited postings.
 pub fn run(cli: &Cli, command: &LoanCommand) -> Result<(), CliError> {
     match command {
-        LoanCommand::Schedule(args) => {
-            let (currency, schedule) = calculate(args)?;
-            if cli.verbosity.quiet && resolve_format(None, cli) != OutputFormat::Json {
-                return Ok(());
-            }
-            match resolve_format(None, cli) {
-                OutputFormat::Json => println!(
-                    "{}",
-                    json::envelope_ok(cli.meta(Operation::LoanSchedule, None), &schedule,)?
-                ),
-                OutputFormat::Csv => print_csv(&schedule.payments)?,
-                OutputFormat::Table => {
-                    let label = if args.lender_schedule.is_some() {
-                        "First payment"
-                    } else {
-                        "Monthly payment"
-                    };
-                    println!(
-                        "{label}: {} {currency}; total interest: {}; total paid: {}",
-                        schedule.regular_payment.decimal(),
-                        schedule.total_interest.decimal(),
-                        schedule.total_paid.decimal()
-                    );
-                    print_table(&schedule.payments);
-                }
-            }
-            Ok(())
-        }
-        LoanCommand::Pay(args) => pay(cli, args),
-    }
-}
-
-fn pay(cli: &Cli, args: &LoanPayArgs) -> Result<(), CliError> {
-    let (currency, schedule) = calculate(&args.terms)?;
-    let row = schedule
-        .payments
-        .iter()
-        .find(|row| row.number == args.payment_number)
-        .ok_or_else(|| {
-            CliError::Validation(format!(
-                "payment number must be from 1 to {} for this loan",
-                schedule.payments.len()
-            ))
-        })?;
-    let date = args
-        .date
-        .or_else(|| row.due_on.map(Into::into))
-        .ok_or_else(|| CliError::Usage("supply the payment date with --date".into()))?;
-    let slug = require_company(cli)?;
-    let company = slug.as_str();
-    let db = cli.command_db()?;
-    let scope = crate::db::companies::Company::bind(db.read(), slug.clone())?;
-    for (code, expected) in [
-        (&args.liability, beankeeper::types::AccountType::Liability),
-        (
-            &args.interest_account,
-            beankeeper::types::AccountType::Expense,
-        ),
-        (&args.paying_account, beankeeper::types::AccountType::Asset),
-    ] {
-        let account = crate::db::accounts::get_account(&scope, code)?;
-        if account.account_type != expected {
-            return Err(CliError::Validation(format!(
-                "loan account '{code}' must have type {}, found {}",
-                expected.code(),
-                account.account_type.code()
-            )));
+        LoanCommand::Schedule(args) => calculate(args)?.render(cli),
+        LoanCommand::Pay(args) => {
+            let payment = PaymentOrder::from(args).for_loan(calculate(&args.terms)?)?;
+            let company = require_company(cli)?.clone();
+            let db = cli.command_db()?;
+            LedgerRequest::Loan(LoanRequest::Pay(company, Box::new(payment)))
+                .execute(&db, &cli.principal())?
+                .render(cli, None)
         }
     }
-    let line = |code: &str, amount: MoneyField| {
-        Ok::<_, CliError>(super::txn::PostingLine {
-            account_code: super::txn::account_code(code)?,
-            amount: beankeeper::types::Amount::new(amount.minor_units()).try_into()?,
-            memo: None,
-        })
-    };
-    let debit = [
-        (&args.liability, row.principal),
-        (&args.interest_account, row.interest),
-    ]
-    .into_iter()
-    .filter(|(_, amount)| amount.minor_units() > 0)
-    .map(|(code, amount)| line(code, amount))
-    .collect::<Result<Vec<_>, _>>()?;
-    let credit = vec![line(&args.paying_account, row.payment)?];
-    let reference = args
-        .reference
-        .parse()
-        .map_err(|error| CliError::Validation(format!("invalid reference: {error}")))?;
-    let post = super::txn::PostingRequest::try_from(super::txn::PostingDraft {
-        status: crate::db::holds::EntryStatus::default(),
-        description: format!("Loan payment {} ({})", row.number, args.reference.trim()),
-        debit,
-        credit,
-        metadata: None,
-        annotations: Vec::new(),
-        currency,
-        date: date.into(),
-        correlate: None,
-        reference: Some(reference),
-        on_conflict: args.on_conflict.into(),
-        tax: std::collections::HashMap::new(),
-    })?;
-    let result = super::txn::execute_direct_posting(&db, slug, &post, &cli.principal())?;
-    // On a skipped reference the existing transaction may have different terms;
-    // return only its identity/status, never claim that it contains this split.
-    if cli.verbosity.quiet && resolve_format(None, cli) != OutputFormat::Json {
-        return Ok(());
-    }
-    let (id, status) = match result {
-        crate::db::PostResult::Created(id) => (id, "created"),
-        crate::db::PostResult::Skipped(id) => (id, "skipped"),
-    };
-    match resolve_format(None, cli) {
-        OutputFormat::Json => println!(
-            "{}",
-            json::render_post_result(result, cli.meta(Operation::LoanPay, Some(company)))?
-        ),
-        OutputFormat::Table => println!("{status} transaction #{id}"),
-        OutputFormat::Csv => {
-            let mut writer = csv::Writer::from_writer(std::io::stdout());
-            writer
-                .write_record(["id", "status"])
-                .map_err(|error| CliError::General(error.to_string()))?;
-            writer
-                .write_record([id.to_string(), status.to_owned()])
-                .map_err(|error| CliError::General(error.to_string()))?;
-            writer.flush()?;
-        }
-    }
-    Ok(())
 }
 
 fn print_csv(rows: &[PaymentData]) -> Result<(), CliError> {

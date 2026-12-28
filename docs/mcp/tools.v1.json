@@ -5969,6 +5969,191 @@
       "additionalProperties": false,
       "type": "object"
     },
+    "loan_pay": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "company": {
+          "pattern": "^[a-z0-9][a-z0-9-]{0,63}$",
+          "type": "string"
+        },
+        "date": {
+          "format": "date",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "interest_account": {
+          "pattern": "^[0-9.-]+$",
+          "type": "string"
+        },
+        "liability": {
+          "pattern": "^[0-9.-]+$",
+          "type": "string"
+        },
+        "loan": {
+          "additionalProperties": false,
+          "properties": {
+            "currency": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "lender_schedule_csv": {
+              "maxLength": 131072,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "months": {
+              "format": "uint32",
+              "maximum": 1200,
+              "minimum": 1,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "payment": {
+              "pattern": "^[+-]?[0-9]+(\\.[0-9]*)?$",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "principal": {
+              "pattern": "^[+-]?[0-9]+(\\.[0-9]*)?$",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "rate": {
+              "pattern": "^[0-9]+(\\.[0-9]{1,4})?$",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "on_conflict": {
+          "enum": [
+            "error",
+            "skip",
+            null
+          ],
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "paying_account": {
+          "pattern": "^[0-9.-]+$",
+          "type": "string"
+        },
+        "payment_number": {
+          "format": "uint32",
+          "maximum": 1200,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "reference": {
+          "pattern": "\\S",
+          "type": "string"
+        }
+      },
+      "required": [
+        "company",
+        "loan",
+        "payment_number",
+        "liability",
+        "interest_account",
+        "paying_account",
+        "reference"
+      ],
+      "type": "object"
+    },
+    "loan_schedule": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "limit": {
+          "format": "uint32",
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "loan": {
+          "additionalProperties": false,
+          "properties": {
+            "currency": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "lender_schedule_csv": {
+              "maxLength": 131072,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "months": {
+              "format": "uint32",
+              "maximum": 1200,
+              "minimum": 1,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "payment": {
+              "pattern": "^[+-]?[0-9]+(\\.[0-9]*)?$",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "principal": {
+              "pattern": "^[+-]?[0-9]+(\\.[0-9]*)?$",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "rate": {
+              "pattern": "^[0-9]+(\\.[0-9]{1,4})?$",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "offset": {
+          "default": 0,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "loan"
+      ],
+      "type": "object"
+    },
     "owner_basis_setup": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,

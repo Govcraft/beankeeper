@@ -56,6 +56,9 @@ mod inventory;
 #[path = "mcp_stdio/journal_import.rs"]
 mod journal_import;
 
+#[path = "mcp_stdio/loan.rs"]
+mod loan;
+
 #[path = "mcp_stdio/onboarding.rs"]
 mod onboarding;
 
@@ -959,6 +962,8 @@ const LEDGER_TOOLS: &[&str] = &[
     "expense_claim_void",
     "expense_claim_show",
     "expense_claim_list",
+    "loan_schedule",
+    "loan_pay",
     "payroll_preview",
     "payroll_import",
     "payroll_fund",
@@ -1751,11 +1756,13 @@ fn read_only_router_omits_writes_and_rejects_direct_write_calls() -> TestResult 
     client.initialize()?;
     let listed = client.request("tools/list", &json!({}))?;
     let names = tool_names(&listed)?;
-    assert_eq!(names.len(), 76);
+    assert_eq!(names.len(), 77);
     assert_collection_read_only_tools(&names);
     assert!(names.contains("tax_list"));
     assert!(names.contains("tax_report"));
     assert!(!names.contains("tax_configure"));
+    assert!(names.contains("loan_schedule"));
+    assert!(!names.contains("loan_pay"));
     assert!(names.contains("payroll_preview"));
     assert!(names.contains("payroll_show"));
     assert!(!names.contains("payroll_import"));
@@ -3475,7 +3482,9 @@ fn enforced_read_session_filters_tools_and_rechecks_revocation() -> TestResult {
     let mut client = identity_client(&path, &passphrase_file, Some(token), false)?;
     let listed = client.request("tools/list", &json!({}))?;
     let names = tool_names(&listed)?;
-    assert_eq!(names.len(), 76);
+    assert_eq!(names.len(), 77);
+    assert!(names.contains("loan_schedule"));
+    assert!(!names.contains("loan_pay"));
     assert!(names.contains("payroll_preview"));
     assert!(names.contains("payroll_show"));
     assert!(!names.contains("payroll_import"));
@@ -3675,7 +3684,9 @@ fn enforced_post_session_and_process_read_only_ceiling_remain_independent() -> T
     let mut reader = identity_client(&path, &passphrase_file, Some(token), true)?;
     let listed = reader.request("tools/list", &json!({}))?;
     let names = tool_names(&listed)?;
-    assert_eq!(names.len(), 76);
+    assert_eq!(names.len(), 77);
+    assert!(names.contains("loan_schedule"));
+    assert!(!names.contains("loan_pay"));
     assert!(names.contains("payroll_preview"));
     assert!(names.contains("payroll_show"));
     assert!(!names.contains("payroll_import"));

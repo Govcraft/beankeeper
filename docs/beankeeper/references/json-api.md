@@ -295,7 +295,11 @@ is `333`, `333`, `334`; balances are `667`, `334`, `0`.
 `loan.pay` uses the `txn post` result schema below with command `loan.pay` and
 the resolved company. A duplicate skipped reference returns the existing
 transaction identity without attaching the newly calculated split. Read
-`txn show` to inspect the actual posted entries.
+`txn show` to inspect the actual posted entries. Propose-only access returns the
+pending proposal described under `txn post`.
+
+MCP `loan_schedule` and `loan_pay` return the same `data`. `loan_schedule` limits
+`payments` to 60 by default and reports the rest in `_meta.pagination`.
 
 ### `txn post`
 
