@@ -351,3 +351,41 @@ fn check_funding(db: &Path, payroll: &Value) -> Result<(), Box<dyn Error>> {
     run(bk(db)?.arg("verify"))?;
     Ok(())
 }
+
+#[test]
+fn statement_list_leaves_out_imported_payroll_liabilities() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let db = tmp.path().join("books.db");
+    let source = tmp.path().join("run.json");
+    books(&db)?;
+    fs::write(&source, serde_json::to_vec(&payroll())?)?;
+    let reviewed = run(&mut preview(&db, &source)?)?;
+    run(&mut import(&db, &source, &reviewed["data"]["digest"])?)?;
+    // A liability that no payroll run posted to may still get statements.
+    run(bk(&db)?.args([
+        "--company",
+        "acme",
+        "txn",
+        "post",
+        "-d",
+        "Loan",
+        "--date",
+        "2026-01-20",
+        "--debit",
+        "1000:50",
+        "--credit",
+        "2200:50",
+    ]))?;
+    let listed = run(bk(&db)?.args(["--company", "acme", "reconcile", "list"]))?;
+    let accounts = |key: &str| -> Vec<&str> {
+        listed["data"][key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|row| row["account"].as_str())
+            .collect()
+    };
+    assert_eq!(accounts("unreconciled_months"), ["1000", "2200"]);
+    assert_eq!(accounts("accounts_without_statements"), ["2000", "2100"]);
+    Ok(())
+}

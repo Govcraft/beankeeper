@@ -241,7 +241,7 @@ impl CompletedStatement {
 }
 
 /// Statements (including undone receipts), finished periods still due, and
-/// accounts with activity that have never been matched to a statement.
+/// accounts with activity that cannot get a statement.
 #[derive(Serialize)]
 pub struct StatementList {
     message: String,

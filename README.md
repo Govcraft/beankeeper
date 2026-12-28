@@ -1875,11 +1875,12 @@ restore the promoted clearings and, with admin authority, restore the prior
 cutoff if the statement still controls it. Undo later statements for the same
 account and currency first. Statement history remains available in
 `reconcile list`, which also shows periods that still need a statement, following
-each account's closing day. It asks only for accounts that get statements: cash
-accounts, accounts with a bank feed, and any account you have cleared or
-reconciled before. Other asset and liability accounts with activity, such as
-accumulated depreciation or a card you have not started matching, are named once
-under `accounts_without_statements`.
+each account's closing day. It asks about every asset and liability account with
+activity unless your records show that the account cannot get a statement: the
+cost and accumulated depreciation accounts of registered fixed assets, inventory
+accounts, liabilities from payroll imports, and VAT accounts. Those are named
+once under `accounts_without_statements`. An account that is classified as cash,
+has a bank feed, or has cleared or reconciled activity stays on the list.
 
 Managed agents with posting access can run `txn_clear` and
 `reconcile_statement`. The existing `ledger/reconcile` grant also supports

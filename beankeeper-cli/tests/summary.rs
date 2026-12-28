@@ -515,13 +515,13 @@ fn statement_attention_names_accounts_and_months_newest_first() -> TestResult {
     ledger.post("2024-02-12", "1200:10", "4000:10", "USD")?;
     ledger.post("2024-03-12", "1000:10", "4000:10", "USD")?;
     ledger.post("2024-01-12", "1000:10", "4000:10", "EUR")?;
-    // Equipment never gets a statement, so its activity asks for nothing.
     let report = ledger.summary(&["--to", "2024-03-31", "--currency", "USD"])?;
     let item = &report["data"]["needs_attention"]["items"]["unreconciled_months"];
-    assert_eq!(item["count"], 2);
+    assert_eq!(item["count"], 3);
     let months = item["months"].as_array().ok_or("missing months")?;
     let messages = [
         "Cash (1000, USD) needs its February 2024 statement checked.",
+        "Equipment (1200, USD) needs its February 2024 statement checked.",
         "Cash (1000, USD) needs its December 2023 statement checked.",
     ];
     let plain = ledger.ok(&["summary", "--to", "2024-03-31", "--currency", "USD"])?;
@@ -534,7 +534,7 @@ fn statement_attention_names_accounts_and_months_newest_first() -> TestResult {
         previous = position;
     }
     assert_eq!(months[0]["period_end"], "2024-02-29");
-    assert!(!plain.contains("2 unreconciled months"));
+    assert!(!plain.contains("3 unreconciled months"));
     let csv = ledger.ok(&[
         "summary",
         "--to",

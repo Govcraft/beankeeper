@@ -393,3 +393,18 @@ fn concurrent_issues_and_closed_or_backdated_changes_preserve_fifo_capacity()
     book.data(&["verify"])?;
     Ok(())
 }
+
+#[test]
+fn statement_list_leaves_out_inventory_accounts() -> Result<(), TestError> {
+    let book = Ledger::new()?;
+    book.receipt("received", "2026-01-02", "1", 650)?;
+    let list = book.data(&["reconcile", "list"])?;
+    assert_eq!(list["unreconciled_months"], json!([]));
+    let accounts = list["accounts_without_statements"]
+        .as_array()
+        .ok_or("missing accounts")?;
+    assert_eq!(accounts.len(), 2);
+    assert_eq!(accounts[0]["account"], "1300");
+    assert_eq!(accounts[1]["account"], "2100");
+    Ok(())
+}

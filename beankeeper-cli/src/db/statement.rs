@@ -11,7 +11,11 @@ use rusqlite::{
 use serde::{Deserialize, Serialize};
 
 use super::{
-    companies::CompanySlug, connection::ReadConn, ids::EntryId, periods::PeriodDate, schema,
+    companies::CompanySlug,
+    connection::ReadConn,
+    ids::EntryId,
+    periods::PeriodDate,
+    schema::{self, SchemaVersion},
 };
 use crate::{
     commands::{reference::TransactionReference, txn::MajorAmount},
@@ -437,7 +441,7 @@ impl UnreconciledMonth {
     }
 }
 
-/// An asset or liability account with activity but no sign that it gets statements.
+/// An active account that the books show cannot get a statement.
 #[derive(Debug, Serialize)]
 pub struct UntrackedAccount {
     account: AccountCode,
@@ -449,36 +453,81 @@ impl fmt::Display for UntrackedAccount {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{} ({}, {}) has never been matched to a statement.",
+            "{} ({}, {}) does not get statements.",
             self.account_name, self.account, self.currency,
         )
     }
 }
 
-/// Whether account `a` gets statements: it holds cash, has a bank feed, or has
-/// been cleared against or completed a statement before.
-fn receives_statements(reader: ReadConn<'_>) -> Result<String, CliError> {
+/// SQL for the codes of company `?1`'s accounts that cannot get a statement.
+///
+/// Only a recorded role proves that: fixed asset cost and accumulated
+/// depreciation, inventory, imported payroll liabilities and VAT. The control
+/// account of an invoice or bill is no proof, since it can be a credit card. An
+/// account that holds cash, has a bank feed, or has been matched to a statement
+/// gets them whatever its role.
+fn accounts_without_statements(reader: ReadConn<'_>) -> Result<String, CliError> {
     let version = reader.schema_version()?;
-    let mut evidence = vec![
-        "EXISTS (SELECT 1 FROM entries cleared JOIN entry_clearings c ON c.entry_id = cleared.id
-                 WHERE cleared.company_slug = a.company_slug AND cleared.account_code = a.code)",
-    ];
-    if version >= schema::STATEMENT_RECONCILIATION_SCHEMA_VERSION {
-        evidence.push(
-            "EXISTS (SELECT 1 FROM statement_reconciliations s
-                     WHERE s.company_slug = a.company_slug AND s.account = a.code)",
-        );
-    }
-    if version >= schema::CASH_CLASS_SCHEMA_VERSION {
-        evidence.push("a.cash_class IN ('cash', 'cash_equivalent')");
-    }
-    if version >= schema::BANK_FEED_SCHEMA_VERSION {
-        evidence.push(
-            "EXISTS (SELECT 1 FROM bank_feed_connections feed
-                     WHERE feed.company_slug = a.company_slug AND feed.account_code = a.code)",
-        );
-    }
-    Ok(format!("({})", evidence.join(" OR ")))
+    let recorded = |sources: &[(SchemaVersion, &str)]| {
+        sources
+            .iter()
+            .filter(|(since, _)| version >= *since)
+            .map(|(_, source)| *source)
+            .collect::<Vec<_>>()
+            .join(" UNION ")
+    };
+    let roles = recorded(&[
+        (
+            schema::PAYROLL_SCHEMA_VERSION,
+            "SELECT e.account_code FROM payroll_runs r
+             JOIN entries e ON e.transaction_id = r.transaction_id
+             WHERE r.company_slug = ?1",
+        ),
+        (
+            schema::FIXED_ASSETS_SCHEMA_VERSION,
+            "SELECT cost_account FROM fixed_assets WHERE company_slug = ?1
+             UNION SELECT accumulated_account FROM fixed_assets WHERE company_slug = ?1",
+        ),
+        (
+            schema::VAT_SCHEMA_VERSION,
+            "SELECT json_extract(payload, '$.terms.output_account') FROM vat_rate_revisions
+             WHERE company_slug = ?1
+             UNION SELECT json_extract(payload, '$.terms.input_account') FROM vat_rate_revisions
+             WHERE company_slug = ?1",
+        ),
+        (
+            schema::INVENTORY_SCHEMA_VERSION,
+            "SELECT stock_account FROM inventory_items WHERE company_slug = ?1
+             UNION SELECT grni_account FROM inventory_items WHERE company_slug = ?1",
+        ),
+    ]);
+    let statements = recorded(&[
+        (
+            schema::STATEMENT_BATCH_SCHEMA_VERSION,
+            "SELECT json_extract(payload, '$.bank') FROM setup_statement_batches
+             WHERE company_slug = ?1",
+        ),
+        (
+            schema::STATEMENT_RECONCILIATION_SCHEMA_VERSION,
+            "SELECT account FROM statement_reconciliations WHERE company_slug = ?1",
+        ),
+        (
+            schema::CASH_CLASS_SCHEMA_VERSION,
+            "SELECT code FROM accounts
+             WHERE company_slug = ?1 AND cash_class IN ('cash', 'cash_equivalent')",
+        ),
+        (
+            schema::BANK_FEED_SCHEMA_VERSION,
+            "SELECT account_code FROM bank_feed_connections WHERE company_slug = ?1",
+        ),
+    ]);
+    // SQLite accepts the empty lists that ledgers older than these records leave.
+    Ok(format!(
+        "SELECT code FROM accounts WHERE company_slug = ?1 AND code IN ({roles})
+           AND code NOT IN ({statements})
+           AND code NOT IN (SELECT e.account_code FROM entry_clearings c
+                            JOIN entries e ON e.id = c.entry_id WHERE e.company_slug = ?1)"
+    ))
 }
 
 pub(crate) fn untracked_accounts(
@@ -488,7 +537,7 @@ pub(crate) fn untracked_accounts(
     currency: Option<Currency>,
     as_of: NaiveDate,
 ) -> Result<Vec<UntrackedAccount>, CliError> {
-    let receives_statements = receives_statements(reader)?;
+    let without_statements = accounts_without_statements(reader)?;
     let mut statement = reader.prepare(&format!(
         "SELECT DISTINCT a.code, a.name, t.currency
          FROM posted_transactions t JOIN entries e
@@ -496,7 +545,7 @@ pub(crate) fn untracked_accounts(
          JOIN accounts a ON a.company_slug = e.company_slug AND a.code = e.account_code
          WHERE t.company_slug = ?1 AND a.type IN ('asset', 'liability')
            AND (?2 IS NULL OR e.account_code = ?2) AND (?3 IS NULL OR t.currency = ?3)
-           AND substr(t.date, 1, 10) <= ?4 AND NOT {receives_statements}
+           AND substr(t.date, 1, 10) <= ?4 AND a.code IN ({without_statements})
          ORDER BY a.code, t.currency"
     ))?;
     statement
@@ -518,7 +567,7 @@ pub(crate) fn unreconciled_months(
     currency: Option<Currency>,
     as_of: NaiveDate,
 ) -> Result<Vec<UnreconciledMonth>, CliError> {
-    let receives_statements = receives_statements(reader)?;
+    let without_statements = accounts_without_statements(reader)?;
     let completed = "FROM statement_reconciliations s WHERE s.company_slug = ?1
                AND s.account = d.account AND s.currency = d.currency AND s.undo_receipt IS NULL";
     // The nearest earlier statement sets the closing day, or else the next one.
@@ -546,7 +595,7 @@ pub(crate) fn unreconciled_months(
              JOIN accounts a ON a.company_slug = e.company_slug AND a.code = e.account_code
              WHERE t.company_slug = ?1 AND a.type IN ('asset', 'liability')
                AND (?2 IS NULL OR e.account_code = ?2) AND (?3 IS NULL OR t.currency = ?3)
-               AND substr(t.date, 1, 10) <= ?4 AND {receives_statements}
+               AND substr(t.date, 1, 10) <= ?4 AND a.code NOT IN ({without_statements})
          )
          SELECT d.account, d.account_name, d.currency, d.date, {neighbor}
          FROM active_days d {uncovered}
