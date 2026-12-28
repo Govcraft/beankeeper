@@ -34,6 +34,7 @@ use crate::db::{
 use crate::error::CliError;
 use crate::identity::{Granted, Post};
 use crate::mcp::input_values::Text;
+use crate::output::amounts::{MoneyField, format_money_grouped};
 use crate::output::{ImportSettlement, json};
 use crate::request::CurrencySetting;
 
@@ -45,6 +46,13 @@ pub struct ImportOptions {
     /// Default currency for CSV/JSON/PDF (JSON objects may override it).
     #[arg(long)]
     currency: Option<Currency>,
+}
+
+impl ImportOptions {
+    /// Refuse options that only a PDF statement supports.
+    pub(crate) fn require_single_account(&self) -> Result<(), CliError> {
+        self.mapping.require_single_account()
+    }
 }
 
 #[derive(Args, Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -80,12 +88,42 @@ pub(crate) struct CsvMapping {
         description = "Format of the dates in strftime syntax, such as %m/%d/%Y. Defaults to %Y-%m-%d for CSV; PDF dates are recognized when omitted."
     )]
     date_format: String,
-    /// Meaning of positive CSV or PDF amounts. Negative amounts mean the opposite.
-    #[arg(long, value_enum, default_value = "inflow")]
+    /// Meaning of positive CSV or PDF amounts. Negative amounts mean the opposite. Defaults to inflow.
+    #[arg(long, value_enum)]
+    #[serde(serialize_with = "serialize_positive_amount")]
     #[schemars(
+        with = "PositiveAmount",
         description = "What a positive CSV or PDF amount means for the statement account: `inflow` (money in, negative amounts are money out) or `outflow` (money out, negative amounts are money in). Defaults to `inflow`."
     )]
-    positive_amount: PositiveAmount,
+    positive_amount: Option<PositiveAmount>,
+    /// Account to import when a PDF statement covers several: its number, its last digits, or a kind such as savings.
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Which account of a PDF statement to import when it covers several: the account number, its last digits, or a kind such as `savings`. Only for PDF. Omit it to be told which accounts the PDF holds."
+    )]
+    statement_account: Option<String>,
+}
+
+/// An omitted meaning is the default one, so both forms describe the same request.
+#[allow(clippy::ref_option, clippy::trivially_copy_pass_by_ref)]
+fn serialize_positive_amount<S: serde::Serializer>(
+    positive: &Option<PositiveAmount>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    positive.unwrap_or_default().serialize(serializer)
+}
+
+impl CsvMapping {
+    /// Only a PDF can hold several accounts to choose from.
+    fn require_single_account(&self) -> Result<(), CliError> {
+        if self.statement_account.is_some() {
+            return Err(CliError::Usage(
+                "--statement-account applies only to PDF import".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Default for CsvMapping {
@@ -96,18 +134,22 @@ impl Default for CsvMapping {
             amount_col: "amount".into(),
             reference_col: None,
             date_format: "%Y-%m-%d".into(),
-            positive_amount: PositiveAmount::Inflow,
+            positive_amount: None,
+            statement_account: None,
         }
     }
 }
 
 /// The direction of positive bank statement amounts.
-#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(
+    ValueEnum, Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(rename_all = "lowercase")]
 #[schemars(
     description = "What a positive statement amount means for the statement account: `inflow` (money in) or `outflow` (money out). Negative amounts mean the opposite."
 )]
 enum PositiveAmount {
+    #[default]
     Inflow,
     Outflow,
 }
@@ -463,7 +505,7 @@ fn prepare_csv(
         date: parse_date(&record[columns.date], &mapping.date_format)?,
         description: record[columns.description].to_string(),
         signed,
-        positive: mapping.positive_amount,
+        positive: mapping.positive_amount.unwrap_or_default(),
         reference,
     };
     prepare_statement_line(line, currency, bank, suspense)
@@ -564,6 +606,7 @@ fn read_transactions(
     let currency = CurrencySetting::from(options.currency).try_into()?;
     match format {
         ImportFormat::Json => {
+            options.require_single_account()?;
             let inputs: Vec<InputTransaction> = serde_json::from_str(content)
                 .map_err(|error| invalid(format!("JSON import: {error}")))?;
             prepare_json_batch(inputs, currency)
@@ -593,6 +636,7 @@ fn read_csv(
     suspense: &str,
     max_rows: usize,
 ) -> Result<Vec<PreparedTransaction>, CliError> {
+    mapping.require_single_account()?;
     let mut reader = csv::ReaderBuilder::new()
         .trim(csv::Trim::Headers)
         .from_reader(content.as_bytes());
@@ -684,7 +728,10 @@ fn read_pdf(
             currency,
             date_format: &mapping.date_format,
             reference: mapping.reference_col.as_deref(),
-            positive_is_inflow: mapping.positive_amount == PositiveAmount::Inflow,
+            positive_is_inflow: mapping.positive_amount.unwrap_or_default()
+                == PositiveAmount::Inflow,
+            positive_is_certain: mapping.positive_amount.is_some(),
+            statement_account: mapping.statement_account.as_deref(),
         },
     )?)
 }
@@ -775,6 +822,9 @@ struct ImportOutcome {
     date: String,
     description: String,
     reference: String,
+    /// The change a PDF row makes to the statement account; negative is money out.
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    amount: Option<MoneyField>,
     status: ImportStatus,
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     settlement: Option<ImportSettlement>,
@@ -835,6 +885,25 @@ struct ImportContext<'a> {
 }
 
 impl ImportContext<'_> {
+    /// The change a PDF row makes to the statement account.
+    fn statement_amount(&self, prepared: &PreparedTransaction) -> Option<MoneyField> {
+        let bank = self.bank.filter(|_| self.format == ImportFormat::Pdf)?;
+        let minor = if prepared.zero_cash {
+            0
+        } else {
+            let entry = prepared
+                .entries
+                .iter()
+                .find(|entry| entry.account_code == bank)?;
+            let amount = i128::from(entry.amount);
+            match entry.direction {
+                DebitOrCredit::Debit => amount,
+                DebitOrCredit::Credit => -amount,
+            }
+        };
+        Some(MoneyField::from_minor("amount", minor, prepared.currency))
+    }
+
     fn post_batch(&self, prepared: Vec<PreparedTransaction>) -> Result<BatchResult, CliError> {
         let mut result = BatchResult {
             dry_run: self.dry_run,
@@ -982,6 +1051,7 @@ fn post_import(
         on_conflict: ctx.strategy,
         actor: ctx.actor,
     };
+    let amount = ctx.statement_amount(&prepared);
     let committed = commit(ctx, skip_source, &params, &prepared, rule)?;
     Ok(ImportOutcome {
         id: committed.id,
@@ -989,6 +1059,7 @@ fn post_import(
         date: prepared.date.to_string(),
         description: prepared.description,
         reference: reference.into(),
+        amount,
         status: committed.status,
         settlement: None,
         contra_account,
@@ -1050,6 +1121,7 @@ fn match_csv_hold(
         date: prepared.date.to_string(),
         description: prepared.description.clone(),
         reference: reference.to_string(),
+        amount: ctx.statement_amount(prepared),
         status: ImportStatus::Imported,
         existing_id: None,
         entries: Vec::new(),
@@ -1152,12 +1224,14 @@ fn record_zero_cash(
     };
     let existing_id =
         transactions::find_reference(ctx.db.read(), ctx.scope.slug(), reference.as_str())?;
+    let amount = ctx.statement_amount(&prepared);
     Ok(ImportOutcome {
         id: None,
         batch_transaction: None,
         date: prepared.date.to_string(),
         description: prepared.description,
         reference: reference.into(),
+        amount,
         status: if already || (!recorded && !ctx.dry_run) {
             ImportStatus::Skipped
         } else {
@@ -1296,7 +1370,7 @@ fn read_pdf_file(
     } else {
         statement.verified().map_err(|error| {
             invalid(format!(
-                "{error}\nReview the rows with --allow-unverified --dry-run, or import a CSV or OFX export instead."
+                "{error}\nPreview the rows that were read with --allow-unverified --dry-run, or import a CSV or OFX export instead."
             ))
         })?
     };
@@ -1458,6 +1532,9 @@ pub(crate) fn render_result(
     }
     if let Some(check) = &result.statement {
         let _ = write!(summary, "\n{check}");
+        if result.dry_run {
+            write_preview(&mut summary, &result.transactions);
+        }
     }
     for row in &result.transactions {
         if let Some(rule) = &row.rule {
@@ -1486,6 +1563,27 @@ pub(crate) fn render_result(
         }
     }
     Ok(Some(summary))
+}
+
+/// List the rows of a previewed PDF, so they can be compared with the statement.
+fn write_preview(summary: &mut String, rows: &[ImportOutcome]) {
+    let amounts = rows
+        .iter()
+        .map(|row| {
+            row.amount
+                .map(|amount| format_money_grouped(amount.money()))
+                .unwrap_or_default()
+        })
+        .collect::<Vec<_>>();
+    let width = amounts.iter().map(String::len).max().unwrap_or_default();
+    summary.push_str("\nRows (negative amounts are money out):");
+    for (row, amount) in rows.iter().zip(amounts) {
+        let _ = write!(
+            summary,
+            "\n  {}  {amount:>width$}  {}",
+            row.date, row.description
+        );
+    }
 }
 
 /// Table-mode `[note]`/`[warn]` lines for each row's settlement link, written
@@ -1523,6 +1621,17 @@ pub(crate) fn print_rendered(rendered: Option<&str>, notes: &[String]) {
 mod tests {
     use super::*;
 
+    /// A retried statement import is matched by a hash of these bytes, so they
+    /// must not change between releases.
+    #[test]
+    fn default_mapping_keeps_the_form_that_identifies_a_retry() -> Result<(), serde_json::Error> {
+        let bytes = r#"{"date_col":"date","description_col":"description","amount_col":"amount","reference_col":null,"date_format":"%Y-%m-%d","positive_amount":"inflow"}"#;
+        assert_eq!(serde_json::to_string(&CsvMapping::default())?, bytes);
+        let explicit = serde_json::from_str::<CsvMapping>(r#"{"positive_amount":"inflow"}"#)?;
+        assert_eq!(serde_json::to_string(&explicit)?, bytes);
+        Ok(())
+    }
+
     #[test]
     fn dry_run_rows_are_only_transactions_the_batch_created() -> Result<(), CliError> {
         let outcome = |id: Option<i64>, reference: &str| -> Result<ImportOutcome, CliError> {
@@ -1532,6 +1641,7 @@ mod tests {
                 date: "2026-01-01".into(),
                 description: "x".into(),
                 reference: reference.into(),
+                amount: None,
                 status: ImportStatus::Imported,
                 settlement: None,
                 contra_account: None,

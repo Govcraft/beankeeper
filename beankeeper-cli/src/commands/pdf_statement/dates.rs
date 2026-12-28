@@ -1,6 +1,5 @@
 //! Dates as banks print them, including rows that leave out the year.
 
-use beankeeper::types::Currency;
 use chrono::{Datelike, Days, NaiveDate};
 
 use super::{PdfStatementError, text::Word};
@@ -55,6 +54,12 @@ pub(super) struct Period {
     end: NaiveDate,
 }
 
+impl Period {
+    pub(super) const fn end(self) -> NaiveDate {
+        self.end
+    }
+}
+
 /// The date formats that apply to one statement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct DateFormats(Vec<String>);
@@ -84,16 +89,17 @@ enum PrintedValue {
 
 impl DateFormats {
     /// Use the caller's format, or settle whether numeric dates put the day or
-    /// the month first from every date that starts a statement row.
+    /// the month first. Every date that starts a row must fit the order, and
+    /// when both orders fit, only one may agree with the statement period.
     ///
     /// # Errors
     ///
-    /// Returns [`PdfStatementError::AmbiguousDates`] when the rows fit both
-    /// orders and the currency does not settle it.
+    /// Returns [`PdfStatementError::AmbiguousDates`] when neither the rows nor
+    /// the period settle the order.
     pub(super) fn detect<'a>(
         requested: &str,
-        currency: Currency,
         starts: impl Iterator<Item = &'a [Word]>,
+        lines: &[&[Word]],
     ) -> Result<Self, PdfStatementError> {
         if requested != DEFAULT_FORMAT {
             return Ok(Self(vec![requested.to_owned()]));
@@ -103,26 +109,50 @@ impl DateFormats {
             Self::from_formats(&MONTH_FIRST),
             Self::from_formats(&DAY_FIRST),
         );
-        let (mut months, mut days, mut numeric) = (0_usize, 0_usize, 0_usize);
-        for words in starts {
-            if certain.read(words).is_some() {
-                continue;
-            }
+        let (mut months, mut days) = (0_usize, 0_usize);
+        let mut numeric = Vec::new();
+        for words in starts.filter(|words| certain.read(words).is_none()) {
             let (month, day) = (month_first.read(words), day_first.read(words));
             months += usize::from(month.is_some());
             days += usize::from(day.is_some());
-            numeric += usize::from(month.is_some() || day.is_some());
+            if month.is_some() || day.is_some() {
+                numeric.push(words);
+            }
         }
-        let order = match (months == numeric, days == numeric) {
-            (true, true) if numeric > 0 && currency != Currency::USD => {
-                return Err(PdfStatementError::AmbiguousDates);
+        let with_order = |order: &Self| Self(certain.0.iter().chain(&order.0).cloned().collect());
+        let (month_first, day_first) = (with_order(&month_first), with_order(&day_first));
+        Ok(match (months == numeric.len(), days == numeric.len()) {
+            (true, true) if !numeric.is_empty() => {
+                let fits = |order: &Self, allowance| {
+                    let periods = lines
+                        .iter()
+                        .filter_map(|words| order.period(words))
+                        .collect::<Vec<_>>();
+                    !periods.is_empty()
+                        && numeric.iter().all(|words| {
+                            order
+                                .read(words)
+                                .is_some_and(|date| date.is_within(&periods, allowance))
+                        })
+                };
+                let settled = [LATE_POSTING, 0].into_iter().find_map(|allowance| {
+                    match (fits(&month_first, allowance), fits(&day_first, allowance)) {
+                        (true, false) => Some(true),
+                        (false, true) => Some(false),
+                        _ => None,
+                    }
+                });
+                match settled {
+                    Some(true) => month_first,
+                    Some(false) => day_first,
+                    None => return Err(PdfStatementError::AmbiguousDates),
+                }
             }
             (true, _) => month_first,
             // When neither order fits every row, the rows that fail stay unread.
             (false, false) if months >= days => month_first,
             (false, _) => day_first,
-        };
-        Ok(Self(certain.0.into_iter().chain(order.0).collect()))
+        })
     }
 
     fn from_formats(formats: &[&str]) -> Self {
@@ -253,6 +283,11 @@ impl PrintedDate {
     pub(super) fn resolve(&self, periods: &[Period]) -> Result<NaiveDate, &'static str> {
         match &self.value {
             PrintedValue::Yearless(date) => date.resolve(periods),
+            PrintedValue::Full(_)
+                if !periods.is_empty() && !self.is_within(periods, LATE_POSTING) =>
+            {
+                Err("its date is outside the statement period")
+            }
             PrintedValue::Full(date) => match &self.without_year {
                 Some(yearless)
                     if yearless
@@ -264,6 +299,22 @@ impl PrintedDate {
                 _ => Ok(*date),
             },
         }
+    }
+}
+
+impl PrintedDate {
+    /// Whether the date falls in a period, or up to `allowance` days before it.
+    fn is_within(&self, periods: &[Period], allowance: u64) -> bool {
+        periods.iter().any(|period| {
+            let Some(earliest) = period.start.checked_sub_days(Days::new(allowance)) else {
+                return false;
+            };
+            let date = match &self.value {
+                PrintedValue::Full(date) => Some(*date),
+                PrintedValue::Yearless(date) => date.latest(period.end),
+            };
+            date.is_some_and(|date| (earliest..=period.end).contains(&date))
+        })
     }
 }
 
@@ -354,14 +405,19 @@ mod tests {
             .collect()
     }
 
-    fn detect(currency: Currency, rows: &[&str]) -> Result<DateFormats, PdfStatementError> {
+    fn detect(rows: &[&str], lines: &[&str]) -> Result<DateFormats, PdfStatementError> {
         let rows = rows.iter().map(|row| words(row)).collect::<Vec<_>>();
-        DateFormats::detect(DEFAULT_FORMAT, currency, rows.iter().map(Vec::as_slice))
+        let lines = lines.iter().map(|line| words(line)).collect::<Vec<_>>();
+        DateFormats::detect(
+            DEFAULT_FORMAT,
+            rows.iter().map(Vec::as_slice),
+            &lines.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+        )
     }
 
     #[test]
     fn dates_are_read_in_the_forms_banks_print() -> Result<(), PdfStatementError> {
-        let formats = detect(Currency::USD, &[])?;
+        let formats = detect(&[], &[])?;
         let october = [formats.period(&words("October 1 - October 31, 2026"))]
             .into_iter()
             .flatten()
@@ -401,7 +457,7 @@ mod tests {
 
     #[test]
     fn a_missing_year_comes_from_the_statement_periods() -> Result<(), PdfStatementError> {
-        let formats = detect(Currency::USD, &[])?;
+        let formats = detect(&[], &[])?;
         let resolve = |text: &str, lines: &[&str]| {
             formats
                 .read(&words(text))
@@ -433,7 +489,7 @@ mod tests {
 
     #[test]
     fn dates_in_notices_are_not_statement_periods() -> Result<(), PdfStatementError> {
-        let formats = detect(Currency::USD, &[])?;
+        let formats = detect(&[], &[])?;
         for line in [
             "0% intro APR on balance transfers through 06/30/2027",
             "Offer valid from April 1, 2026 to May 31, 2027",
@@ -457,14 +513,42 @@ mod tests {
                 .read(&words(text))
                 .and_then(|date| date.resolve(&[]).ok())
         };
-        let formats = detect(Currency::GBP, &["05/10/2026", "23/10/2026"])?;
+        let formats = detect(&["05/10/2026", "23/10/2026"], &[])?;
         assert_eq!(resolve(&formats, "05/10/2026"), october);
-        let formats = detect(Currency::USD, &["10/05/2026"])?;
+        let formats = detect(&["10/05/2026"], &["October 1 - October 31, 2026"])?;
         assert_eq!(resolve(&formats, "10/05/2026"), october);
+        let formats = detect(&["05/10"], &["1 October 2026 to 31 October 2026"])?;
+        assert_eq!(
+            formats.read(&words("05/10")).map(|date| date.is_within(
+                &periods(&formats, &["1 October 2026 to 31 October 2026"]),
+                0
+            )),
+            Some(true)
+        );
         assert!(matches!(
-            detect(Currency::GBP, &["05/10/2026"]),
+            detect(&["05/10/2026"], &[]),
             Err(PdfStatementError::AmbiguousDates)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_printed_year_must_fit_the_statement_period() -> Result<(), PdfStatementError> {
+        let formats = detect(&["10/25/2026"], &[])?;
+        let periods = periods(&formats, &["10/01/2026 - 10/31/2026"]);
+        for (text, fits) in [
+            ("10/05/2026", true),
+            ("09/28/2026", true),
+            ("11/02/2026", false),
+            ("10/05/2025", false),
+        ] {
+            let date = formats.read(&words(text));
+            assert_eq!(
+                date.is_some_and(|date| date.resolve(&periods).is_ok()),
+                fits,
+                "{text}"
+            );
+        }
         Ok(())
     }
 }

@@ -1354,7 +1354,8 @@ cat data.ofx | bk --company acme txn import \
 - `--suspense CODE`: Contra account for unclassified entries (required for OFX, CSV, and PDF; CSV and PDF require a different account from `--account`)
 - `--dry-run`: Validate without persisting
 - `--on-conflict {error|skip}` (default: skip)
-- `--allow-unverified`: PDF only; import the rows that were read even though the printed balances do not prove them complete
+- `--statement-account ACCOUNT`: PDF only; the account to import when the statement covers several, by number, last digits or kind such as `savings`
+- `--allow-unverified`: PDF only, with `--dry-run`; preview the rows that were read although they could not be verified
 - `--currency CODE`: CSV/JSON/PDF default currency (`BEANKEEPER_CURRENCY`, then USD); JSON transactions may override it
 - `--date-col NAME`, `--description-col NAME`, `--amount-col NAME`: CSV headers (defaults: `date`, `description`, `amount`)
 - `--reference-col NAME`: CSV reference header or PDF heading (CSV default: use `reference` if present); an explicit header name must exist
@@ -1378,14 +1379,16 @@ A `$0.00` cash row is recorded by reference and skipped for posting so the rest
 of the file can import. Replaying the same reference is a duplicate.
 
 A PDF needs selectable text and an asset or liability `--account`. Its rows must
-add up from the printed opening balance to the closing balance; otherwise the
-import exits 3, posts nothing, and lists the page and text of the lines it could
-not read. JSON results add `statement` with `balance_check` (`matched`,
-`mismatched` or `not_found`), `opening_balance`, `closing_balance` and
-`unread_lines` (`page`, `text`, and `problem` for a line that looks like a
-transaction). If the message says positive amounts mean the opposite, retry with
-`--positive-amount outflow`. Never pass `--allow-unverified` without showing the
-owner the unread lines.
+add up from the printed opening balance to the closing balance, and no row, sign,
+date or account may be in doubt; otherwise the import exits 3, posts nothing, and
+says what is in doubt. JSON results add a signed `amount` to every PDF row
+(negative is money out) and `statement` with `balance_check` (`matched`,
+`mismatched` or `not_found`), `opening_balance`, `closing_balance`, `problems`,
+`account`, `other_accounts` (`account` and `rows`) and `unread_lines` (`page`,
+`text`, and `problem` for a line that looks like a transaction). If the PDF holds
+several accounts, pass `--statement-account`. If the message says positive amounts
+mean the opposite, confirm with the owner and retry with `--positive-amount
+outflow`. `--allow-unverified` works only with `--dry-run`.
 
 In CSV, OFX/QFX and setup statement imports, start a description with an
 account code in brackets, such as `[4000] Deposit`, to choose the contra

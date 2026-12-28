@@ -82,6 +82,12 @@
                 "string",
                 "null"
               ]
+            },
+            "statement_account": {
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "type": [
@@ -182,6 +188,12 @@
             },
             "reference_col": {
               "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "statement_account": {
               "type": [
                 "string",
                 "null"
@@ -5776,6 +5788,12 @@
                 "string",
                 "null"
               ]
+            },
+            "statement_account": {
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "type": [
@@ -5885,6 +5903,12 @@
             },
             "reference_col": {
               "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "statement_account": {
               "type": [
                 "string",
                 "null"

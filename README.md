@@ -1529,37 +1529,59 @@ instruction. See the [full CLI and MCP contract](docs/beankeeper/references/comm
 Import a bank or card statement when the bank offers only a PDF:
 
 ```sh
-# Preview first: nothing is posted
+# Preview first: nothing is posted, and every row is listed with its amount
 bk --company acme txn import --file card.pdf --account 2100 --suspense 9000 --dry-run
 
 # A card statement that prints purchases as positive amounts
 bk --company acme txn import --file card.pdf --account 2100 --suspense 9000 --positive-amount outflow
+
+# One account of a statement that covers several
+bk --company acme txn import --file bank.pdf --account 1000 --suspense 9000 --statement-account 0001
 ```
 
 No bank's layout is built in. A row is a line that starts with a date and has an
-amount. Column headings, section titles such as "Deposits and Additions", minus
-signs, and CR or DR marks give its direction. Dates without a year take it from
-the printed statement period or statement date. If that leaves the year in doubt,
-the row counts as unread.
+amount under an amount heading. Column headings, section titles such as
+"Deposits and Additions", minus signs, brackets, and CR or DR marks give its
+direction. When a row prints two dates, the first one is used.
 
-**Missing rows stop the import.** The rows must add up from the statement's
-opening balance to its closing balance, for an asset or a liability account. If
-they do not, if either balance is not found, or if a dated line cannot be read,
-nothing is posted and the error lists the page and text of the lines that were
-not read. `--allow-unverified` imports the rows that were read anyway and repeats
-that list; use it with `--dry-run` first. With `--json`, `statement` reports the
-`balance_check`, both balances, and every `unread_lines` entry, totals included.
+**A statement that leaves anything in doubt is refused.** The rows must add up
+from the printed opening balance to the closing balance, for an asset or a
+liability account. Errors can cancel out, so matching balances are not enough.
+Nothing is posted when, for example:
+
+- a line in the transaction table has no readable date, amount, or description
+- an amount is not under its heading, or no heading says which number it is
+- a running balance does not follow from the rows
+- signed amounts add up to zero, so nothing shows what a positive amount means
+- only section titles give the direction, and no printed total confirms them
+- a date has no certain year, could be day or month first, or is outside the
+  statement period
+- the statement looks like a card statement but the account is an asset, or the
+  reverse
+- a title says that the rows below it are pending
+- a page is a picture, or amounts are in another currency
+
+The error lists the lines that look like unread transactions first. To see what
+was read, add `--allow-unverified --dry-run`. Rows that could not be verified
+can only be previewed, never posted.
+
+**Several accounts in one PDF** are never mixed. The error names the accounts
+found, and `--statement-account` picks one by its number, its last digits, or a
+kind such as `savings`. The result names the accounts that were not imported.
+Consecutive statements of one account in one file are read together.
 
 - `--reference-col` names the PDF heading that holds each row's reference, such
   as `TXN_ID`. Without it, a reference is derived from the row's content.
-- `--date-format` is needed only when day and month cannot be told apart.
+- `--date-format` settles whether the day or the month comes first.
 - `--positive-amount`, `--currency`, rules, and pending-hold matching work as
   they do for CSV. The columns are recognized, so they cannot be mapped.
 
-The PDF needs selectable text. Scans, password-protected files, and currencies
-without decimal places are refused. An overlapping CSV or OFX export has other
-references, so import each period from one source, or give both the bank's own
-reference with `--reference-col`.
+With `--json`, `statement` reports the `balance_check`, both balances,
+`problems`, the `account`, `other_accounts`, and every `unread_lines` entry,
+totals included. The PDF needs selectable text. Scans, password-protected files,
+and currencies without decimal places are refused. An overlapping CSV or OFX
+export has other references, so import each period from one source, or give both
+the bank's own reference with `--reference-col`.
 
 ### OFX / QFX Bank Statement Import
 

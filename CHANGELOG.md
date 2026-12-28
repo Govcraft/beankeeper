@@ -16,7 +16,7 @@ releases use `beankeeper-cli-vX.Y.Z`; library releases have independent versions
 - `bk verify` checks passive loss records against the audit history as `passive_loss`.
 - `bk fixed-asset tax-set` and MCP `fixed_asset_tax_set` accept business use as days, such as `120/134`, so a rental share is not rounded to a percentage.
 - `bk contractor-tax profile` and MCP `contractor_tax_profile` record a vendor classification with `missing` or `masked` W-9 status without storing a full taxpayer ID. The worksheet can classify those vendors and flags `missing_w9`.
-- `bk txn import` and MCP `ledger_setup_statement_import` read bank and card statements in PDF. No bank's layout is built in. The rows must add up from the printed opening balance to the closing balance, or nothing is imported and the error lists the lines that were not read. `txn import --allow-unverified` imports the rows that were read and reports the rest. Scanned PDFs are refused.
+- `bk txn import` and MCP `ledger_setup_statement_import` read bank and card statements in PDF. No bank's layout is built in. The rows must add up from the printed opening balance to the closing balance, and nothing is imported when a row, sign, date or account is in doubt. `--statement-account` picks one account of a statement that covers several. `txn import --allow-unverified --dry-run` previews rows that could not be verified; they cannot be posted. Scanned PDFs are refused.
 - Contractor-tax reviews accept `service_use: rent` and the worksheet totals Form 1099-MISC Box 1 rent separately from 1099-NEC. Rent paid to a corporation is excluded.
 
 ### Fixed

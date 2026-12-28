@@ -97,6 +97,7 @@ fn run_import(
 
     match effective_format {
         crate::cli::ImportFormat::Ofx => {
+            args.options.require_single_account()?;
             let acct = account
                 .as_deref()
                 .ok_or(crate::commands::import_ofx::OfxImportError::MissingAccountFlag)?;

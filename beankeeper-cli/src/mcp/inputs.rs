@@ -843,7 +843,7 @@ struct LedgerStatementSource {
     content: Option<StatementContent>,
     /// Name of a statement file the owner saved in the `imports` folder beside a local ledger, used instead of `content`. Remote connections accept only `content`.
     file: Option<StatementFileName>,
-    /// CSV column headers, date format and amount direction: an object. Omit for the defaults (`date`, `description` and `amount` columns, dates as YYYY-MM-DD, positive amounts are inflows). For a PDF only `reference_col`, `date_format` and `positive_amount` apply, and its columns and dates are recognized when omitted.
+    /// CSV column headers, date format and amount direction: an object. Omit for the defaults (`date`, `description` and `amount` columns, dates as YYYY-MM-DD, positive amounts are inflows). For a PDF only `reference_col`, `date_format`, `positive_amount` and `statement_account` apply, and its columns and dates are recognized when omitted.
     #[serde(default, deserialize_with = "deserialize_structured")]
     csv: Option<CsvMapping>,
 }

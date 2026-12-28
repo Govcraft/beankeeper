@@ -25,6 +25,10 @@ const SAME_LINE: f64 = 0.35;
 const WORD_GAP: f64 = 0.15;
 /// A repeated glyph closer than this share of the text height imitates bold.
 const OVERPRINT: f64 = 0.1;
+/// An image over more than this share of the page is a picture of the page.
+const PAGE_PICTURE: f64 = 0.5;
+/// A page without text but with this many shapes draws its text as shapes.
+const DRAWN_TEXT: usize = 50;
 
 /// Every page of a PDF with the text found on it.
 pub(super) struct Document {
@@ -36,7 +40,8 @@ pub(super) struct Document {
 pub(super) struct Page {
     pub(super) number: usize,
     pub(super) lines: Vec<Line>,
-    pub(super) has_image: bool,
+    /// Why some of the page's content may be missing from its lines.
+    pub(super) gap: Option<&'static str>,
 }
 
 /// Words that share a baseline, from left to right.
@@ -117,8 +122,8 @@ impl TryFrom<&[u8]> for Document {
                 interpret_page(page, &mut context, &mut collector);
                 Page {
                     number: index + 1,
+                    gap: collector.gap(f64::from(width) * f64::from(height)),
                     lines: lines(collector.glyphs),
-                    has_image: collector.has_image,
                 }
             })
             .collect();
@@ -142,7 +147,29 @@ struct PlacedGlyph {
 #[derive(Default)]
 struct Collector {
     glyphs: Vec<PlacedGlyph>,
-    has_image: bool,
+    /// Characters that do not run left to right.
+    sideways: usize,
+    images: usize,
+    /// The area of the largest image.
+    picture: f64,
+    shapes: usize,
+}
+
+impl Collector {
+    fn gap(&self, area: f64) -> Option<&'static str> {
+        let blank = self.glyphs.iter().all(|glyph| glyph.text.trim().is_empty());
+        if blank && self.images > 0 {
+            Some("it is a picture without text")
+        } else if self.picture > area * PAGE_PICTURE {
+            Some("it is a picture, so its text may have been recognized wrongly")
+        } else if blank && self.shapes >= DRAWN_TEXT {
+            Some("its text is drawn as shapes")
+        } else if self.sideways > self.glyphs.len() {
+            Some("its text runs sideways")
+        } else {
+            None
+        }
+    }
 }
 
 impl<'a> Device<'a> for Collector {
@@ -165,6 +192,7 @@ impl<'a> Device<'a> for Collector {
         let step = along(Vec2::new(advance.unwrap_or(UNITS_PER_EM / 2.0), 0.0));
         // Statement rows run left to right. Sideways text is a form code or margin note.
         if step.x <= 0.0 || step.y.abs() > step.x {
+            self.sideways += 1;
             return;
         }
         let text = match glyph.as_unicode() {
@@ -181,13 +209,18 @@ impl<'a> Device<'a> for Collector {
         });
     }
 
-    fn draw_image(&mut self, _: Image<'a, '_>, _: Affine) {
-        self.has_image = true;
+    fn draw_image(&mut self, image: Image<'a, '_>, transform: Affine) {
+        // Images are drawn one unit to a pixel before the transform.
+        let pixels = f64::from(image.width()) * f64::from(image.height());
+        self.images += 1;
+        self.picture = self.picture.max(transform.determinant().abs() * pixels);
     }
 
     fn set_soft_mask(&mut self, _: Option<SoftMask<'a>>) {}
     fn set_blend_mode(&mut self, _: BlendMode) {}
-    fn draw_path(&mut self, _: &BezPath, _: Affine, _: &Paint<'a>, _: &PathDrawMode) {}
+    fn draw_path(&mut self, _: &BezPath, _: Affine, _: &Paint<'a>, _: &PathDrawMode) {
+        self.shapes += 1;
+    }
     fn push_clip_path(&mut self, _: &ClipPath) {}
     fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'a>>, _: BlendMode) {}
     fn pop_clip_path(&mut self) {}

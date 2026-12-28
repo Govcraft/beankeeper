@@ -2664,9 +2664,9 @@ pub struct TxnImportArgs {
     #[arg(long)]
     pub dry_run: bool,
 
-    /// Import the rows of a PDF statement even when its printed balances do not
-    /// prove that every row was read. The result lists what could not be read.
-    #[arg(long)]
+    /// Preview the rows of a PDF statement that could not be verified. They
+    /// cannot be posted. The result lists every doubt and unread line.
+    #[arg(long, requires = "dry_run")]
     pub allow_unverified: bool,
 
     /// CSV column mappings, sign convention, and default currency.

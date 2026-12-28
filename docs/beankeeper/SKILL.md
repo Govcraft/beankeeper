@@ -1014,7 +1014,11 @@ needed (otherwise `BEANKEEPER_CURRENCY`, then USD).
 
 A PDF statement with selectable text imports the same way with `--file
 statement.pdf`. Nothing posts unless its rows add up from the printed opening
-balance to the closing balance; the error lists every line that was not read.
+balance to the closing balance and nothing else is in doubt; the error says what
+is. If it names several accounts, ask the owner which one belongs to `--account`
+and pass its last digits with `--statement-account` (`statement_account` in the
+MCP `csv` object). Ask the owner before you set `--positive-amount` or
+`--date-format` to settle a doubt. Unverified rows can only be previewed.
 
 JSON is an array of `{date, description, entries, currency?, reference?,
 metadata?}`. Each entry needs `account_code`, `direction` (`debit`/`credit`), and

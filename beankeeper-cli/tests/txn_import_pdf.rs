@@ -196,10 +196,15 @@ fn a_card_statement_imports_every_page_and_skips_a_replay() -> TestResult {
             "opening_balance_display": "500.00",
             "closing_balance": 31_245,
             "closing_balance_display": "312.45",
+            "problems": [],
             "unread_lines": [],
+            "account": null,
+            "other_accounts": [],
         })
     );
     assert_eq!(imported["transactions"][0]["reference"], "VIS-0162");
+    assert_eq!(imported["transactions"][0]["amount"], -13_049);
+    assert_eq!(imported["transactions"][0]["amount_display"], "-130.49");
     assert_eq!(
         ledger.lines("2100")?,
         [
@@ -259,7 +264,7 @@ fn separate_columns_give_direction_by_position() -> TestResult {
 }
 
 #[test]
-fn a_missing_row_stops_the_import_until_it_is_accepted() -> TestResult {
+fn unverified_rows_can_be_previewed_but_not_posted() -> TestResult {
     let ledger = Ledger::new()?;
     let page = CARD[1].replace("2025-12-01", "2025-13-01");
     let pdf = pdf::statement(&[CARD[0], &page]);
@@ -273,10 +278,14 @@ fn a_missing_row_stops_the_import_until_it_is_accepted() -> TestResult {
         assert!(message.contains(expected), "{message}");
     }
 
-    let accepted = ledger.success(&pdf, "2100", &["--allow-unverified"])?;
-    assert_eq!(accepted["imported"], 3);
-    assert_eq!(accepted["statement"]["balance_check"], "mismatched");
-    assert_eq!(accepted["statement"]["unread_lines"][0]["page"], 2);
+    let message = ledger.refusal(&pdf, "2100", &["--allow-unverified"])?;
+    assert!(message.contains("--dry-run"), "{message}");
+
+    let preview = ledger.success(&pdf, "2100", &["--allow-unverified", "--dry-run"])?;
+    assert_eq!(preview["imported"], 3);
+    assert_eq!(preview["transactions"][1]["amount"], 100_000);
+    assert_eq!(preview["statement"]["balance_check"], "mismatched");
+    assert_eq!(preview["statement"]["unread_lines"][0]["page"], 2);
     let output = ledger
         .import(&pdf, "2100", &["--allow-unverified", "--dry-run"])?
         .assert()
@@ -284,7 +293,15 @@ fn a_missing_row_stops_the_import_until_it_is_accepted() -> TestResult {
         .get_output()
         .stdout
         .clone();
-    assert!(String::from_utf8(output)?.contains("OREGON 811 UTILITY LOCATE -269.16"));
+    let output = String::from_utf8(output)?;
+    for expected in [
+        "OREGON 811 UTILITY LOCATE -269.16",
+        "2025-10-24  1,000.00  AUTOPAY PAYMENT - THANK YOU",
+        "2025-11-12   -412.80  COSTCO WHSE #0101 BEND OR",
+    ] {
+        assert!(output.contains(expected), "{output}");
+    }
+    assert_eq!(ledger.lines("2100")?, []);
     Ok(())
 }
 
@@ -298,9 +315,9 @@ fn a_statement_without_balances_is_not_assumed_complete() -> TestResult {
         message.contains("balances were not both found"),
         "{message}"
     );
-    let accepted = ledger.success(&pdf, "1000", &["--allow-unverified"])?;
-    assert_eq!(accepted["statement"]["balance_check"], "not_found");
-    assert_eq!(accepted["statement"]["opening_balance"], Value::Null);
+    let preview = ledger.success(&pdf, "1000", &["--allow-unverified", "--dry-run"])?;
+    assert_eq!(preview["statement"]["balance_check"], "not_found");
+    assert_eq!(preview["statement"]["opening_balance"], Value::Null);
     Ok(())
 }
 
@@ -443,5 +460,391 @@ fn unusable_input_has_a_clear_error() -> TestResult {
         .stderr
         .clone();
     assert!(String::from_utf8(output)?.contains("specify --input-format explicitly"));
+    Ok(())
+}
+
+/// Two accounts in one file. The summary headings wrap, amounts come before
+/// the description, and withdrawals are in brackets.
+const CONSOLIDATED: &str = "\
+Statement period October 1, 2026 through October 31, 2026
+                          Beginning                               Ending
+Account                     Balance    Deposits  Withdrawals     Balance
+Savings - 1000000002         200.00        0.00     (200.00)        0.00
+Checking - 1000000001      1,300.00      300.00      (40.00)    1,560.00
+Total                      1,500.00      300.00     (240.00)    1,560.00
+
+Savings - 1000000002
+Withdrawals
+Date         Amount      Transaction Description
+10/07/26     (200.00)    Transfer to checking
+
+Checking - 1000000001
+Deposits
+Date         Amount      Transaction Description
+10/07/26     200.00      Transfer from savings
+10/08/26     100.00      Customer payment
+Withdrawals
+Date         Amount      Transaction Description
+10/09/26     (40.00)     Purchase EXAMPLE CAFE incl fee 0.25
+10/10/26     (10.00)     Purchase incl fee 0.25 EXAMPLE CAFE
+10/11/26     10.00       Refund EXAMPLE CAFE
+";
+
+#[test]
+fn accounts_in_one_file_are_imported_one_at_a_time() -> TestResult {
+    let ledger = Ledger::new()?;
+    let pdf = pdf::statement(&[CONSOLIDATED]);
+    for args in [[].as_slice(), &["--allow-unverified", "--dry-run"]] {
+        let message = ledger.refusal(&pdf, "1000", args)?;
+        assert!(
+            message.contains("savings ending 0002, checking ending 0001"),
+            "{message}"
+        );
+        assert!(message.contains("--statement-account"), "{message}");
+    }
+    let message = ledger.refusal(&pdf, "1000", &["--statement-account", "0009"])?;
+    assert!(message.contains("'0009' was not found"), "{message}");
+
+    let imported = ledger.success(&pdf, "1000", &["--statement-account", "0001"])?;
+    let statement = &imported["statement"];
+    assert_eq!(statement["account"], "checking ending 0001");
+    assert_eq!(statement["opening_balance"], 130_000);
+    assert_eq!(
+        statement["other_accounts"],
+        json!([{"account": "savings ending 0002", "rows": 1}])
+    );
+    assert_eq!(
+        ledger.lines("1000")?,
+        [
+            line("2026-10-07", "Transfer from savings", 20_000),
+            line("2026-10-08", "Customer payment", 10_000),
+            line("2026-10-09", "Purchase EXAMPLE CAFE incl fee 0.25", -4_000),
+            line("2026-10-10", "Purchase incl fee 0.25 EXAMPLE CAFE", -1_000),
+            line("2026-10-11", "Refund EXAMPLE CAFE", 1_000),
+        ]
+    );
+    Ok(())
+}
+
+/// Every statement here adds up to its closing balance, but leaves open
+/// whether its rows, signs, dates, or account are right.
+const DOUBTS: [(&str, &str, &str); 20] = [
+    (
+        "a card statement for a bank account",
+        "\
+Previous Balance 120.00
+New Balance 80.00
+Date       Description     Amount
+10/27/26   Payment        -120.00
+10/28/26   Books            80.00
+",
+        "looks like one for a card or a loan",
+    ),
+    (
+        "transactions that have not posted",
+        "\
+Opening balance 100.00
+Closing balance 110.00
+Date       Description     Amount
+10/27/26   Customer         10.00
+Pending transactions (not included in balance)
+10/28/26   Transfer        200.00
+10/28/26   Transfer       -200.00
+",
+        "has not posted",
+    ),
+    (
+        "amounts that cannot be read",
+        "\
+Opening balance 100.00
+Closing balance 110.00
+Date       Description     Amount
+10/27/26   Customer         10.00
+10/28/26   Fee             -1Z.00
+10/28/26   Fee waived       1Z.00
+",
+        "in a form that cannot be read",
+    ),
+    (
+        "totals over accounts that are not named",
+        "\
+Total Beginning Balance   1,500.00
+Total Ending Balance      1,560.00
+10/27/26   Customer             60.00
+",
+        "only balances found are totals",
+    ),
+    (
+        "dates that start again",
+        "\
+Beginning Balance   500.00
+Ending Balance      560.00
+Rainy Day Fund
+10/27/26   Transfer          (200.00)
+Everyday Spending
+10/26/26   Transfer            200.00
+10/28/26   Customer             60.00
+",
+        "start again below 'Everyday Spending'",
+    ),
+    (
+        "two accounts under one total",
+        "\
+Total Beginning Balance   1,500.00
+Total Ending Balance      1,560.00
+Savings - 1000000002
+10/27/26   Transfer          (200.00)
+Checking - 1000000001
+10/27/26   Transfer            200.00
+10/28/26   Customer            100.00
+10/29/26   Cafe               (40.00)
+",
+        "more than one account",
+    ),
+    (
+        "two accounts without numbers",
+        "\
+Beginning Balance 0.00
+Ending Balance 60.00
+Savings
+10/27/26   Transfer          (200.00)
+Checking
+10/27/26   Transfer            200.00
+10/28/26   Customer             60.00
+",
+        "more than one account: savings, checking",
+    ),
+    (
+        "two accounts without headings",
+        "\
+Beginning Balance 200.00
+Ending Balance 0.00
+10/27/26   Transfer          (200.00)
+Beginning Balance 0.00
+Ending Balance 160.00
+10/27/26   Transfer            200.00
+10/28/26   Cafe               (40.00)
+",
+        "do not prove that the statements follow each other",
+    ),
+    (
+        "an account heading after the first rows",
+        "\
+Beginning Balance 100.00
+Ending Balance 160.00
+10/27/26   Transfer          (200.00)
+Checking - 1000000001
+10/27/26   Transfer            200.00
+10/28/26   Customer             60.00
+",
+        "which account it belongs to",
+    ),
+    (
+        "signed rows that add up to zero",
+        "\
+Opening balance 100.00
+Closing balance 100.00
+Date       Description     Amount
+10/27/26   Payment        -100.00
+10/28/26   Books           100.00
+",
+        "add up to zero",
+    ),
+    (
+        "titles without totals",
+        "\
+Beginning Balance 100.00
+Ending Balance 130.00
+Deposits
+10/27/26   One    50.00
+Withdrawals
+10/28/26   Two    20.00
+",
+        "totals of those sections were not found",
+    ),
+    (
+        "rows without a date",
+        "\
+Opening balance 100.00
+Closing balance 110.00
+Date       Description     Amount
+10/27/26   Customer         10.00
+           Transfer        200.00
+           Transfer       -200.00
+",
+        "but no date",
+    ),
+    (
+        "rows without a description",
+        "\
+Opening balance 100.00
+Closing balance 110.00
+Date       Description     Amount
+10/27/26   Customer         10.00
+10/28/26                   200.00
+10/28/26                  -200.00
+",
+        "it has no description",
+    ),
+    (
+        "an amount in another notation",
+        "\
+Opening balance 100.00
+Closing balance 110.00
+Date       Description     Amount
+10/27/26   Customer         10.00
+10/28/26   Transfer      1.200,00
+10/28/26   Transfer     -1.200,00
+",
+        "in a form that cannot be read",
+    ),
+    (
+        "a number beside the table",
+        "\
+Opening balance 100.00
+Closing balance 110.00
+Date       Description     Amount
+10/27/26   Customer         10.00
+10/28/26   Transfer          5.00                 5.00
+10/28/26   Transfer         -5.00
+",
+        "do not line up",
+    ),
+    (
+        "two amounts without headings",
+        "\
+Opening balance 100.00
+Closing balance 110.00
+10/27/26   Customer  10.00  500.00
+",
+        "no heading says which number is its amount",
+    ),
+    (
+        "a running balance that does not follow",
+        "\
+Opening balance 100.00
+Closing balance 110.00
+Date       Description     Amount    Balance
+10/27/26   Transfer        200.00     300.00
+10/28/26   Transfer       -200.00     300.00
+10/29/26   Customer         10.00     110.00
+",
+        "does not follow from the rows at page 1: 10/28/26",
+    ),
+    (
+        "a date outside the period",
+        "\
+Statement period 10/01/26 - 10/31/26
+Opening balance 100.00
+Closing balance 110.00
+Date       Description     Amount
+11/27/26   Customer         10.00
+",
+        "outside the statement period",
+    ),
+    (
+        "a date that could be day first",
+        "\
+Opening balance 100.00
+Closing balance 110.00
+Date       Description     Amount
+10/07/26   Customer         10.00
+",
+        "--date-format",
+    ),
+    (
+        "another currency",
+        "\
+Opening balance EUR 100.00
+Closing balance EUR 110.00
+Date       Description     Amount
+10/27/26   Customer         10.00
+",
+        "in another currency",
+    ),
+];
+
+#[test]
+fn whatever_the_balances_leave_open_is_refused() -> TestResult {
+    let ledger = Ledger::new()?;
+    for (name, page, expected) in DOUBTS {
+        let message = ledger.refusal(&pdf::statement(&[page]), "1000", &[])?;
+        assert!(message.contains(expected), "{name}: {message}");
+    }
+    // Saying what the statement leaves open settles it.
+    for (name, args) in [
+        (
+            "signed rows that add up to zero",
+            ["--positive-amount", "inflow"],
+        ),
+        (
+            "a date that could be day first",
+            ["--date-format", "%m/%d/%y"],
+        ),
+    ] {
+        let page = DOUBTS
+            .iter()
+            .find(|doubt| doubt.0 == name)
+            .map(|doubt| doubt.1)
+            .ok_or(name)?;
+        let args = [args.as_slice(), &["--dry-run"]].concat();
+        ledger.success(&pdf::statement(&[page]), "1000", &args)?;
+    }
+    // A wrong answer must not turn the signs around, and neither must an
+    // account of the other type.
+    let page = "\
+Opening balance 100.00
+Closing balance 100.00
+Date       Description     Amount
+10/27/26   Customer         75.00
+10/28/26   Books           -75.00
+";
+    let pdf = pdf::statement(&[page]);
+    let outflow = ["--positive-amount", "outflow"];
+    let message = ledger.refusal(&pdf, "1000", &outflow)?;
+    assert!(message.contains("add up to zero"), "{message}");
+    let message = ledger.refusal(&pdf, "2100", &outflow)?;
+    assert!(message.contains("2100 is a liability"), "{message}");
+    Ok(())
+}
+
+#[test]
+fn unread_transactions_come_before_totals_in_the_refusal() -> TestResult {
+    let ledger = Ledger::new()?;
+    let page = [
+        "Opening balance 100.00\nClosing balance 110.00\n",
+        &"Fees this month:  1.00\n".repeat(12),
+        "10/27/26   Customer 5.00 Refund 6.00 10.00\n",
+    ]
+    .concat();
+    let message = ledger.refusal(&pdf::statement(&[&page]), "1000", &[])?;
+    let first = message
+        .lines()
+        .find(|line| line.starts_with("  page 1:"))
+        .unwrap_or_default();
+    assert!(first.contains("Customer 5.00 Refund"), "{message}");
+    Ok(())
+}
+
+#[test]
+fn consecutive_statements_in_one_file_are_checked_together() -> TestResult {
+    let ledger = Ledger::new()?;
+    let months = [
+        "\
+Statement period 10/01/26 - 10/31/26
+Opening balance 100.00
+Closing balance 110.00
+10/27/26   Customer   10.00
+",
+        "\
+Statement period 11/01/26 - 11/30/26
+Opening balance 110.00
+Closing balance 105.00
+11/27/26   Cafe       -5.00
+",
+    ];
+    let imported = ledger.success(&pdf::statement(&months), "1000", &[])?;
+    assert_eq!(imported["imported"], 2);
+    assert_eq!(imported["statement"]["closing_balance"], 10_500);
     Ok(())
 }

@@ -2,27 +2,24 @@
 //!
 //! No bank's layout is built in. A row is a line that starts with a date and
 //! prints an amount; headings, section titles, and signs give its direction.
-//! The rows are then checked against the opening and closing balances the
-//! statement prints, so a row that was missed or misread cannot pass unnoticed.
+//! The rows are then checked against the balances and totals the statement
+//! prints. Whatever those cannot settle is refused, never guessed.
 
+mod accounts;
 mod amounts;
 mod dates;
 mod layout;
+mod proof;
+mod reader;
 mod text;
 
-use std::collections::HashSet;
-use std::fmt::{self, Write as _};
+use std::fmt;
 
 use beankeeper::types::{AccountType, Currency, Money};
 use chrono::NaiveDate;
 use serde::{Serialize, Serializer};
 
-use self::{
-    amounts::{Mark, PrintedAmount},
-    dates::{DateFormats, Period, PrintedDate},
-    layout::{BalanceKind, ColumnKind, Flow, Header},
-    text::{Document, Line, Word},
-};
+use self::{reader::Reader, text::Document};
 use super::reference::TransactionReference;
 use crate::error::CliError;
 use crate::output::amounts::{OptionalMoneyField, format_money_grouped};
@@ -53,6 +50,10 @@ pub enum PdfStatementError {
     ReferenceHeading { name: String },
     /// Two rows print the same reference.
     DuplicateReference { reference: String },
+    /// The rows of several accounts would post to one.
+    SeveralAccounts { accounts: String },
+    /// The account the caller chose is not in the statement.
+    UnknownAccount { wanted: String, accounts: String },
     /// The rows could not be shown to be complete.
     Incomplete { check: Box<StatementCheck> },
 }
@@ -88,6 +89,18 @@ impl fmt::Display for PdfStatementError {
                 f,
                 "reference '{reference}' appears on more than one row of the PDF; import without a reference column (--reference-col)"
             ),
+            Self::SeveralAccounts { accounts } => write!(
+                f,
+                "the PDF holds more than one account: {accounts}; choose one by its number or last digits (--statement-account)"
+            ),
+            Self::UnknownAccount { wanted, accounts } if accounts.is_empty() => write!(
+                f,
+                "account '{wanted}' was not found because the PDF names no account above its rows"
+            ),
+            Self::UnknownAccount { wanted, accounts } => write!(
+                f,
+                "account '{wanted}' was not found in the PDF, which holds: {accounts}"
+            ),
             Self::Incomplete { check } => write!(
                 f,
                 "the PDF statement was not imported because its rows could not be verified. {check}"
@@ -112,6 +125,10 @@ pub(crate) struct ReadOptions<'a> {
     pub(crate) reference: Option<&'a str>,
     /// Whether an unmarked positive amount is money into the account.
     pub(crate) positive_is_inflow: bool,
+    /// Whether the caller chose that meaning instead of leaving the default.
+    pub(crate) positive_is_certain: bool,
+    /// The account to read when the statement covers several.
+    pub(crate) statement_account: Option<&'a str>,
 }
 
 /// One transaction of a statement.
@@ -157,7 +174,7 @@ impl PdfStatement {
         }
         Reader::new(&document, options)?
             .read(&document)?
-            .finish(owed)
+            .settle(options, owed)
     }
 
     /// The rows and their proof, once the printed balances show none is missing.
@@ -175,7 +192,7 @@ impl PdfStatement {
         }
     }
 
-    /// The rows with a report of what could not be verified.
+    /// The rows with a report of what could not be verified, for a preview only.
     pub(crate) fn unverified(self) -> (Vec<StatementRow>, StatementCheck) {
         (self.rows, self.check)
     }
@@ -203,6 +220,13 @@ pub(crate) struct UnreadLine {
     problem: Option<&'static str>,
 }
 
+/// An account of the same statement that was not imported.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct OtherAccount {
+    account: String,
+    rows: usize,
+}
+
 /// Evidence that a PDF statement was read completely, or what is missing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatementCheck {
@@ -213,8 +237,13 @@ pub struct StatementCheck {
     expected: Option<Money>,
     /// The balances match once every unmarked amount changes direction.
     reversed: bool,
+    /// Doubts that matching balances do not remove.
+    problems: Vec<String>,
     /// Lines with an amount that are not rows, such as totals.
     unread_lines: Vec<UnreadLine>,
+    /// The account the rows belong to, when the statement names it.
+    account: Option<String>,
+    other_accounts: Vec<OtherAccount>,
 }
 
 impl Serialize for StatementCheck {
@@ -226,13 +255,19 @@ impl Serialize for StatementCheck {
             opening: OptionalMoneyField,
             #[serde(flatten)]
             closing: OptionalMoneyField,
+            problems: &'a [String],
             unread_lines: &'a [UnreadLine],
+            account: Option<&'a str>,
+            other_accounts: &'a [OtherAccount],
         }
         Wire {
             balance_check: self.balance_check,
             opening: OptionalMoneyField("opening_balance", self.opening),
             closing: OptionalMoneyField("closing_balance", self.closing),
+            problems: &self.problems,
             unread_lines: &self.unread_lines,
+            account: self.account.as_deref(),
+            other_accounts: &self.other_accounts,
         }
         .serialize(serializer)
     }
@@ -244,7 +279,9 @@ impl StatementCheck {
     }
 
     fn is_complete(&self) -> bool {
-        self.is_matched() && self.unread_lines.iter().all(|line| line.problem.is_none())
+        self.is_matched()
+            && self.problems.is_empty()
+            && self.unread_lines.iter().all(|line| line.problem.is_none())
     }
 }
 
@@ -276,16 +313,27 @@ impl fmt::Display for StatementCheck {
                 "The statement's opening and closing balances were not both found, so missing rows could not be ruled out.",
             )?,
         }
+        for problem in &self.problems {
+            write!(f, "\n{problem}")?;
+        }
+        for other in &self.other_accounts {
+            write!(
+                f,
+                "\nNot imported: {} rows of the {}.",
+                other.rows, other.account
+            )?;
+        }
         // Totals explain nothing once the balances match.
-        let lines = self
+        let mut lines = self
             .unread_lines
             .iter()
             .filter(|line| line.problem.is_some() || !self.is_matched())
             .collect::<Vec<_>>();
+        lines.sort_by_key(|line| line.problem.is_none());
         if lines.is_empty() {
             return Ok(());
         }
-        f.write_str(" Lines with amounts that were not read as transactions:")?;
+        f.write_str("\nLines with amounts that were not read as transactions:")?;
         for line in lines.iter().take(QUOTED_LINES) {
             write!(f, "\n  page {}: {}", line.page, line.text)?;
             if let Some(problem) = line.problem {
@@ -301,491 +349,4 @@ impl fmt::Display for StatementCheck {
         }
         Ok(())
     }
-}
-
-/// A row's movement before the whole statement settles what its sign means.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Movement {
-    /// The column gives the direction.
-    Moved(Flow, i64),
-    /// The sign, mark, or section gives the direction.
-    Signed {
-        minor: i64,
-        mark: Option<Mark>,
-        section: Option<Flow>,
-    },
-}
-
-struct ReadRow {
-    date: NaiveDate,
-    description: String,
-    movement: Movement,
-    reference: Option<TransactionReference>,
-}
-
-/// The line a wrapped description may continue below.
-#[derive(Clone, Copy)]
-struct LastRow {
-    description_left: f64,
-    baseline: f64,
-}
-
-struct Reader<'a> {
-    options: &'a ReadOptions<'a>,
-    formats: DateFormats,
-    periods: Vec<Period>,
-    header: Option<Header>,
-    reference_found: bool,
-    section: Option<Flow>,
-    last_row: Option<LastRow>,
-    rows: Vec<ReadRow>,
-    opening: Option<PrintedAmount>,
-    closing: Option<PrintedAmount>,
-    unread: Vec<UnreadLine>,
-}
-
-impl<'a> Reader<'a> {
-    fn new(document: &Document, options: &'a ReadOptions<'a>) -> Result<Self, PdfStatementError> {
-        let lines = || document.pages.iter().flat_map(|page| &page.lines);
-        let starts = lines()
-            .filter(|line| !amounts::read(&line.words, options.currency).is_empty())
-            .flat_map(|line| date_starts(&line.words));
-        let formats = DateFormats::detect(options.date_format, options.currency, starts)?;
-        let periods = lines()
-            .filter_map(|line| formats.period(&line.words))
-            .collect();
-        Ok(Self {
-            options,
-            formats,
-            periods,
-            header: None,
-            reference_found: false,
-            section: None,
-            last_row: None,
-            rows: Vec::new(),
-            opening: None,
-            closing: None,
-            unread: Vec::new(),
-        })
-    }
-
-    fn read(mut self, document: &Document) -> Result<Self, PdfStatementError> {
-        if document.unsupported_font {
-            self.unread.push(UnreadLine {
-                page: 1,
-                text: "(the whole document)".into(),
-                problem: Some("some text uses a font that cannot be read"),
-            });
-        }
-        for page in &document.pages {
-            self.last_row = None;
-            if page.lines.is_empty() && page.has_image {
-                self.unread.push(UnreadLine {
-                    page: page.number,
-                    text: "(the whole page)".into(),
-                    problem: Some("it is a picture without text"),
-                });
-            }
-            for line in &page.lines {
-                self.read_line(page.number, line);
-            }
-        }
-        if self.rows.is_empty() && self.unread.iter().all(|line| line.problem.is_none()) {
-            return Err(PdfStatementError::NoTransactions);
-        }
-        if let Some(name) = self.options.reference.filter(|_| !self.reference_found) {
-            return Err(PdfStatementError::ReferenceHeading { name: name.into() });
-        }
-        Ok(self)
-    }
-
-    fn read_line(&mut self, page: usize, line: &Line) {
-        if let Some(header) = Header::read(line, self.options.reference) {
-            self.reference_found |= header.has_reference();
-            self.header = Some(header);
-            self.last_row = None;
-            return;
-        }
-        let amounts = amounts::read(&line.words, self.options.currency);
-        if amounts.is_empty() {
-            if line.has_undecoded_text() && self.row_start(line).is_some() {
-                self.unread.push(UnreadLine {
-                    page,
-                    text: line.text(),
-                    problem: Some("it has characters that cannot be decoded"),
-                });
-            }
-            self.read_text(line);
-            return;
-        }
-        self.last_row = None;
-        let Some((start, date)) = self.row_start(line) else {
-            self.read_summary(page, line, &amounts);
-            return;
-        };
-        let mut body = start + date.words;
-        // Many statements print the posting date beside the transaction date.
-        if let Some(posted) = self.formats.read(&line.words[body..]) {
-            body += posted.words;
-        }
-        let problem = match self.read_row(line, start, body, &amounts) {
-            Ok(Outcome::Row(row)) => match date.resolve(&self.periods) {
-                Ok(date) => {
-                    self.last_row = line.words.get(body).map(|word| LastRow {
-                        description_left: word.left,
-                        baseline: line.baseline,
-                    });
-                    self.rows.push(ReadRow { date, ..row });
-                    return;
-                }
-                Err(problem) => Some(problem),
-            },
-            Ok(Outcome::Balance(kind, amount)) => {
-                self.note_balance(kind, amount);
-                return;
-            }
-            Ok(Outcome::Other) => None,
-            Err(problem) => Some(problem),
-        };
-        self.unread.push(UnreadLine {
-            page,
-            text: line.text(),
-            problem,
-        });
-    }
-
-    /// The first word of the date that starts a row, and the date.
-    fn row_start(&self, line: &Line) -> Option<(usize, PrintedDate)> {
-        date_starts(&line.words)
-            .enumerate()
-            .find_map(|(start, words)| Some((start, self.formats.read(words)?)))
-    }
-
-    /// Read the parts of a dated line. `body` is the first word after its dates.
-    fn read_row(
-        &self,
-        line: &Line,
-        start: usize,
-        body: usize,
-        amounts: &[PrintedAmount],
-    ) -> Result<Outcome, &'static str> {
-        let amounts = &amounts[amounts.partition_point(|amount| amount.words.start < body)..];
-        let trailing = trailing_amounts(&line.words, amounts);
-        let (columns, printed) = match (trailing, amounts) {
-            // Some banks print the amount before the description.
-            ([], [only]) => (vec![ColumnKind::Amount], std::slice::from_ref(only)),
-            ([], _) => return Err("its amount is not at the end of the line"),
-            (trailing, _) => match &self.header {
-                Some(header) => {
-                    let columns = header
-                        .assign(trailing)
-                        .ok_or("its amounts do not line up with the headings")?;
-                    let extra = trailing.len() - columns.len();
-                    (columns, &trailing[extra..])
-                }
-                None => match trailing {
-                    [_] => (vec![ColumnKind::Amount], trailing),
-                    [_, _] => (vec![ColumnKind::Amount, ColumnKind::Balance], trailing),
-                    _ => return Err("it has more amounts than an amount and a balance"),
-                },
-            },
-        };
-        let (Some(first), Some(last)) = (printed.first(), printed.last()) else {
-            return Err("it has no amount");
-        };
-        let mut words = line.words[body..first.words.start].to_vec();
-        if trailing.is_empty() {
-            words.extend_from_slice(&line.words[last.words.end..]);
-        }
-        if let Some(kind) = layout::dated_balance(&words) {
-            return Ok(Outcome::Balance(kind, last.clone()));
-        }
-        let leading = &line.words[..start];
-        if self.has_second_entry(&words) {
-            return if leading.is_empty() && !has_letters(&words) {
-                Ok(Outcome::Other)
-            } else {
-                Err("it holds more than one entry")
-            };
-        }
-        let (reference, description) = self.header.as_ref().map_or_else(
-            || (String::new(), text::join(&words)),
-            |header| header.split_reference(leading, &words),
-        );
-        let description = match (description.as_str(), leading) {
-            ("", []) => return Ok(Outcome::Other),
-            // A paid check is listed by its number alone.
-            ("", [number, ..]) => format!("Check {}", number.text),
-            _ => description,
-        };
-        let movement = self.movement(&columns, printed)?;
-        let reference = match reference.as_str() {
-            "" => None,
-            reference => {
-                super::reference::check_new(reference)
-                    .map_err(|_| "its reference starts with the reserved prefix 'txn:'")?;
-                Some(
-                    reference
-                        .parse()
-                        .map_err(|_| "its reference cannot be used")?,
-                )
-            }
-        };
-        Ok(Outcome::Row(ReadRow {
-            // The caller replaces the date once the year is known.
-            date: NaiveDate::MIN,
-            description,
-            movement,
-            reference,
-        }))
-    }
-
-    /// The row's single movement, ignoring its running balance and empty columns.
-    fn movement(
-        &self,
-        columns: &[ColumnKind],
-        printed: &[PrintedAmount],
-    ) -> Result<Movement, &'static str> {
-        let moved = columns
-            .iter()
-            .zip(printed)
-            .filter(|(kind, _)| **kind != ColumnKind::Balance)
-            .collect::<Vec<_>>();
-        let nonzero = moved.iter().filter(|(_, amount)| amount.minor != 0);
-        let (kind, amount) = match nonzero.collect::<Vec<_>>()[..] {
-            [only] => *only,
-            [] => *moved.first().ok_or("it has a balance but no amount")?,
-            _ => return Err("it has amounts in more than one column"),
-        };
-        Ok(match kind {
-            ColumnKind::Moved(flow) => Movement::Moved(*flow, amount.minor),
-            ColumnKind::Amount | ColumnKind::Balance => Movement::Signed {
-                minor: amount.minor,
-                mark: amount.mark,
-                section: self.section,
-            },
-        })
-    }
-
-    /// Whether the words hold an amount followed by another date, as in a
-    /// table of daily balances or checks printed side by side.
-    fn has_second_entry(&self, words: &[Word]) -> bool {
-        amounts::read(words, self.options.currency)
-            .iter()
-            .any(|amount| {
-                date_starts(&words[amount.words.end..])
-                    .any(|words| self.formats.read(words).is_some())
-            })
-    }
-
-    /// Read a line without amounts: a section title or a wrapped description.
-    fn read_text(&mut self, line: &Line) {
-        let left = line.words.first().map_or(0.0, |word| word.left);
-        if let (Some(last), Some(row)) = (self.last_row, self.rows.last_mut())
-            && (left - last.description_left).abs() < line.height
-            && line.baseline - last.baseline < line.height * 1.8
-            && has_letters(&line.words)
-        {
-            let _ = write!(row.description, " {}", line.text());
-            self.last_row = Some(LastRow {
-                baseline: line.baseline,
-                ..last
-            });
-            return;
-        }
-        self.last_row = None;
-        if let Some(section) = layout::section(&line.words) {
-            self.section = section.flow();
-        }
-    }
-
-    fn read_summary(&mut self, page: usize, line: &Line, amounts: &[PrintedAmount]) {
-        let balances = layout::balances(&line.words, amounts);
-        if balances.is_empty() {
-            self.unread.push(UnreadLine {
-                page,
-                text: line.text(),
-                problem: None,
-            });
-        }
-        for (kind, amount) in balances {
-            self.note_balance(kind, amount.clone());
-        }
-    }
-
-    /// Keep the first opening and the last closing balance, so a file with
-    /// several consecutive statements is checked from end to end.
-    fn note_balance(&mut self, kind: BalanceKind, amount: PrintedAmount) {
-        match kind {
-            BalanceKind::Opening => {
-                self.opening.get_or_insert(amount);
-            }
-            BalanceKind::Closing => self.closing = Some(amount),
-        }
-    }
-
-    fn finish(self, owed: bool) -> Result<PdfStatement, PdfStatementError> {
-        let signs = Signs::of(&self.rows, self.options.positive_is_inflow);
-        let mut references = HashSet::new();
-        let rows = self
-            .rows
-            .into_iter()
-            .map(|row| {
-                if let Some(reference) = &row.reference
-                    && !references.insert(reference.clone())
-                {
-                    return Err(PdfStatementError::DuplicateReference {
-                        reference: reference.to_string(),
-                    });
-                }
-                Ok(StatementRow {
-                    date: row.date,
-                    amount: signs.inflow(row.movement),
-                    description: row.description,
-                    reference: row.reference,
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let money = |minor| Money::from_minor(minor, self.options.currency);
-        // A card's balance grows when money goes out.
-        let direction = if owed { -1 } else { 1 };
-        let net = direction * rows.iter().map(|row| i128::from(row.amount)).sum::<i128>();
-        let opening = self.opening.as_ref().map(|amount| balance(amount, owed));
-        let closing = self.closing.as_ref().map(|amount| balance(amount, owed));
-        let (balance_check, reversed) = match (opening, closing) {
-            (Some(opening), Some(closing)) if opening + net == closing => {
-                (BalanceStatus::Matched, false)
-            }
-            (Some(opening), Some(closing)) => (BalanceStatus::Mismatched, opening - net == closing),
-            _ => (BalanceStatus::NotFound, false),
-        };
-        Ok(PdfStatement {
-            rows,
-            check: StatementCheck {
-                balance_check,
-                opening: opening.map(money),
-                closing: closing.map(money),
-                expected: opening.map(|opening| money(opening + net)),
-                reversed,
-                unread_lines: self.unread,
-            },
-        })
-    }
-}
-
-/// What a dated line turned out to be.
-enum Outcome {
-    Row(ReadRow),
-    Balance(BalanceKind, PrintedAmount),
-    /// Dates and amounts without a description, such as daily balances.
-    Other,
-}
-
-/// How the statement as a whole prints the direction of its amounts.
-struct Signs {
-    /// Some amount carries a minus sign, so an unsigned one is positive.
-    signed: bool,
-    /// The direction of unmarked rows when the bank marks only the other one.
-    unmarked: Option<Flow>,
-    positive_is_inflow: bool,
-}
-
-impl Signs {
-    fn of(rows: &[ReadRow], positive_is_inflow: bool) -> Self {
-        let has = |test: fn(i64, Option<Mark>) -> bool| {
-            rows.iter().any(|row| match row.movement {
-                Movement::Signed { minor, mark, .. } => test(minor, mark),
-                Movement::Moved(..) => false,
-            })
-        };
-        let marks = (
-            has(|_, mark| mark == Some(Mark::Credit)),
-            has(|_, mark| mark == Some(Mark::Debit)),
-        );
-        Self {
-            signed: has(|minor, mark| minor < 0 && mark.is_none()),
-            unmarked: match marks {
-                (true, false) => Some(Flow::Out),
-                (false, true) => Some(Flow::In),
-                _ => None,
-            },
-            positive_is_inflow,
-        }
-    }
-
-    /// Signed minor units, where positive is money into the account.
-    fn inflow(&self, movement: Movement) -> i64 {
-        let toward = |flow, minor: i64| match flow {
-            Flow::In => minor.abs(),
-            Flow::Out => -minor.abs(),
-        };
-        match movement {
-            Movement::Moved(flow, minor) => toward(flow, minor),
-            Movement::Signed {
-                minor,
-                mark: Some(mark),
-                ..
-            } => toward(
-                match mark {
-                    Mark::Credit => Flow::In,
-                    Mark::Debit => Flow::Out,
-                },
-                minor,
-            ),
-            // The caller said what positive means, which outranks the layout.
-            Movement::Signed { minor, .. } if !self.positive_is_inflow => -minor,
-            Movement::Signed { minor, section, .. } => {
-                match self.unmarked.or(section).filter(|_| !self.signed) {
-                    Some(flow) => toward(flow, minor),
-                    None => minor,
-                }
-            }
-        }
-    }
-}
-
-/// A printed balance in the account's normal direction.
-fn balance(amount: &PrintedAmount, owed: bool) -> i128 {
-    let magnitude = i128::from(amount.minor).abs();
-    match amount.mark {
-        None => amount.minor.into(),
-        Some(Mark::Credit) if owed => -magnitude,
-        Some(Mark::Debit) if !owed => -magnitude,
-        Some(Mark::Credit | Mark::Debit) => magnitude,
-    }
-}
-
-/// The places a row's date can start: first, or after a number that
-/// identifies the row and symbols such as a check image mark.
-fn date_starts(words: &[Word]) -> impl Iterator<Item = &[Word]> {
-    let identifiers = words
-        .iter()
-        .take(2)
-        .take_while(|word| {
-            word.text
-                .contains(|character: char| character.is_ascii_digit())
-                || !word.text.contains(char::is_alphanumeric)
-        })
-        .count();
-    (0..=identifiers.min(words.len().saturating_sub(1))).map(|start| &words[start..])
-}
-
-/// The amounts that end the line, ignoring footnote symbols after them.
-fn trailing_amounts<'a>(words: &[Word], amounts: &'a [PrintedAmount]) -> &'a [PrintedAmount] {
-    let mut end = words.len();
-    while end > 0 && !words[end - 1].text.contains(char::is_alphanumeric) {
-        end -= 1;
-    }
-    let mut start = amounts.len();
-    while start > 0 && amounts[start - 1].words.end >= end {
-        start -= 1;
-        end = amounts[start].words.start;
-    }
-    &amounts[start..]
-}
-
-fn has_letters(words: &[Word]) -> bool {
-    words
-        .iter()
-        .any(|word| word.text.contains(char::is_alphabetic))
 }
