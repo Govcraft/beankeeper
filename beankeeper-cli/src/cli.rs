@@ -523,6 +523,9 @@ pub enum PeriodCommand {
         /// Inclusive cutoff date (YYYY-MM-DD).
         #[arg(long)]
         through: String,
+        /// Allow a cutoff after today. Postings dated today stay blocked until that date has passed.
+        #[arg(long)]
+        allow_future: bool,
     },
     /// Clear the entire company cutoff, recording who reopened it and why.
     Reopen {
@@ -801,18 +804,18 @@ EXAMPLES:\n  \
 /// Work with finalized payroll exports.
 #[derive(Debug, Subcommand)]
 pub enum PayrollCommand {
-    /// Validate a provider export and preview its balanced journal.
+    /// Validate a provider export and preview the balanced journal of each run.
     Preview {
-        /// Local aggregate payroll JSON file.
+        /// Local aggregate payroll JSON file with one run, a batch or a Gusto annual summary.
         #[arg(long)]
         file: std::path::PathBuf,
     },
-    /// Import or propose the exact reviewed payroll journal.
+    /// Import or propose the exact reviewed payroll journals, all or none.
     Import {
-        /// Local aggregate payroll JSON file.
+        /// Local aggregate payroll JSON file with one run, a batch or a Gusto annual summary.
         #[arg(long)]
         file: std::path::PathBuf,
-        /// SHA-256 of the payroll journal returned by preview.
+        /// SHA-256 returned by preview. One digest covers every run in the file.
         #[arg(long)]
         digest: beankeeper::types::Sha256Hex,
     },
@@ -1153,18 +1156,40 @@ pub struct LoanArgs {
     pub company: Option<CompanySlug>,
 }
 
-/// Original fixed-rate loan terms, shared by schedule and pay.
+/// Original loan terms or the lender's own schedule, shared by schedule and pay.
 #[derive(Args, Debug)]
 pub struct LoanCalculationArgs {
     /// Original principal in major currency units.
-    #[arg(long, allow_hyphen_values = true)]
-    pub principal: String,
+    #[arg(
+        long,
+        allow_hyphen_values = true,
+        required_unless_present = "lender_schedule"
+    )]
+    pub principal: Option<String>,
     /// Nominal annual percentage, 0 through 100, at most four decimal places.
+    #[arg(
+        long,
+        allow_hyphen_values = true,
+        required_unless_present = "lender_schedule"
+    )]
+    pub rate: Option<String>,
+    /// Monthly term, 1 through 1200. With --payment, omit it to pay until the
+    /// loan is repaid.
+    #[arg(long, required_unless_present_any = ["payment", "lender_schedule"])]
+    pub months: Option<u32>,
+    /// Lender's fixed monthly payment in major currency units, used instead of
+    /// the calculated payment.
     #[arg(long, allow_hyphen_values = true)]
-    pub rate: String,
-    /// Monthly term, 1 through 1200.
-    #[arg(long)]
-    pub months: u32,
+    pub payment: Option<String>,
+    /// Lender's schedule as CSV (- for stdin), used exactly as printed. Needs the
+    /// columns date, payment, principal, interest and balance, in major currency
+    /// units.
+    #[arg(
+        long,
+        value_name = "FILE",
+        conflicts_with_all = ["principal", "rate", "months", "payment"]
+    )]
+    pub lender_schedule: Option<InputSource>,
     /// Currency used to interpret and display amounts.
     #[arg(long)]
     pub currency: Option<Currency>,
@@ -1196,9 +1221,10 @@ pub struct LoanPayArgs {
     /// Asset account credited for the total payment.
     #[arg(long)]
     pub paying_account: String,
-    /// Payment transaction date (YYYY-MM-DD).
-    #[arg(long)]
-    pub date: CalendarDateArg,
+    /// Payment transaction date (YYYY-MM-DD). Defaults to the due date in the
+    /// lender's schedule.
+    #[arg(long, required_unless_present = "lender_schedule")]
+    pub date: Option<CalendarDateArg>,
     /// Unique reference for this loan and payment; reuse it safely on retries.
     #[arg(long)]
     pub reference: String,
@@ -2999,6 +3025,23 @@ EXAMPLES:\n  \
 
     /// Summarise Schedule C tags, including unmapped and untagged activity.
     ScheduleC(crate::commands::report_tax::TaxArgs),
+
+    /// Prepare Form 1065 and each partner's Schedule K-1 (not a filed form).
+    #[command(
+        name = "form-1065",
+        alias = "1065",
+        after_help = "\
+Reads the partnership recorded with `owner-basis setup` and its yearly facts.\n\n\
+EXAMPLES:\n  \
+    $ bk --company acme report form-1065 --year 2025\n  \
+    $ bk --company acme --format csv report form-1065 --year 2025\
+"
+    )]
+    Form1065 {
+        /// Calendar tax year, 2025 or 2026.
+        #[arg(long)]
+        year: crate::db::tax_facts::FactYear,
+    },
 
     /// Summarise vendor payments from payee metadata (not a filed form).
     #[command(name = "1099", alias = "1099-nec")]

@@ -274,9 +274,9 @@ rejected. See the [HTTP client example](../../../README.md#streamable-http) and
 | `ledger_setup_statement_preview` | Freeze bounded statement content with a setup generation and request reference |
 | `ledger_setup_statement_commit` | Approve the exact batch with `company`, `batch_id`, and `preview_sha256` |
 | `ledger_setup_statement_receipt` | Read audited import provenance with `company` and `batch_id` |
-| `period_close`, `period_reopen`, `period_list` | `company`; close requires `through` (YYYY-MM-DD), reopen requires nonempty `reason`; close/reopen require `ledger/admin` under enforcement |
-| `reconcile_statement` | Match and lock a monthly statement using existing clearings. Provide `company`, `account`, `period_end` and `statement_ending_balance`. Returns an audited undo receipt. |
-| `reconcile_list` | List statement receipts and outstanding account months. Provide `company` and optionally filter by `account` or `currency`. |
+| `period_close`, `period_reopen`, `period_list` | `company`; close requires `through` (YYYY-MM-DD) and accepts `allow_future`, reopen requires nonempty `reason`; close/reopen require `ledger/admin` under enforcement |
+| `reconcile_statement` | Match and lock a statement that closes on any date using existing clearings. Provide `company`, `account`, `period_end` and `statement_ending_balance`, and optionally `period_start`. Returns an audited undo receipt. |
+| `reconcile_list` | List statement receipts and outstanding statement periods. Provide `company` and optionally filter by `account` or `currency`. |
 | `company_list`, `company_show` | List companies; show accepts `slug` |
 | `company_create` | `slug`, `name`, optional `description`. Uses the same audited insert as CLI creation and setup book creation |
 | `company_delete` | `slug`. This call confirms deletion, records the prior company in the audit log, and returns `{"deleted":"slug"}`. Returns `VALIDATION` for retained data. Requires `ledger/admin` under enforcement |
@@ -709,10 +709,10 @@ file or `-` for stdin in the CLI. Supply bounded content directly to MCP.
 ### Report kinds
 
 `report.kind` accepts `trial-balance`, `balance`,
-`income-statement`, `balance-sheet`, `tax-summary`, `schedule-c`, `1099`, `ledger`, `budget-variance`,
+`income-statement`, `balance-sheet`, `tax-summary`, `schedule-c`, `form-1065`, `1099`, `ledger`, `budget-variance`,
 `cash-flow`, `cash-forecast`, `aging`, `reconciliation`, or `trend`, including their period/comparison and
-metadata options. These are the 13 canonical CLI report kinds; `1099-nec` is an
-alias for `1099`. Trial balance, account balance, balance sheet, and
+metadata options. These are the 15 canonical CLI report kinds; `1099-nec` is an
+alias for `1099`, and `1065` for `form-1065`. `form-1065` takes only `year`. Trial balance, account balance, balance sheet, and
 reconciliation take `as_of` as an alias for `to` (CLI: `--as-of` for `--to`).
 Aging takes `as_of`. Use `from` and `to` for other date-range reports.
 
@@ -792,7 +792,9 @@ bk --company acme period reopen --reason "Correct a missing January receipt"
 Each company closes independently. A close locks **all transaction dates on or
 before** the inclusive cutoff, across currencies. An active close can only advance
 the cutoff. An equal or earlier date is a validation error. A close later than
-today in the local time zone returns `FUTURE_PERIOD_CUTOFF`. Reopen clears the
+today in the local time zone returns `FUTURE_PERIOD_CUTOFF` unless you pass
+`--allow-future` (`allow_future: true` in MCP). Closing ahead blocks new postings
+dated today, too, until the cutoff has passed or you reopen. Reopen clears the
 company's entire cutoff and requires a nonempty reason. Both operations require
 `ledger/admin` when capability enforcement is on; listing requires `ledger/read`.
 No token is needed with enforcement off unless the caller supplies one.
@@ -1605,13 +1607,17 @@ Find orphaned intercompany correlations. Does not require `--company` (scans all
 
 ```bash
 bk loan schedule --principal 200000 --rate 6 --months 360 --currency USD --json
+bk loan schedule --principal 41400 --rate 7 --payment 865
+bk loan schedule --lender-schedule truck-loan.csv
 ```
 
 | Flag | Meaning |
 |------|---------|
 | `--principal AMOUNT` | Required original principal, positive major currency units |
 | `--rate PERCENT` | Required nominal annual percentage, 0 through 100, up to four decimal places |
-| `--months N` | Required number of monthly payments, 1 through 1,200 |
+| `--months N` | Number of monthly payments, 1 through 1,200. Required without `--payment` |
+| `--payment AMOUNT` | Lender's fixed monthly payment, used instead of the calculated one |
+| `--lender-schedule FILE` | Lender's schedule as CSV, or `-` for stdin. Replaces the four flags above |
 | `--currency CODE` | Currency; defaults to `BEANKEEPER_CURRENCY`, then USD |
 
 No company or database is needed. `loan schedule` does not open, create, or
@@ -1628,18 +1634,35 @@ regular payment is at least one minor unit and payments cap at the remaining
 principal plus interest, so very small loans can finish early. Zero-rate loans
 are supported. All CLI monetary values, including totals, must fit `i64`.
 
+With `--payment` and no `--months`, payments continue until the loan is repaid,
+and the last one is smaller. With both, the last payment of the term clears the
+whole remaining balance, so it can be a balloon. The payment must cover each
+month's interest. Lenders round interest in their own ways, so a calculated split
+can differ from the lender's by a cent or two. Use `--lender-schedule` when the
+books must match exactly.
+
+`--lender-schedule` uses the lender's figures exactly as printed. The CSV needs a
+header row with `date`, `payment`, `principal`, `interest` and `balance`, in any
+order; other columns are ignored. Dates are `YYYY-MM-DD` and amounts are plain
+major currency units, such as `865.00`. Payments can vary and the schedule can end
+before payoff. The command rejects a row whose principal and interest do not add
+up to the payment, whose balance does not follow from the row above, or whose date
+is earlier than the row above. The original principal is the first balance plus
+the first principal. Table output adds the due dates. The CSV output of
+`loan schedule` has minor units and no dates, so it is not a lender schedule.
+
 ### `bk loan pay`
 
-Accepts all schedule flags plus the required flags below, and requires a
+Accepts the schedule flags plus the required flags below, and requires a
 company through `--company` or `BEANKEEPER_COMPANY`.
 
 | Flag | Meaning |
 |------|---------|
-| `--payment-number N` | One-based payment number present in the calculated schedule |
+| `--payment-number N` | One-based payment number present in the schedule |
 | `--liability CODE` | Existing liability account, debited for principal |
 | `--interest-account CODE` | Existing expense account, debited for interest |
 | `--paying-account CODE` | Existing asset account, credited for the payment total |
-| `--date YYYY-MM-DD` | Transaction date |
+| `--date YYYY-MM-DD` | Transaction date. Optional with `--lender-schedule`, where it defaults to the due date |
 | `--reference KEY` | Nonempty unique reference for this loan and payment |
 | `--on-conflict error\|skip` | Duplicate reference behavior, default `error` |
 
@@ -1647,6 +1670,10 @@ company through `--company` or `BEANKEEPER_COMPANY`.
 bk --company acme loan pay --principal 200000 --rate 6 --months 360 \
   --payment-number 1 --liability 2000 --interest-account 5100 \
   --paying-account 1000 --date 2026-11-20 --reference mortgage-2026-11 --json
+
+bk --company acme loan pay --lender-schedule truck-loan.csv \
+  --payment-number 1 --liability 2100 --interest-account 5100 \
+  --paying-account 1000 --reference truck-2025-06 --json
 ```
 
 Posts through the existing transaction validation and atomic audited path;
@@ -1658,10 +1685,10 @@ the posted entries. Retry with the same reference; `skip` reports the existing
 transaction and does not promise its terms match the supplied calculation.
 
 No loan records or schema migrations are introduced. Both commands are
-stateless: original terms and payment number are explicit, payment order is
+stateless: the terms or lender schedule and the payment number are explicit, payment order is
 not enforced, and liability balances are not used to recalculate payments.
-Persistent loan tracking, extra payments, fees, daily interest and variable
-rates are outside scope. These commands do not add MCP tools.
+Persistent loan tracking and fees are outside scope. The calculator does not
+cover extra payments, daily interest or variable rates; a lender schedule can. These commands do not add MCP tools.
 
 ## Budgets
 
@@ -1868,6 +1895,21 @@ CSV has a `section` column and includes unmatched rows. JSON/CSV use integer
 minor units; JSON adds decimal display strings. No deduction limits are applied.
 See [the supported line table and full contract](../../tax-exports.md).
 
+### `bk report form-1065`
+
+```sh
+bk --company acme report form-1065 --year 2025 --json
+bk --company acme --format csv report form-1065 --year 2025
+```
+
+Alias: `1065`. `--year` is 2025 or 2026 and required. Global `--format` and
+`--json` choose the output. Needs an `owner-basis setup` for a partnership, with
+a `line` on each ordinary account and each partner's `role` and
+`guaranteed_payments`. JSON `data` includes `complete`, `unresolved`, `notices`,
+`page_1`, `page_1_sources`, `schedule_k`, `self_employment`, `schedule_m1`,
+`schedule_m2` and `partners`. Rely on the figures only when `complete` is true.
+See [Form 1065 and Schedule K-1](../../form-1065.md).
+
 ### `bk report 1099`
 
 ```sh
@@ -1883,7 +1925,10 @@ threshold appear; `0` lists every payee. Annotate transactions with nonempty
 string `payee` and optional string `tin`, `payee_address`, and `vendor_id`.
 Grouping prefers `vendor_id`, then a linked counterparty, then a
 whitespace-normalized payee. Conflicting nonempty details fail validation.
-Customer receipts and credit-card or processor-settled lines are excluded.
+Customer receipts and credit-card or processor-settled lines are excluded. So are
+card payments through a clearing account, payments into a card or loan account
+with a bank feed or reconciled statement, `transfer` links, and payments reviewed
+in `contractor-tax` as `outside_box_one`, such as a refundable deposit.
 Each included transaction contributes its full debit total, counted once even
 with split debit legs. JSON includes `threshold` and `vendors` with
 payee/details, payment count, total, and `meets_threshold`. CSV carries all vendor
@@ -2785,6 +2830,29 @@ statement reconciliation state intact. The show command lists allocations
 and outstanding balances per liability entry. Payroll calculation, payment
 execution and payroll forms remain with the provider.
 
+### Several runs in one file
+
+Replace the top-level `run` object with a `runs` array to review and import many
+runs with one digest. Each item is `{"run": {...}}` or `{"gusto": {...}}` in the
+single-run format, and all items share `accounts`:
+
+```json
+{
+  "runs": [
+    {"run": {"key": {"provider": "provider-adapter", "organization": "employer-key", "run": "2026-01a"}, "...": "..."}},
+    {"run": {"key": {"provider": "provider-adapter", "organization": "employer-key", "run": "2026-01b"}, "...": "..."}}
+  ],
+  "accounts": [{"component": "gross_wages", "code": "5000"}]
+}
+```
+
+Preview returns one `digest`, the `run_count`, `totals` per account and side to
+compare with the provider's report, and the journal of each run. Import posts or
+proposes every run or none, and returns the payroll ID of each. Runs already
+imported with the same content are returned with `existing: true`, so a file
+can grow through the year. Run keys must be distinct, all runs must use one
+currency, and the file limit is 64 KiB.
+
 ### Gusto aggregate totals
 
 For simple US wage runs, the same commands accept a local Gusto totals export.
@@ -2803,6 +2871,54 @@ a `totals` object with these decimal-string fields from the
 Supply aggregate totals only. The adapter does not need employee records or
 provider credentials. It recognizes gross wages and employer tax expense
 against net pay and combined employee and employer taxes payable.
+
+### Gusto annual summary
+
+An annual summary has no per-run amounts, so the export must say how the totals
+divide. Replace `run` with `gusto_summary`:
+
+```json
+{
+  "gusto_summary": {
+    "organization": "employer-key",
+    "year": 2025,
+    "revision": 1,
+    "totals": {
+      "gross_pay": "200.00",
+      "net_pay": "140.00",
+      "employee_taxes": "40.00",
+      "employer_taxes": "15.00",
+      "employee_benefits_deductions": "20.00"
+    },
+    "split": {
+      "equal": [
+        {"run_id": "2025-01a", "period": {"start": "2025-01-01", "end": "2025-01-15"}, "check_date": "2025-01-15"},
+        {"run_id": "2025-01b", "period": {"start": "2025-01-16", "end": "2025-01-31"}, "check_date": "2025-01-31"}
+      ]
+    }
+  },
+  "accounts": [
+    {"component": "gross_wages", "code": "5000"},
+    {"component": "employer_taxes", "code": "5200"},
+    {"component": "net_pay", "code": "2000"},
+    {"component": "tax_withholdings", "code": "2100"},
+    {"component": "benefit_withholdings", "code": "2200"}
+  ]
+}
+```
+
+- `split.equal` states that every run was identical. Each total must divide
+  exactly by the number of runs. A remainder is refused rather than assigned to
+  a run. Journal memos say `1/24 of 2025 annual total`, so these amounts stay
+  distinguishable from figures Gusto reported for a run.
+- `split.listed` takes the same fields plus `totals` for each run. The listed
+  runs must add up to every annual total.
+
+Gross pay must equal net pay, employee taxes and employee benefit deductions
+combined, and every check date must fall in `year`. Employee benefit deductions
+go to `benefit_withholdings`. Preview and import then work as for a batch. Use
+Gusto's own run IDs where you have them: importing the finalized run later under
+the same ID is then refused instead of posting its wages twice.
 
 ## Invoices and bills
 

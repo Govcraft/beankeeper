@@ -9,7 +9,7 @@ use super::{
     accounts::{Accounts, StatementAccount},
     amounts::{self, Mark, PrintedAmount},
     dates::{DateFormats, Period, PrintedDate},
-    layout::{self, BalanceKind, BalanceTable, ColumnKind, Flow, HEADING_LINES, Header, OwedSigns},
+    layout::{self, BalanceKind, BalanceTable, ColumnKind, Flow, HEADING_LINES, Header, OwedSign},
     text::{self, Document, Line, Word},
 };
 use crate::commands::reference::{TransactionReference, check_new};
@@ -88,7 +88,7 @@ pub(super) struct Reading {
     /// Printed totals of money moved one way, in minor units.
     pub(super) totals: Vec<(Flow, i64)>,
     /// Signs that a balance is owed, with the account they were printed under.
-    pub(super) owed: Vec<(Option<usize>, OwedSigns)>,
+    pub(super) owed: Vec<(Option<usize>, OwedSign)>,
     /// How many different statement periods the document prints.
     pub(super) periods: usize,
 }
@@ -108,6 +108,25 @@ enum Outcome {
     DailyBalance,
 }
 
+/// What the titles above say that a list holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Listing {
+    Transactions,
+    Balances,
+    /// Transactions that have not posted.
+    Pending,
+}
+
+impl Listing {
+    /// Headings or rows of transactions end a list of balances.
+    const fn without_balances(self) -> Self {
+        match self {
+            Self::Balances | Self::Transactions => Self::Transactions,
+            Self::Pending => Self::Pending,
+        }
+    }
+}
+
 pub(super) struct Reader<'a> {
     options: &'a ReadOptions<'a>,
     formats: DateFormats,
@@ -120,10 +139,7 @@ pub(super) struct Reader<'a> {
     last_edges: Vec<(f64, f64)>,
     /// Rows may follow, so an amount without a date could be one of them.
     in_table: bool,
-    /// The title or headings above say that a list holds balances.
-    lists_balances: bool,
-    /// The title above says that its rows have not posted.
-    is_pending: bool,
+    listing: Listing,
     /// The left edge of the last row.
     last_left: Option<f64>,
     /// The lines without amounts just above, which may be table headings.
@@ -169,8 +185,7 @@ impl<'a> Reader<'a> {
             last_row: None,
             last_edges: Vec::new(),
             in_table: false,
-            lists_balances: false,
-            is_pending: false,
+            listing: Listing::Transactions,
             last_left: None,
             headings: Vec::new(),
             balance_table: None,
@@ -246,9 +261,11 @@ impl<'a> Reader<'a> {
         let amounts = amounts::read(&line.words, self.options.currency);
         let start = self.row_start(line);
         if start.is_none() {
+            let account = self.reading.accounts.current;
+            let signs = OwedSign::read(&line.words);
             self.reading
                 .owed
-                .push((self.reading.accounts.current, OwedSigns::read(&line.words)));
+                .extend(signs.into_iter().map(|sign| (account, sign)));
         }
         if amounts.is_empty() {
             let body = start.as_ref().map(|(start, date)| start + date.words);
@@ -298,8 +315,11 @@ impl<'a> Reader<'a> {
         self.balance_table = None;
         self.interruption.get_or_insert_default();
         self.in_table = header.has_text();
-        self.lists_balances =
-            !header.has_text() && (self.lists_balances || header.lists_balances());
+        if header.has_text() {
+            self.listing = self.listing.without_balances();
+        } else if header.lists_balances() {
+            self.listing = Listing::Balances;
+        }
         self.header = Some(header);
         if amounts::names_other_currency(&line.words, self.options.currency) {
             self.unread(page, line, Some(OTHER_CURRENCY));
@@ -324,7 +344,7 @@ impl<'a> Reader<'a> {
             .collect();
         self.last_left = line.words.first().map(|word| word.left);
         self.in_table = true;
-        self.lists_balances = false;
+        self.listing = self.listing.without_balances();
         self.balance_table = None;
         self.interruption = None;
         self.reading.rows.push(row);
@@ -396,7 +416,10 @@ impl<'a> Reader<'a> {
         let leading = &line.words[..start];
         let body_words = &line.words[body..];
         if self.has_second_entry(body_words) {
-            return if self.lists_balances && leading.is_empty() && !has_letters(body_words) {
+            return if self.listing == Listing::Balances
+                && leading.is_empty()
+                && !has_letters(body_words)
+            {
                 Ok(Outcome::DailyBalance)
             } else {
                 Err("it holds more than one entry")
@@ -432,7 +455,7 @@ impl<'a> Reader<'a> {
             |header| header.split_reference(leading, &words),
         );
         let description = match (description.as_str(), leading) {
-            ("", []) if self.lists_balances => return Ok(Outcome::DailyBalance),
+            ("", []) if self.listing == Listing::Balances => return Ok(Outcome::DailyBalance),
             ("", []) => return Err("it has no description"),
             // A paid check is listed by its number alone.
             ("", [number, ..]) => format!("Check {}", number.text),
@@ -441,7 +464,7 @@ impl<'a> Reader<'a> {
         for (_, amount) in &columns {
             self.check_amount(line, amount, amounts)?;
         }
-        if self.is_pending {
+        if self.listing == Listing::Pending {
             return Err("the title above it says that it has not posted");
         }
         Ok(Outcome::Row(Box::new(ReadRow {
@@ -632,25 +655,25 @@ impl<'a> Reader<'a> {
             return;
         }
         if layout::is_pending(&line.words) {
-            self.is_pending = true;
+            self.listing = Listing::Pending;
             return;
         }
         if layout::names_transactions(&line.words) {
-            self.is_pending = false;
+            self.listing = Listing::Transactions;
         }
         if let Some(section) = layout::section(&line.words) {
             self.enter_section(layout::title(&line.words), section.flow());
-            self.lists_balances = false;
+            self.listing = self.listing.without_balances();
         }
         if line.words.len() <= 7 && layout::mentions_balance(&line.words) {
-            self.lists_balances = true;
+            self.listing = Listing::Balances;
         }
     }
 
     fn enter_account(&mut self, page: usize, account: StatementAccount) {
         if self.reading.accounts.enter(account) {
             self.section = None;
-            self.is_pending = false;
+            self.listing = Listing::Transactions;
             self.in_table = false;
         }
         if let Some(index) = self.reading.accounts.current {

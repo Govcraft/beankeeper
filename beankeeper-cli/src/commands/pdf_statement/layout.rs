@@ -522,20 +522,20 @@ pub(super) fn is_pending(words: &[Word]) -> bool {
         })
 }
 
-/// What a line says about whether the statement's balance is owed.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct OwedSigns {
+/// Something a statement prints when its balance is owed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OwedSign {
     /// A card, a loan, or a debt is mentioned.
-    pub(super) mentioned: bool,
+    Mention,
     /// Words that only a statement of money owed prints about itself.
-    pub(super) terms: bool,
+    Term,
     /// The labels that card statements give their balances.
-    pub(super) previous: bool,
-    pub(super) new: bool,
+    PreviousBalance,
+    NewBalance,
 }
 
-impl OwedSigns {
-    pub(super) fn read(words: &[Word]) -> Self {
+impl OwedSign {
+    pub(super) fn read(words: &[Word]) -> Vec<Self> {
         let names = words
             .iter()
             .map(|word| heading(&word.text))
@@ -547,47 +547,48 @@ impl OwedSigns {
                     .any(|window| window.iter().zip(*phrase).all(|(name, part)| name == part))
             })
         };
-        let card = names.iter().enumerate().any(|(index, name)| {
+        let is_card = names.iter().enumerate().any(|(index, name)| {
             matches!(name.as_str(), "card" | "cardholder" | "cardmember")
                 && !index
                     .checked_sub(1)
                     .is_some_and(|before| matches!(names[before].as_str(), "debit" | "atm"))
         });
-        Self {
-            mentioned: card
-                || names.iter().any(|name| {
-                    matches!(
-                        name.as_str(),
-                        "visa" | "mastercard" | "amex" | "loan" | "liability" | "owed"
-                    )
-                }),
-            terms: has(&[
-                &["minimum", "payment"],
-                &["payment", "due"],
-                &["credit", "limit"],
-                &["available", "credit"],
-                &["line", "of", "credit"],
-            ]),
-            previous: has(&[
-                &["previous", "balance"],
-                &["previous", "statement", "balance"],
-            ]),
-            new: has(&[&["new", "balance"], &["new", "statement", "balance"]]),
-        }
-    }
-
-    pub(super) const fn or(self, other: Self) -> Self {
-        Self {
-            mentioned: self.mentioned || other.mentioned,
-            terms: self.terms || other.terms,
-            previous: self.previous || other.previous,
-            new: self.new || other.new,
-        }
+        let mention = is_card
+            || has(&[
+                &["visa"],
+                &["mastercard"],
+                &["amex"],
+                &["loan"],
+                &["liability"],
+                &["owed"],
+            ]);
+        let term = has(&[
+            &["minimum", "payment"],
+            &["payment", "due"],
+            &["credit", "limit"],
+            &["available", "credit"],
+            &["line", "of", "credit"],
+        ]);
+        let previous = has(&[
+            &["previous", "balance"],
+            &["previous", "statement", "balance"],
+        ]);
+        let new = has(&[&["new", "balance"], &["new", "statement", "balance"]]);
+        [
+            (mention, Self::Mention),
+            (term, Self::Term),
+            (previous, Self::PreviousBalance),
+            (new, Self::NewBalance),
+        ]
+        .into_iter()
+        .filter_map(|(found, sign)| found.then_some(sign))
+        .collect()
     }
 
     /// Whether the statement can only be about money owed.
-    pub(super) const fn are_certain(self) -> bool {
-        self.terms || (self.previous && self.new)
+    pub(super) fn is_certain(signs: &[Self]) -> bool {
+        signs.contains(&Self::Term)
+            || (signs.contains(&Self::PreviousBalance) && signs.contains(&Self::NewBalance))
     }
 }
 

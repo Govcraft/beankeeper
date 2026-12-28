@@ -1,4 +1,4 @@
-//! A completed month is an audited receipt backed by the exact clearings it locked.
+//! A completed statement is an audited receipt backed by the exact clearings it locked.
 
 use std::{borrow::Borrow, collections::BTreeMap};
 
@@ -23,7 +23,7 @@ use crate::db::{
     ids::{ClearingId, EntryId, ReceiptId},
     periods::{self, PeriodChange, PeriodDate},
     statement::{
-        StatementBalance, StatementClose, StatementKey, StatementMonth, StatementRef,
+        StatementBalance, StatementClose, StatementKey, StatementPeriod, StatementRef,
         StatementSelection,
     },
 };
@@ -34,8 +34,11 @@ use crate::identity::Admin;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatementInput {
     pub account: AccountCode,
-    #[serde(with = "crate::request::text")]
-    pub month: StatementMonth,
+    /// Closing date. Stored proposals name it `month`.
+    #[serde(rename = "month", with = "crate::request::text")]
+    pub end: PeriodDate,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<PeriodDate>,
     #[serde(with = "crate::request::text")]
     pub ending: MajorAmount,
     pub currency: Option<Currency>,
@@ -145,6 +148,7 @@ impl StatementReceipt {
 }
 
 struct Timeline {
+    period: StatementPeriod,
     previous: Option<ReceiptId>,
     opening: StatementBalance,
 }
@@ -155,7 +159,7 @@ struct Timeline {
 struct StatementBalanceProof<'a> {
     tx: &'a AuditedTx<'a>,
     company: Company<'a>,
-    month: StatementMonth,
+    period: StatementPeriod,
     evidence: StatementEvidence,
     entry_amounts: BTreeMap<EntryId, PositiveMinorUnits>,
 }
@@ -176,17 +180,16 @@ impl<'a> StatementBalanceProof<'a> {
             ));
         }
         let currency = resolve_report_currency(tx.read(), company.slug().as_str(), input.currency)?;
-        let ending = StatementBalance::try_from((input.ending, currency))?;
         let normal = account.account_type.normal_balance();
-        let period_start = input.month.start();
-        let period_end = input.month.end();
-        let timeline = timeline(&company, &input.account, currency, normal, input.month)?;
+        let timeline = timeline(&company, currency, normal, &input)?;
+        let ending = StatementBalance::try_from((input.ending, currency))?;
+        let period = timeline.period;
         let scope = StatementMatch {
             company: &company,
             account: &input.account,
             currency,
             normal,
-            month: input.month,
+            period,
             statement_ref: input.statement_ref.as_ref(),
         };
         let selected = scope.select(input.selection)?;
@@ -199,7 +202,7 @@ impl<'a> StatementBalanceProof<'a> {
         Ok(Self {
             tx,
             company,
-            month: input.month,
+            period,
             entry_amounts: selected
                 .iter()
                 .map(|item| (item.member.entry_id, item.entry_amount))
@@ -207,9 +210,9 @@ impl<'a> StatementBalanceProof<'a> {
             evidence: StatementEvidence {
                 account: input.account,
                 currency,
-                period_start,
-                period_end,
-                statement_date: period_end,
+                period_start: period.start(),
+                period_end: period.end(),
+                statement_date: period.end(),
                 statement_ref: input.statement_ref,
                 opening_balance: timeline.opening,
                 statement_ending_balance: ending,
@@ -245,7 +248,7 @@ impl<'a> StatementBalanceProof<'a> {
         let key = StatementKey::from((
             self.evidence.account.clone(),
             self.evidence.currency,
-            self.month,
+            self.period.closing(),
         ));
         let evidence = serde_json::to_string(&self.evidence).map_err(|error| {
             CliError::General(format!("cannot encode statement evidence: {error}"))
@@ -285,7 +288,8 @@ impl<'a> StatementBalanceProof<'a> {
             let previous = before
                 .as_ref()
                 .and_then(periods::PeriodLock::closed_through);
-            let state = resolve_period_change(PeriodChange::Close(self.month.into()), previous)?;
+            let state =
+                resolve_period_change(PeriodChange::Close(self.period.closing()), previous)?;
             store_period_state(tx, actor, company, before.as_ref(), state)?;
             Ok(PeriodClose {
                 previous_cutoff: previous.map(PeriodDate::date),
@@ -386,11 +390,11 @@ impl From<&StatementEvidence> for StatementReview {
 
 fn timeline(
     scope: &Company<'_>,
-    account: &AccountCode,
     currency: Currency,
     normal: DebitOrCredit,
-    month: StatementMonth,
+    input: &StatementInput,
 ) -> Result<Timeline, CliError> {
+    let account = &input.account;
     let latest: Option<(ReceiptId, NaiveDate, StatementBalance)> = scope
         .read()
         .query_row(
@@ -403,16 +407,21 @@ fn timeline(
         )
         .optional()?;
     if let Some((receipt, end, opening)) = latest {
-        if end >= month.end() {
+        // Check the closing date first, so a repeat names its receipt.
+        let overlaps =
+            end >= input.end.date() || input.start.is_some_and(|start| end >= start.date());
+        if overlaps {
             return Err(CliError::Validation(format!(
-                "account {account} ({currency}) already has a statement through {end} (receipt {receipt}); statements must advance month-end"
+                "account {account} ({currency}) already has a statement through {end} (receipt {receipt}); the next statement must start after that date"
             )));
         }
         return Ok(Timeline {
+            period: StatementPeriod::following(Some(end), input.start, input.end)?,
             previous: Some(receipt),
             opening,
         });
     }
+    let period = StatementPeriod::following(None, input.start, input.end)?;
     let mut stmt = scope.read().prepare(
         "SELECT CASE WHEN e.direction = ?5 THEN c.amount ELSE -c.amount END, t.currency
          FROM entry_clearings c
@@ -426,12 +435,13 @@ fn timeline(
             scope.slug(),
             account.as_str(),
             currency.code(),
-            month.start(),
+            period.start(),
             normal.code()
         ],
         |row| StatementBalance::read(row, 0),
     )?;
     Ok(Timeline {
+        period,
         previous: None,
         opening: StatementBalance::sum(currency, cleared.map(|value| value.map_err(Into::into)))?,
     })
@@ -442,7 +452,7 @@ struct StatementMatch<'a> {
     account: &'a AccountCode,
     currency: Currency,
     normal: DebitOrCredit,
-    month: StatementMonth,
+    period: StatementPeriod,
     statement_ref: Option<&'a StatementRef>,
 }
 
@@ -470,8 +480,8 @@ impl StatementMatch<'_> {
                     self.company.slug(),
                     self.account.as_str(),
                     self.currency.code(),
-                    self.month.start(),
-                    self.month.end(),
+                    self.period.start(),
+                    self.period.end(),
                     self.normal.code(),
                     self.statement_ref.map(AsRef::as_ref)
                 ],
@@ -957,7 +967,8 @@ fn verify_balances(reader: ReadConn<'_>) -> Result<(), CliError> {
         read_members(reader, &mut row)?;
         let company = verify_snapshot(reader, &row)?;
         let evidence = row.evidence;
-        let month = StatementMonth::try_from(PeriodDate::try_from(evidence.period_end)?)?;
+        let period =
+            StatementPeriod::try_from((evidence.period_start, evidence.period_end.try_into()?))?;
         let net = StatementBalance::sum(
             evidence.currency,
             evidence
@@ -969,13 +980,12 @@ fn verify_balances(reader: ReadConn<'_>) -> Result<(), CliError> {
             StatementBalance::sum(evidence.currency, [Ok(evidence.opening_balance), Ok(net)])?;
         if net != evidence.cleared_net
             || ending != evidence.statement_ending_balance
-            || evidence.period_start != month.start()
             || evidence.matched.iter().any(|member| {
-                !(month.start()..=month.end()).contains(&member.cleared_on)
+                !(period.start()..=period.end()).contains(&member.cleared_on)
                     || member.posted_on > member.cleared_on
                     || member
                         .previously_reconciled_on
-                        .is_some_and(|date| date < member.cleared_on || date > month.end())
+                        .is_some_and(|date| date < member.cleared_on || date > period.end())
             })
         {
             return Err(CliError::Database(format!(
@@ -987,11 +997,11 @@ fn verify_balances(reader: ReadConn<'_>) -> Result<(), CliError> {
             let scope = (company, evidence.account, evidence.currency.code());
             let previous = active.insert(
                 scope,
-                (row.receipt, month.end(), evidence.statement_ending_balance),
+                (row.receipt, period.end(), evidence.statement_ending_balance),
             );
             if previous.map(|(id, _, _)| id) != evidence.prior_statement
                 || previous.is_some_and(|(_, end, balance)| {
-                    end >= month.end() || balance != evidence.opening_balance
+                    end >= period.start() || balance != evidence.opening_balance
                 })
                 || evidence
                     .matched
@@ -1015,8 +1025,11 @@ fn verify_snapshot(reader: ReadConn<'_>, row: &StatementReceipt) -> Result<Compa
         [row.receipt],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
-    let month = StatementMonth::try_from(PeriodDate::try_from(row.period_end())?)?;
-    let recorded = StatementKey::from((row.account().clone(), row.currency(), month));
+    let recorded = StatementKey::from((
+        row.account().clone(),
+        row.currency(),
+        row.period_end().try_into()?,
+    ));
     if recorded.to_string() != key || !snapshot_matches(&row.evidence, &snapshot) {
         return Err(CliError::Database(format!(
             "typed proof does not match audit evidence on statement receipt {}",

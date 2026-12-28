@@ -15,7 +15,7 @@ use super::{
     BalanceStatus, OtherAccount, PdfStatement, PdfStatementError, ReadOptions, StatementCheck,
     StatementRow, UnreadLine,
     amounts::{Mark, PrintedAmount},
-    layout::{BalanceKind, Flow, OwedSigns},
+    layout::{BalanceKind, Flow, OwedSign},
     reader::{Movement, PrintedBalance, ReadRow, Reading, Scope, SectionTitle},
 };
 use crate::output::amounts::format_minor_grouped;
@@ -27,7 +27,7 @@ struct Selected {
     /// Opening and closing balances with the number of selected rows before each.
     balances: Vec<(BalanceKind, PrintedAmount, usize)>,
     /// Signs that the balance is owed, and whether the account's kind says so.
-    owed: (OwedSigns, Option<bool>),
+    owed: (Vec<OwedSign>, Option<bool>),
     /// Every balance found is a total over accounts.
     only_totals: bool,
     account: Option<String>,
@@ -91,7 +91,7 @@ impl Reading {
         check.problems.extend(proof.order_problem());
         check
             .problems
-            .extend(proof.account_type_problem(selected.owed, options));
+            .extend(proof.account_type_problem(&selected.owed, options));
         if selected.only_totals {
             check.problems.push(
                 "The only balances found are totals, which may cover more than one account."
@@ -222,7 +222,8 @@ impl Reading {
             .owed
             .iter()
             .filter(|(account, _)| account.is_none() || is_only || *account == chosen)
-            .fold(OwedSigns::default(), |all, &(_, signs)| all.or(signs));
+            .map(|&(_, sign)| sign)
+            .collect();
         let owed = (owed, chosen.and_then(|index| self.accounts.is_owed(index)));
         let mut unread = self
             .unread
@@ -424,12 +425,13 @@ impl Proof<'_> {
     /// every sign turned around.
     fn account_type_problem(
         &self,
-        (signs, kind): (OwedSigns, Option<bool>),
+        (signs, kind): &(Vec<OwedSign>, Option<bool>),
         options: &ReadOptions<'_>,
     ) -> Option<String> {
         let code = options.account.0;
         if self.owed {
-            let is_owed = kind.unwrap_or(signs.mentioned || signs.are_certain());
+            let is_owed =
+                kind.unwrap_or(signs.contains(&OwedSign::Mention) || OwedSign::is_certain(signs));
             return (!is_owed).then(|| {
                 format!(
                     "Account {code} is a liability, but nothing in the statement says that its balance is owed, as on a card or a loan."
@@ -437,7 +439,7 @@ impl Proof<'_> {
             });
         }
         let confirmed = options.positive_is_certain && options.positive_is_inflow;
-        let is_owed = kind.unwrap_or(signs.are_certain() && !confirmed);
+        let is_owed = kind.unwrap_or(OwedSign::is_certain(signs) && !confirmed);
         is_owed.then(|| {
             format!(
                 "Account {code} is an asset, but the statement looks like one for a card or a loan. Import it to a liability account, or if it is a bank account, confirm that positive amounts are money in (--positive-amount inflow)."

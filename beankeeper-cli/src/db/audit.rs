@@ -1071,8 +1071,9 @@ pub fn clear_spend_limits(
 /// Authorization, state change, and audit snapshot share one savepoint.
 ///
 /// # Errors
-/// Rejects insufficient admin grants, non-advancing closes, reopening an
-/// open company, and inconsistent persisted state.
+/// Rejects insufficient admin grants, non-advancing closes, closes after today
+/// that were not explicitly allowed, reopening an open company, and
+/// inconsistent persisted state.
 pub fn change_period(
     grant: grant::Granted<'_, grant::Admin>,
     company: &crate::db::companies::CompanySlug,
@@ -1196,6 +1197,7 @@ fn resolve_period_change(
 
     match change {
         PeriodChange::Close(cutoff) => CloseCutoff::try_from((cutoff, previous)).map(Into::into),
+        PeriodChange::CloseAhead(cutoff) => CloseCutoff::ahead(cutoff, previous).map(Into::into),
         PeriodChange::Reopen(reason) => {
             if previous.is_none() {
                 return Err(CliError::Validation(

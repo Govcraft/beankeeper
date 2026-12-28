@@ -737,10 +737,6 @@ pub(super) fn run_reconcile_all(cli: &Cli, _scope: AllCompanies) -> Result<(), C
         .render(cli, None)
 }
 
-fn orphaned_correlations(count: usize) -> CliError {
-    CliError::Validation(format!("{count} orphaned correlation(s) found"))
-}
-
 #[cfg(test)]
 mod tests {
     use crate::db::CreateAccountParams;

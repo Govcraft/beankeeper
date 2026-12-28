@@ -673,7 +673,10 @@ MCP equivalents are `period_close`, `period_reopen`, and `period_list`, with
 `company`, and respectively `through`, `reason`, or no additional arguments.
 Read-only MCP retains listing and verification. Choose today or an earlier
 date in the bookkeeper's local time zone. A later date returns
-`FUTURE_PERIOD_CUTOFF`.
+`FUTURE_PERIOD_CUTOFF`. When the owner asks to close ahead, such as finishing
+December's books a few days early, pass `--allow-future` (`allow_future: true`
+in MCP). Tell them that postings dated today stay blocked until that date has
+passed, unless they reopen the period.
 
 After reopening and closing again, lead with `close_diff.summary` and relay the
 relevant `changes[].message` in plain words. Use the exact amounts by currency
@@ -726,7 +729,7 @@ is healthy. The next close records a certificate.
 | `bk schedule create/list/run/cancel` | Manage pending recurring templates and post due occurrences |
 | `bk security create/list/price` | Register company securities and record dated prices |
 | `bk investment buy/sell/lots/holdings` | Post trades, inspect lot basis and value holdings |
-| `bk loan schedule/pay` | Calculate fixed-rate amortization or post one scheduled payment |
+| `bk loan schedule/pay` | Calculate fixed-rate amortization or read a lender's schedule, and post one scheduled payment |
 | `bk key init` | Create the local trust root inside an encrypted ledger |
 | `bk agent issue/list/revoke` | Issue attestations, inspect claims and revoke credentials |
 | `bk agent limit set/show/clear` | Manage per-agent, per-company/currency spend limits |
@@ -808,17 +811,18 @@ is healthy. The next close records a certificate.
 | `bk report balance-sheet` | Assets, Liabilities, Equity sections (incl. computed retained earnings) and balance check as of a date |
 | `bk report tax-summary` | Entries grouped by tax category |
 | `bk report schedule-c` | Schedule C lines plus unmapped/untagged activity |
+| `bk report form-1065` | Form 1065 page 1, Schedules K, M-1 and M-2, and each partner's Schedule K-1 for 2025 or 2026 |
 | `bk report 1099` | Reportable vendor outflows grouped by vendor ID, counterparty, or payee |
 | `bk report budget-variance` | Budget vs actual comparison |
 | `bk report ledger` | General ledger / account statement with running balances |
 | `bk report aging` | Receivables/payables aging buckets (allocations and links first with oldest-first fallback by default, or FIFO; by transaction date) |
-| `bk reconcile statement/list` | Match and lock monthly statements, get an undo receipt, and list account months that still need statements |
+| `bk reconcile statement/list` | Match and lock statements that close on any date, get an undo receipt, and list account periods that still need statements |
 | `bk report reconciliation` | Bank balances by default; `--mode settlement --statement ID` compares AR/AP charge applications with statement net, listing short pays, overpays and linked/unmatched credits. Supports metadata filters/grouping |
 | `bk contractor-tax review/profile/worksheet/preview` | Review dated contractor payments, record a classification without a full TIN, and prepare or preview the redacted worksheet |
 | `bk contractor-tax w9/export` | Import private W-9 details or write a protected export with the signed tax-details grant |
 | `bk owner-basis setup/year/worksheet/show` | Record owners and yearly tax facts, then compute S corporation shareholder or partner basis for 2025 or 2026 |
 | `bk passive-loss setup/year/worksheet/show` | Record rental properties and yearly facts, then limit their losses with Form 8582 for 2025 or 2026 |
-| `bk payroll preview/import` | Review and post or propose a finalized aggregate payroll journal |
+| `bk payroll preview/import` | Review and post or propose finalized aggregate payroll journals, one run or many under one digest |
 | `bk payroll fund/show` | Match a posted withdrawal to a payroll liability and review the outstanding amount |
 | `bk report cash-forecast` | Project cash positions by date and compare a reviewed scenario |
 | `bk report cash-flow` | Cash flow statement (direct method) for a period |
@@ -1171,7 +1175,7 @@ when translating the owner's answer to a setting.
 | Reconcile new bank activity | Discover authorized feeds with `bank_feed_connections` and stage updates with `bank_feed_sync`. Use `bank_feed_list` and `bank_feed_review` to inspect staged revisions. Link an existing journal with `bank_feed_link`, or post or propose the reviewed entry with `bank_feed_post`. Connection administration uses the host's Plaid credentials and signed admin authority. [Bank feeds](https://github.com/Govcraft/beankeeper/blob/main/docs/bank-feeds.md) |
 | Collect payment or pay a vendor | Use `collection_create_link` for an issued invoice and verified Stripe evidence to reconcile receipts, payouts and refunds. For vendor payments, preview and draft the instruction, obtain signed approval, then use a separate dispatch grant. Inspect uncertain provider results by lookup using the original instruction. [Stripe collection](https://github.com/Govcraft/beankeeper/blob/main/docs/payment-collection.md) · [Vendor payments](https://github.com/Govcraft/beankeeper/blob/main/docs/disbursements.md) · [Wise bridge](https://github.com/Govcraft/beankeeper/blob/main/docs/wise-bridge.md) |
 | Review costs, assets or stock | Use `project_report` for profitability and unbilled costs, `expense_claim_submit` to route a claim for review, `fixed_asset_preview` to preview book depreciation, and `inventory_valuation` for FIFO stock value. [Projects](references/commands.md#project-accounting) · [Expense claims](https://github.com/Govcraft/beankeeper/blob/main/docs/expense-claims.md) · [Fixed assets](https://github.com/Govcraft/beankeeper/blob/main/docs/fixed-assets.md) · [Inventory](https://github.com/Govcraft/beankeeper/blob/main/docs/inventory.md) |
-| Prepare payroll or tax records | Preview aggregate payroll with `payroll_preview`, import with the reviewed digest, and match actual withdrawals with `payroll_fund`. Use `tax_report` for UK GBP invoice VAT, and `contractor_tax_worksheet` for the 2025 US Form 1099-NEC worksheet. For US depreciation, record each asset's facts with `fixed_asset_tax_set` and read Form 4562 and Form 4797 amounts from `fixed_asset_tax_worksheet`. Keep W-9 materials on the configured private host path. [Payroll](references/commands.md#import-finalized-payroll) · [VAT](https://github.com/Govcraft/beankeeper/blob/main/docs/document-vat.md) · [Contractor tax](https://github.com/Govcraft/beankeeper/blob/main/docs/contractor-tax.md) · [Tax depreciation](https://github.com/Govcraft/beankeeper/blob/main/docs/fixed-assets.md#tax-depreciation) |
+| Prepare payroll or tax records | Preview aggregate payroll with `payroll_preview`, import with the reviewed digest (put a year of runs in one `runs` export), and match actual withdrawals with `payroll_fund`. Use `tax_report` for UK GBP invoice VAT, and `contractor_tax_worksheet` for the 2025 US Form 1099-NEC worksheet. For US depreciation, record each asset's facts with `fixed_asset_tax_set` and read Form 4562 and Form 4797 amounts from `fixed_asset_tax_worksheet`. Keep W-9 materials on the configured private host path. [Payroll](references/commands.md#import-finalized-payroll) · [VAT](https://github.com/Govcraft/beankeeper/blob/main/docs/document-vat.md) · [Contractor tax](https://github.com/Govcraft/beankeeper/blob/main/docs/contractor-tax.md) · [Tax depreciation](https://github.com/Govcraft/beankeeper/blob/main/docs/fixed-assets.md#tax-depreciation) |
 
 Each tool description says when to use the tool, which neighbor to use
 otherwise, what a change locks and how it is corrected. Each input in the
@@ -1259,7 +1263,10 @@ and send `currency` plus `from` and `to`, or `as_of`.
 
 Use `contractor-tax worksheet --year 2025` or MCP `contractor_tax_worksheet`
 for reviewed US contractor settlements. The transaction-tag summaries below
-remain available for estimate and historical review. [Contractor workflow](https://github.com/Govcraft/beankeeper/blob/main/docs/contractor-tax.md)
+remain available for estimate and historical review. Record W-9 status `masked`
+when a W-9 is on file without its full taxpayer ID, and classification `unknown`
+when nothing shows the vendor is exempt; `unknown` vendors count as reportable.
+[Contractor workflow](https://github.com/Govcraft/beankeeper/blob/main/docs/contractor-tax.md)
 
 Use `owner-basis worksheet --year 2025` or MCP `owner_basis_worksheet` for S
 corporation stock and debt basis, Schedule M-2, or partner outside basis. Record
@@ -1267,6 +1274,13 @@ the owners with `owner_basis_setup` and each year's facts with
 `owner_basis_year` first. Take opening figures from the prior return, and ask
 the owner who guarantees each partnership loan instead of assuming it. Report
 the figures as final only when `complete` is true. [Owner basis workflow](https://github.com/Govcraft/beankeeper/blob/main/docs/owner-basis.md)
+
+Use `report form-1065 --year 2025` or MCP `report` kind `form-1065` for a
+partnership return: page 1, Schedules K, M-1 and M-2, self-employment earnings,
+and each partner's Schedule K-1 with tax capital. It reads the owner basis setup,
+which needs a `line` on each ordinary account and each partner's `role` and
+`guaranteed_payments`. Settle everything in `unresolved` before reporting the
+figures as final. [Form 1065 guide](https://github.com/Govcraft/beankeeper/blob/main/docs/form-1065.md)
 
 Use `passive-loss worksheet --year 2025` or MCP `passive_loss_worksheet` for
 Schedule E results by property and the losses that Form 8582 allows or carries
@@ -1282,7 +1296,9 @@ tags. Inspect all three arrays: `lines`, `unmapped`, and `untagged`. Untagged
 income/expense activity stays visible. Use `report 1099` with transaction
 `--meta 'payee=Name'`, optional string `tin` and `payee_address`; total is the
 transaction's full debit amount, with split transactions counted once. Conflicting
-nonempty details per payee fail validation. The default `--threshold 600` is in
+nonempty details per payee fail validation. Link the two sides of an own-account
+transfer with `txn link --kind transfer`, and review a refundable deposit in
+`contractor-tax` as `outside_box_one`, to leave them out. The default `--threshold 600` is in
 major currency units; `--threshold 0` lists everyone. Dates and currency follow
 `tax-summary`. Use `--json`, `--format csv`, or `--output-format csv`.
 MCP `report` accepts kinds `schedule-c` and `1099` with optional `from`, `to`,
@@ -1382,7 +1398,9 @@ keep their original age; unapplied credit is not shown under a filter.
 After marking the statement's entries as cleared, use
 `bk reconcile statement --account CODE --period-end YYYY-MM-DD --statement-ending-balance AMOUNT`
 or the `reconcile_statement` tool. The ending balance is in decimal major
-units and `period_end` is the last calendar day of the month. For MCP, pass
+units and `period_end` is the closing date printed on the statement, on any day
+of the month. Pass `period_start` only when the statement does not start the day
+after the previous one. For MCP, pass
 `company`, `account`, `period_end` and `statement_ending_balance`. Specify
 `currency` for a company with multiple currencies. Optional `statement_ref`
 limits the clearings to that reference. Use `entry_ids` or `references` to
@@ -1395,9 +1413,9 @@ to review the exact entries and totals in the Desktop review queue. Record
 that the statement is complete only after approval. Refresh the evidence and
 submit a new proposal if entries or totals change.
 
-The workflow adds the selected signed clearings dated in the statement month
+The workflow adds the selected signed clearings dated in the statement period
 to the prior completed statement balance. The first run uses net reconciled
-clearings dated before the month as the opening. If a match succeeds, tell the
+clearings dated before the period as the opening. If a match succeeds, tell the
 owner the ending balance and receipt. Offer the Desktop link if they want to
 inspect the activity. Use `audit_undo` or `bk audit undo RECEIPT` to unlock a
 completed statement. The `close_period` option also locks posting for the
@@ -1457,7 +1475,7 @@ JSON retains existing status values and adds `partially_cleared` and each item�
 and as reconciled only when also reconciled on or before it (`--status reconciled
 --date D` records reconciled date `D`). Over-clearing, a `--date` before the
 transaction date, and a reconciled date before the cleared date are `VALIDATION`
-errors. Undo a completed monthly statement by receipt before editing its
+errors. Undo a completed statement by receipt before editing its
 clearings. Individual clearings outside completed statements can still be
 reset with `--status uncleared`. Outstanding items carry `reference`,
 `metadata`, `cleared_amount`, `reconciled_amount`, `remaining_amount` and
@@ -1570,7 +1588,21 @@ bk loan schedule --principal 200000 --rate 6 --months 360 --currency USD --json
 bk --company acme loan pay --principal 200000 --rate 6 --months 360 \
   --payment-number 1 --liability 2000 --interest-account 5100 \
   --paying-account 1000 --date 2026-11-20 --reference mortgage-2026-11 --json
+
+# The lender's fixed payment, until the loan is repaid
+bk loan schedule --principal 41400 --rate 7 --payment 865 --json
+
+# The lender's printed schedule; its due date is the transaction date
+bk --company acme loan pay --lender-schedule truck-loan.csv \
+  --payment-number 1 --liability 2100 --interest-account 5100 \
+  --paying-account 1000 --reference truck-2025-06 --json
 ```
+
+Prefer `--lender-schedule` when the lender's schedule is available, then
+`--payment` with the lender's payment, whose calculated split can differ from the
+lender's by a cent or two. The schedule is a CSV with the columns
+`date`, `payment`, `principal`, `interest` and `balance` in major currency units.
+Every row must add up and follow from the previous balance, or nothing posts.
 
 The calculator assumes monthly payments and nominal annual interest divided by
 twelve. `--rate` is a percentage from 0 to 100, with at most four decimal places;
@@ -1587,11 +1619,11 @@ detection. Reuse one unique reference per loan payment on every retry; add
 `loan.schedule` and `loan.pay`; pay returns the same created/skipped payload as
 `txn post`. Inspect the resulting split with `txn show`.
 
-There are no persistent loan records. Always reuse the original principal,
-rate and term with an explicit payment number. Verify the intended payment
+There are no persistent loan records. Always reuse the original terms or the
+same lender schedule with an explicit payment number. Verify the intended payment
 against the lender's statement: this helper does not infer payment order,
-check the liability balance, handle extra payments or calculate daily interest.
-Fees and variable rates are outside this feature. Schedule needs no ledger
+check the liability balance, or calculate extra payments, daily interest or
+variable rates. Use a lender schedule for those. Fees are outside this feature. Schedule needs no ledger
 unless an agent token is supplied, in which case normal token verification
 opens the database. Both commands are CLI-only; MCP tools are unchanged.
 

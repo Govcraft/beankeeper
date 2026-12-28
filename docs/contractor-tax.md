@@ -6,8 +6,8 @@ It applies the IRS aggregate threshold for the selected year: $600 for 2025
 and $2,000 for 2026. Direct payments for business services can qualify. Payment
 card and qualifying third-party network payments belong to the processor's
 reporting workflow. Corporate payments are usually outside Box 1, with an
-exception for legal services. Missing W-9 details, ambiguous payment methods,
-unsupported classifications and backup withholding go to preparer review.
+exception for legal services. Ambiguous payment methods, vendors classified as
+`other` and backup withholding go to preparer review.
 Treat uncertain processor status as unknown. Supported rule versions are fixed
 to the stated calendar year.
 [2025 IRS instructions](https://www.irs.gov/pub/irs-prior/i1099mec--2025.pdf) ·
@@ -55,12 +55,13 @@ such as `corrected_payment_method`. The audit records the actor, previous
 and new classifications and associated source posting. The worksheet
 uses the posted payment date rather than the bill date or the date the
 review was entered. Preview only identifies annotated legacy candidates.
-The existing Schedule C and 1099 estimates retain their existing contracts.
+`report 1099` leaves out payments reviewed as `outside_box_one`, `payment_card`
+or `third_party_network`.
 
 ## Classify a vendor without a full TIN
 
-When a W-9 is missing or only a masked copy is available, record the
-classification without storing a taxpayer ID. This does not require an
+Record the classification without storing a taxpayer ID when no W-9 is on file
+(`missing`), or when one is on file but you only see a masked ID (`masked`). This does not require an
 encrypted ledger or `ledger/tax-details`.
 
 ```sh
@@ -68,8 +69,20 @@ bk --company acme contractor-tax profile '<party TypeID>' \
   --classification individual --w9-status missing
 ```
 
-The worksheet can then include eligible payments and set `missing_w9`.
-A verified nine-digit TIN still uses `contractor-tax w9`.
+The worksheet can then include eligible payments. It sets `missing_w9` for a
+vendor with a `missing` W-9 or no profile. A `masked` W-9 is on file, so it does
+not set the flag, but the preparer still needs the full ID to file. A verified
+nine-digit TIN still uses `contractor-tax w9`.
+
+If nothing on file shows that the vendor is exempt, use
+`--classification unknown`. A payer may leave out a corporation only when its
+name, a W-9 or a similar document shows that status
+([26 CFR 1.6041-3(p)(1)](https://www.law.cornell.edu/cfr/text/26/1.6041-3),
+[1.6049-4(c)(1)(ii)(A)](https://www.law.cornell.edu/cfr/text/26/1.6049-4)). So
+the worksheet counts the vendor's direct payments toward the reportable totals,
+with the reason `unknown_classification`. Update the profile when the W-9
+arrives. Use `other` for a known classification that is not listed, such as a
+tax-exempt organization. Its payments stay unresolved for the preparer.
 
 ## Verify identity and export
 

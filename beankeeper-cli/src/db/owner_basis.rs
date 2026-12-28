@@ -7,6 +7,7 @@
 mod corporate;
 #[cfg(test)]
 mod examples;
+mod form_1065;
 mod ledger;
 mod partner;
 mod proration;
@@ -20,6 +21,7 @@ use std::collections::BTreeMap;
 use beankeeper::types::AccountType;
 use serde::Serialize;
 
+pub use form_1065::*;
 pub use sheet::*;
 pub use terms::*;
 
@@ -74,35 +76,64 @@ pub fn records(company: &Company<'_>) -> Result<BasisRecords, CliError> {
 /// # Errors
 /// Returns a validation error without a setup for the year, or database errors.
 pub fn worksheet(company: &Company<'_>, year: FactYear) -> Result<BasisWorksheet, CliError> {
-    let records = records(company)?;
-    let setup = require_setup(records.setup)?.setup;
-    if year < setup.first_year {
-        return Err(invalid(format!(
-            "tax year {year} is before the first tracked year {}",
-            setup.first_year
-        )));
-    }
-    let facts: BTreeMap<FactYear, BasisYearFacts> = records
-        .years
-        .into_iter()
-        .map(|record| (record.facts.year, record.facts))
+    let books = TaxBooks::read(company)?;
+    let mut worksheets = books.worksheets(company, year)?;
+    let unresolved: Vec<Finding> = worksheets
+        .iter_mut()
+        .flat_map(|worksheet| std::mem::take(&mut worksheet.unresolved))
         .collect();
-    let mut state = BasisState::opening(&setup);
-    let mut unresolved = Vec::new();
-    let mut current = None;
-    for step in setup.first_year.through(year) {
-        let empty = BasisYearFacts::empty(step);
-        let facts = facts.get(&step).unwrap_or(&empty);
-        let ledger = ledger::read(company, &setup, step)?;
-        let (worksheet, next) = YearRoll::new(&setup, facts, &ledger)?.compute(&state)?;
-        unresolved.extend(worksheet.unresolved.iter().cloned());
-        current = Some(worksheet);
-        state = next;
-    }
-    let mut worksheet = current.ok_or_else(|| invalid("no tax year to compute"))?;
+    let mut worksheet = worksheets
+        .pop()
+        .ok_or_else(|| invalid("no tax year to compute"))?;
     worksheet.complete = unresolved.is_empty();
     worksheet.unresolved = unresolved;
     Ok(worksheet)
+}
+
+/// The recorded setup with each year's facts.
+struct TaxBooks {
+    setup: BasisSetup,
+    facts: BTreeMap<FactYear, BasisYearFacts>,
+}
+
+impl TaxBooks {
+    fn read(company: &Company<'_>) -> Result<Self, CliError> {
+        let records = records(company)?;
+        Ok(Self {
+            setup: require_setup(records.setup)?.setup,
+            facts: records
+                .years
+                .into_iter()
+                .map(|record| (record.facts.year, record.facts))
+                .collect(),
+        })
+    }
+
+    /// Compute every year from the first tracked one through `year`. Each
+    /// worksheet lists its own year's findings only.
+    fn worksheets(
+        &self,
+        company: &Company<'_>,
+        year: FactYear,
+    ) -> Result<Vec<BasisWorksheet>, CliError> {
+        let first = self.setup.first_year;
+        if year < first {
+            return Err(invalid(format!(
+                "tax year {year} is before the first tracked year {first}"
+            )));
+        }
+        let mut state = BasisState::opening(&self.setup);
+        let mut worksheets = Vec::new();
+        for step in first.through(year) {
+            let empty = BasisYearFacts::empty(step);
+            let facts = self.facts.get(&step).unwrap_or(&empty);
+            let ledger = ledger::read(company, &self.setup, step)?;
+            let (worksheet, next) = YearRoll::new(&self.setup, facts, &ledger)?.compute(&state)?;
+            worksheets.push(worksheet);
+            state = next;
+        }
+        Ok(worksheets)
+    }
 }
 
 pub(in crate::db) fn require_setup(setup: Option<SetupRecord>) -> Result<SetupRecord, CliError> {
@@ -131,6 +162,9 @@ pub(in crate::db) fn validate_setup(
         }
         for loan in &owner.loans {
             accounts.require(&loan.account, &[AccountType::Liability])?;
+        }
+        for payments in &owner.guaranteed_payments {
+            accounts.require(&payments.account, &[AccountType::Expense])?;
         }
     }
     for row in &setup.accounts {

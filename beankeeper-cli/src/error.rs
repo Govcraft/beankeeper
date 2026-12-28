@@ -1,5 +1,5 @@
 use core::fmt;
-use std::io;
+use std::io::{self, Write};
 
 use crate::db::audit::{
     DuplicateAccountName, ReversalBlock, recategorize::RecategorizeBlock,
@@ -14,6 +14,7 @@ use crate::db::{
 };
 use crate::ledger_target::LedgerTarget;
 use crate::mcp::StatementFileError;
+use crate::operation::Operation;
 use crate::output::json::EnvelopeError;
 
 /// A foreign-currency posting or account configuration could not be applied.
@@ -182,6 +183,8 @@ pub enum CliError {
     General(String),
     /// Advertised capability that is not implemented yet. Exit code 2.
     Unimplemented(String),
+    /// Reconciliation listed this many broken correlation links. Exit code 3.
+    OrphanedCorrelations(usize),
     /// Library error. Exit code 3.
     Bean(beankeeper::error::BeanError),
     /// `rusqlite` error. Exit code 4.
@@ -336,6 +339,7 @@ impl CliError {
             Self::FuturePeriodCutoff(_) => ErrorCode::FuturePeriodCutoff,
             Self::ReferenceConflict(_) => ErrorCode::ReferenceConflict,
             Self::Validation(_)
+            | Self::OrphanedCorrelations(_)
             | Self::Bean(_)
             | Self::PeriodLocked(_)
             | Self::ReversalBlocked(_)
@@ -376,14 +380,21 @@ impl CliError {
         self.code().as_str()
     }
 
-    /// Report the error to stderr.
+    /// Report the error to stderr, and an enveloped JSON error to stdout too.
     ///
-    /// In JSON mode with a `Meta`, outputs an enveloped JSON error object.
+    /// In JSON mode with a `Meta`, outputs an enveloped JSON error object. Stdout
+    /// carries the same envelope, so a script reads success and failure from one
+    /// stream. It is omitted when both streams share a destination, which would
+    /// repeat it, for `mcp serve`, whose stdout is the protocol channel, and for
+    /// orphaned correlations, whose rows are already on stdout.
     /// In JSON mode without `Meta`, falls back to a minimal JSON object.
     /// Otherwise, writes a human-readable `error: <message>` line.
     pub fn report(&self, json_mode: bool, meta: Option<crate::output::json::Meta>) {
         if json_mode {
             if let Some(m) = meta {
+                let copy_to_stdout = m.command != Operation::McpServe
+                    && !matches!(self, Self::OrphanedCorrelations(_))
+                    && !crate::output::stdout_shares_stderr();
                 let env = crate::output::json::Envelope {
                     ok: false,
                     meta: m,
@@ -392,6 +403,10 @@ impl CliError {
                 };
                 if let Ok(json) = serde_json::to_string_pretty(&env) {
                     eprintln!("{json}");
+                    if copy_to_stdout {
+                        // A closed stdout must not replace the command's exit code.
+                        let _ = writeln!(io::stdout().lock(), "{json}");
+                    }
                     return;
                 }
             }
@@ -422,6 +437,9 @@ impl fmt::Display for CliError {
             | Self::Unimplemented(msg) => write!(f, "{msg}"),
             Self::WriteDenied { ledger, reason } => {
                 write!(f, "Could not write to ledger '{ledger}'. {reason}")
+            }
+            Self::OrphanedCorrelations(count) => {
+                write!(f, "{count} orphaned correlation(s) found")
             }
             Self::Bean(e) => write!(f, "{e}"),
             Self::Fx(e) => write!(f, "{e}"),
@@ -473,6 +491,7 @@ impl std::error::Error for CliError {
             | Self::Unauthorized(_)
             | Self::Forbidden(_)
             | Self::Validation(_)
+            | Self::OrphanedCorrelations(_)
             | Self::ReferenceConflict(_)
             | Self::Database(_)
             | Self::SchemaMismatch { .. }

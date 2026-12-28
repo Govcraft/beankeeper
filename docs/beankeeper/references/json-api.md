@@ -50,6 +50,15 @@ The `companies` array contains the exported companies with their accounts and tr
 }
 ```
 
+A failed command writes the error envelope to both stdout and stderr, so a
+script can read every JSON response from stdout. When both streams go to the same
+place, as with `2>&1`, the envelope is written once. `mcp serve` reports startup
+errors on stderr only, because stdout carries the MCP protocol. When
+`txn reconcile` finds orphans, stdout keeps the list with `ok: true`, the error
+goes to stderr and the exit code is 3. Most malformed
+arguments, such as an unknown flag, are rejected before a command runs: they
+print plain usage text on stderr and exit 2. Check the exit code as well as `ok`.
+
 ### Error Codes
 
 | Code | Meaning |
@@ -272,6 +281,12 @@ has a one-based `number`, `payment`, `principal`, `interest`, and remaining
 `balance`. All monetary fields are minor-unit integers with corresponding
 `_display` strings inherited from `currency`. The number of payments can be
 less than `months` if rounding pays off a very small loan early.
+
+With `--payment`, `regular_payment` is that amount, and `months` is the calculated
+term when `--months` is omitted. With `--lender-schedule`, `annual_rate` is
+omitted, `months` is the number of payments in the file, `regular_payment` is the
+first payment, `principal` is the balance before it, and every payment has a
+`due_on` date (`YYYY-MM-DD`).
 
 For `--principal 10 --rate 0 --months 3 --currency USD`, the monetary values are
 `regular_payment: 333`, `total_interest: 0`, `total_paid: 1000`. Payment principal

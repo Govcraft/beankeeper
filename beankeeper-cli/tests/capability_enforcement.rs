@@ -151,7 +151,7 @@ fn denied(output: &Output, code: &str, exit: i32, capability: Option<&str>) -> T
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(output.stdout, Vec::<u8>::new());
+    assert_eq!(output.stdout, output.stderr);
     let error: Value = serde_json::from_slice(&output.stderr)?;
     assert_eq!(error["error"]["code"], code);
     if let Some(capability) = capability {

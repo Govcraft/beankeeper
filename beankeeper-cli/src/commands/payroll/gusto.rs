@@ -1,5 +1,7 @@
 //! Adapter for the aggregate portions of Gusto's finalized US payroll totals.
 
+pub(super) mod summary;
+
 use std::num::NonZeroU32;
 
 use beankeeper::types::Currency;
@@ -8,6 +10,7 @@ use serde::Deserialize;
 
 use crate::{
     commands::txn::parse_amount_to_minor,
+    db::amounts::PositiveMinorUnits,
     error::CliError,
     payroll::{
         AggregateComponent, Component, FinalizedRun, PayPeriod, ProviderKey, RunKey, RunKind,
@@ -56,32 +59,13 @@ impl TryFrom<FinalizedTotals> for FinalizedRun {
         }
         let totals = source.totals;
         require_simple_payroll(&totals)?;
-        let gross = minor(&totals.gross_pay)?;
-        let company_tax = minor(&totals.employer_taxes)?;
-        let withheld = minor(&totals.employee_taxes)?;
-        let net = minor(&totals.net_pay)?;
-        let add = |left: i64, right| {
-            left.checked_add(right).ok_or_else(|| {
-                CliError::Validation("Gusto payroll totals exceed the ledger range".into())
-            })
+        let wages = WageTotals {
+            gross_pay: minor(&totals.gross_pay)?,
+            net_pay: minor(&totals.net_pay)?,
+            employee_taxes: minor(&totals.employee_taxes)?,
+            employer_taxes: minor(&totals.employer_taxes)?,
+            employee_benefits_deductions: 0,
         };
-        let total_minor = add(gross, company_tax)?.try_into()?;
-        let tax_liability = add(withheld, company_tax)?;
-        let components = [
-            (Component::GrossWages, gross),
-            (Component::EmployerTaxes, company_tax),
-            (Component::NetPay, net),
-            (Component::TaxWithholdings, tax_liability),
-        ]
-        .into_iter()
-        .filter(|(_, amount)| *amount != 0)
-        .map(|(component, amount)| {
-            Ok(AggregateComponent {
-                component,
-                amount_minor: amount.try_into()?,
-            })
-        })
-        .collect::<Result<Vec<_>, CliError>>()?;
         Ok(Self {
             key: RunKey {
                 provider: "gusto".parse()?,
@@ -93,11 +77,58 @@ impl TryFrom<FinalizedTotals> for FinalizedRun {
             period: source.period,
             pay_date: source.check_date,
             currency: Currency::USD,
-            total_minor,
-            components,
+            total_minor: wages.control_total()?,
+            components: wages.components()?,
             reverses: None,
+            share: None,
         })
     }
+}
+
+/// Nonnegative wage totals in cents.
+#[derive(Clone, Copy)]
+struct WageTotals {
+    gross_pay: i64,
+    net_pay: i64,
+    employee_taxes: i64,
+    employer_taxes: i64,
+    employee_benefits_deductions: i64,
+}
+
+impl WageTotals {
+    fn control_total(self) -> Result<PositiveMinorUnits, CliError> {
+        add(self.gross_pay, self.employer_taxes)?.try_into()
+    }
+
+    fn components(self) -> Result<Vec<AggregateComponent>, CliError> {
+        [
+            (Component::GrossWages, self.gross_pay),
+            (Component::EmployerTaxes, self.employer_taxes),
+            (Component::NetPay, self.net_pay),
+            (
+                Component::TaxWithholdings,
+                add(self.employee_taxes, self.employer_taxes)?,
+            ),
+            (
+                Component::BenefitWithholdings,
+                self.employee_benefits_deductions,
+            ),
+        ]
+        .into_iter()
+        .filter(|(_, amount)| *amount != 0)
+        .map(|(component, amount)| {
+            Ok(AggregateComponent {
+                component,
+                amount_minor: amount.try_into()?,
+            })
+        })
+        .collect()
+    }
+}
+
+fn add(left: i64, right: i64) -> Result<i64, CliError> {
+    left.checked_add(right)
+        .ok_or_else(|| CliError::Validation("Gusto payroll totals exceed the ledger range".into()))
 }
 
 fn require_simple_payroll(totals: &Totals) -> Result<(), CliError> {

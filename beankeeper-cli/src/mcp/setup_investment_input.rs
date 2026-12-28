@@ -32,7 +32,12 @@ impl TextValue for PeriodDate {
 
 impl From<inputs::PeriodClose> for PeriodRequest {
     fn from(input: inputs::PeriodClose) -> Self {
-        Self::Close(input.company.into_inner(), input.through.into_inner())
+        let (company, through) = (input.company.into_inner(), input.through.into_inner());
+        if input.allow_future {
+            Self::CloseAhead(company, through)
+        } else {
+            Self::Close(company, through)
+        }
     }
 }
 

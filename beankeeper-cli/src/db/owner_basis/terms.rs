@@ -7,6 +7,7 @@ use chrono::NaiveDate;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::form_1065::Form1065Line;
 use crate::{
     db::{
         ids::TransactionId,
@@ -58,6 +59,11 @@ impl BasisItem {
     /// Reduces basis without being deductible.
     pub(super) const fn is_nondeductible(self) -> bool {
         matches!(self, Self::NondeductibleExpenses | Self::TaxExemptExpenses)
+    }
+
+    /// Part of ordinary business income on page 1 of the return.
+    pub(super) const fn is_ordinary(self) -> bool {
+        matches!(self, Self::OrdinaryIncome | Self::BusinessInterest)
     }
 
     /// Belongs in the other adjustments account rather than the AAA.
@@ -169,6 +175,41 @@ pub struct ShareholderLoan {
     pub opening_basis_minor: i64,
 }
 
+/// What a guaranteed payment pays for: `services`, `capital` (use of the
+/// partner's capital) or `health_insurance` (medical insurance premiums paid
+/// for the partner or the partner's family).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GuaranteedPaymentKind {
+    Services,
+    Capital,
+    HealthInsurance,
+}
+
+/// Guaranteed payments to one partner, deducted on Form 1065 line 10.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GuaranteedPayments {
+    /// Expense account code that records only this partner's guaranteed
+    /// payments of this kind.
+    #[schemars(with = "String")]
+    pub account: AccountCode,
+    /// What the payments are for.
+    pub kind: GuaranteedPaymentKind,
+}
+
+/// How self-employment tax treats a partner: `general` (individual general
+/// partner or LLC member-manager), `limited` (individual limited partner) or
+/// `not_individual` (corporation, partnership, estate, trust, exempt
+/// organization or IRA).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PartnerRole {
+    General,
+    Limited,
+    NotIndividual,
+}
+
 /// One shareholder or partner, with the basis carried into the first tracked
 /// year and the accounts that record this owner's money.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -217,6 +258,20 @@ pub struct BasisOwner {
     /// reduce basis. Omit when no election was filed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub losses_first_from: Option<FactYear>,
+    /// Partnership only: how self-employment tax treats this partner. The Form
+    /// 1065 report needs it. Ask when the operating agreement does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<PartnerRole>,
+    /// Partnership only: tax-basis capital account in cents at the start of the
+    /// first tracked year, from the prior Schedule K-1 item L. It can be
+    /// negative. Defaults to `opening_basis_minor` less
+    /// `opening_liabilities_minor`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opening_capital_minor: Option<i64>,
+    /// Partnership only: accounts that record this partner's guaranteed
+    /// payments. Defaults to none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guaranteed_payments: Vec<GuaranteedPayments>,
 }
 
 /// Tax treatment of one ledger account. Revenue and expense accounts that are
@@ -236,6 +291,24 @@ pub struct AccountTreatment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1, max = 99))]
     pub nondeductible_percent: Option<u8>,
+    /// Partnership only: Form 1065 page 1 line of an `ordinary_income` or
+    /// `business_interest` account. Business interest defaults to line 15.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<Form1065Line>,
+}
+
+/// Only ordinary business income and its interest appear on page 1.
+fn require_page_one(
+    line: Option<Form1065Line>,
+    item: BasisItem,
+    partnership: bool,
+) -> Result<(), CliError> {
+    if line.is_none() || partnership && item.is_ordinary() {
+        return Ok(());
+    }
+    Err(invalid(
+        "a Form 1065 line needs a partnership and the item ordinary_income or business_interest",
+    ))
 }
 
 /// Owners, opening tax balances and account treatments for one company. Money
@@ -271,6 +344,25 @@ impl BasisSetup {
     /// Every account that holds one owner's money.
     pub(super) fn owner_accounts(&self) -> impl Iterator<Item = &AccountCode> {
         self.owners.iter().flat_map(BasisOwner::accounts)
+    }
+
+    /// First day of the tax year. A business formed during the year has a short
+    /// first tax year.
+    pub(super) fn first_day(&self, january: NaiveDate, end: NaiveDate) -> NaiveDate {
+        self.owners
+            .iter()
+            .flat_map(|owner| &owner.interests)
+            .map(|interest| interest.from)
+            .min()
+            .filter(|date| *date <= end)
+            .map_or(january, |date| date.max(january))
+    }
+
+    pub(super) fn pays_guaranteed(&self, account: &AccountCode) -> bool {
+        self.owners
+            .iter()
+            .flat_map(|owner| &owner.guaranteed_payments)
+            .any(|row| &row.account == account)
     }
 
     /// Units each owner holds at the end of a day.
@@ -312,11 +404,12 @@ impl BasisSetup {
                 return Err(invalid(format!("owner {} is listed twice", owner.id)));
             }
             owner.validate(self.entity.is_partnership())?;
-            for account in owner.accounts() {
+            let guaranteed = owner.guaranteed_payments.iter().map(|row| &row.account);
+            for account in owner.accounts().chain(guaranteed) {
                 if !accounts.insert(account) {
                     return Err(invalid(format!(
                         "account {account} has two owner basis uses; give each owner's \
-                         contributions, distributions and loans separate accounts"
+                         contributions, distributions, loans and guaranteed payments separate accounts"
                     )));
                 }
             }
@@ -328,6 +421,7 @@ impl BasisSetup {
                     row.account
                 )));
             }
+            require_page_one(row.line, row.item, self.entity.is_partnership())?;
             if let Some(percent) = row.nondeductible_percent
                 && (!(1..=99).contains(&percent)
                     || row.item.is_nondeductible()
@@ -349,6 +443,29 @@ impl BasisOwner {
             .iter()
             .chain(&self.distribution_accounts)
             .chain(self.loans.iter().map(|loan| &loan.account))
+    }
+
+    /// First and last day of a period on which this owner holds units.
+    pub(super) fn days_held(
+        &self,
+        from: NaiveDate,
+        to: NaiveDate,
+    ) -> Option<(NaiveDate, NaiveDate)> {
+        let ends = self
+            .interests
+            .iter()
+            .skip(1)
+            .map(|next| next.from.pred_opt().unwrap_or(next.from))
+            .chain([to]);
+        let mut stretches = self
+            .interests
+            .iter()
+            .zip(ends)
+            .filter(|(row, _)| row.units > 0)
+            .map(|(row, until)| (row.from.max(from), until.min(to)))
+            .filter(|(start, until)| start <= until);
+        let (start, until) = stretches.next()?;
+        Some((start, stretches.last().map_or(until, |(_, until)| until)))
     }
 
     fn units(&self, date: NaiveDate) -> u64 {
@@ -385,6 +502,9 @@ impl BasisOwner {
                 )));
             }
         }
+        if let Some(capital) = self.opening_capital_minor {
+            require_amount(capital, -MAX_MINOR, "opening capital")?;
+        }
         if partnership {
             if !self.loans.is_empty() || self.losses_first_from.is_some() {
                 return Err(invalid(format!(
@@ -393,6 +513,15 @@ impl BasisOwner {
                 )));
             }
             return Ok(());
+        }
+        if self.role.is_some()
+            || self.opening_capital_minor.is_some()
+            || !self.guaranteed_payments.is_empty()
+        {
+            return Err(invalid(format!(
+                "shareholder {id} cannot have a partner role, a tax capital account or \
+                 guaranteed payments"
+            )));
         }
         if self.opening_liabilities_minor != 0 {
             return Err(invalid(format!(
@@ -441,6 +570,10 @@ pub struct YearAdjustment {
     pub amount_minor: i64,
     /// Where the figure comes from, such as Form 4562 line 22.
     pub note: String,
+    /// Partnership only: Form 1065 page 1 line of an `ordinary_income` or
+    /// `business_interest` adjustment. Business interest defaults to line 15.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<Form1065Line>,
 }
 
 /// An owner's part of a recourse liability.
@@ -534,6 +667,11 @@ pub struct OwnerAdjustment {
     #[serde(default)]
     #[schemars(range(min = 0))]
     pub other_decrease_minor: i64,
+    /// Partnership only: change in cents of this partner's tax-basis capital
+    /// account, for Schedule K-1 item L. A buyer takes over the seller's capital
+    /// account, not the price paid. Use 0 when capital does not change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capital_minor: Option<i64>,
     /// What the change is and where the figure comes from.
     pub note: String,
 }
@@ -596,6 +734,7 @@ impl BasisYearFacts {
             require_real_item(row.item, "an adjustment")?;
             require_amount(row.amount_minor, -MAX_MINOR, "adjustment")?;
             require_text(&row.note, "adjustment note")?;
+            require_page_one(row.line, row.item, setup.entity.is_partnership())?;
         }
         let known = |id: &FactKey| {
             setup
@@ -610,6 +749,12 @@ impl BasisYearFacts {
             require_amount(row.other_increase_minor, 0, "other increase")?;
             require_amount(row.other_decrease_minor, 0, "other decrease")?;
             require_text(&row.note, "owner adjustment note")?;
+            if let Some(capital) = row.capital_minor {
+                require_amount(capital, -MAX_MINOR, "capital change")?;
+                if !setup.entity.is_partnership() {
+                    return Err(invalid("only a partner has a tax capital account"));
+                }
+            }
             if !owners.insert(&row.owner) {
                 return Err(invalid(format!("owner {} is listed twice", row.owner)));
             }

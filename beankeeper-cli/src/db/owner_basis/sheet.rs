@@ -58,6 +58,18 @@ pub enum FindingKind {
     DisproportionateDistributions,
     /// Losses deducted before nondeductible expenses by election.
     OrderingElection,
+    /// Ordinary income or a deduction without a Form 1065 line.
+    LineUnassigned,
+    /// A partner without a role for self-employment tax.
+    PartnerRole,
+    /// An owner adjustment that does not say how tax capital changes.
+    CapitalChange,
+    /// Tax capital assumed to equal the opening basis less liabilities.
+    OpeningCapital,
+    /// Opening liability shares without a recourse and nonrecourse split.
+    OpeningLiabilities,
+    /// A partner left, and the ledger has liability shares at year end only.
+    DepartureLiabilities,
 }
 
 /// One fact to fix, or to know, before relying on the figures.
