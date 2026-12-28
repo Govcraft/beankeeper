@@ -2,7 +2,7 @@
 
 use std::marker::PhantomData;
 
-use beankeeper::types::Sha256Hex;
+use beankeeper::types::{AccountCode, Sha256Hex};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -430,8 +430,12 @@ fn post_statement(
     let company = request.company();
     let statement = statements::prepare(scope.tx.read(), &request.input)?;
     let mut receipts = Vec::new();
-    let (created, preexisting) =
-        write_statement_rows(scope.tx.read(), company, statement.rows, |row| {
+    let (created, preexisting) = write_statement_rows(
+        scope.tx.read(),
+        company,
+        &statement.bank,
+        statement.rows,
+        |row| {
             let reference = row.reference.as_str();
             let posting = matching::post_onboarding(
                 scope,
@@ -463,7 +467,8 @@ fn post_statement(
             };
             receipts.push(scope.latest_receipt()?);
             Ok(RowWrite::Created(created))
-        })?;
+        },
+    )?;
     let result = StatementImported {
         format: statement.format,
         source_sha256: statement.content_hash,
@@ -481,8 +486,12 @@ fn propose_statement(
 ) -> Result<(StatementProposed, Option<OnboardingEffect>), CliError> {
     let company = request.company();
     let statement = statements::prepare(scope.tx.read(), &request.input)?;
-    let (proposals, preexisting) =
-        write_statement_rows(scope.tx.read(), company, statement.rows, |row| {
+    let (proposals, preexisting) = write_statement_rows(
+        scope.tx.read(),
+        company,
+        &statement.bank,
+        statement.rows,
+        |row| {
             let reference = row.reference.as_str();
             let posting = matching::propose_onboarding(
                 scope,
@@ -515,7 +524,8 @@ fn propose_statement(
                         RuleEffects::skipped(rule, ActionSkip::Proposed)
                     }),
             }))
-        })?;
+        },
+    )?;
     Ok((
         StatementProposed {
             format: statement.format,
@@ -570,6 +580,7 @@ enum RowWrite<T> {
 fn write_statement_rows<T>(
     reader: crate::db::connection::ReadConn<'_>,
     company: &CompanySlug,
+    bank: &AccountCode,
     rows: Vec<PreparedRow>,
     mut write: impl FnMut(&PreparedRow) -> Result<RowWrite<T>, CliError>,
 ) -> Result<(Vec<T>, Vec<StatementTransaction>), CliError> {
@@ -583,7 +594,7 @@ fn write_statement_rows<T>(
                 let transaction_id = row.existing_transaction.ok_or_else(|| {
                     CliError::Database("statement writer omitted a new row".into())
                 })?;
-                match_prepared(reader, company, &row, transaction_id)?;
+                match_prepared(reader, company, bank, &row, transaction_id)?;
                 preexisting.push(StatementTransaction::plain(
                     row.reference.into(),
                     transaction_id,

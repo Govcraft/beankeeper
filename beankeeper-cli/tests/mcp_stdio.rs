@@ -4757,7 +4757,7 @@ fn assert_statement_import(
         path, passphrase, token, &approval, &receipt,
     )?;
     assert_statement_collision_rolls_back(setup, &mut approver, &mut local, db, source.clone())?;
-    skipped_rows::assert_reviewed_batch(setup, &mut approver, &source)?;
+    skipped_rows::assert_reviewed_batch(setup, &mut approver, &mut local, &source)?;
     approver.success("verify", &json!({}))?;
     Ok((approver, approval, receipt))
 }
