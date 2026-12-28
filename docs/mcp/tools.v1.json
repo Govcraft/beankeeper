@@ -111,6 +111,14 @@
           "minimum": 0,
           "type": "integer"
         },
+        "import_skipped": {
+          "default": [],
+          "items": {
+            "pattern": "^[a-f0-9]{16}:[1-9][0-9]*$",
+            "type": "string"
+          },
+          "type": "array"
+        },
         "reference": {
           "maxLength": 128,
           "pattern": "\\S",
@@ -206,6 +214,14 @@
           "format": "int64",
           "minimum": 1,
           "type": "integer"
+        },
+        "import_skipped": {
+          "default": [],
+          "items": {
+            "pattern": "^[a-f0-9]{16}:[1-9][0-9]*$",
+            "type": "string"
+          },
+          "type": "array"
         },
         "reference": {
           "maxLength": 128,
@@ -5511,6 +5527,14 @@
           "minimum": 0,
           "type": "integer"
         },
+        "import_skipped": {
+          "default": [],
+          "items": {
+            "pattern": "^[a-f0-9]{16}:[1-9][0-9]*$",
+            "type": "string"
+          },
+          "type": "array"
+        },
         "reference": {
           "maxLength": 128,
           "pattern": "\\S",
@@ -5615,6 +5639,14 @@
           "format": "int64",
           "minimum": 1,
           "type": "integer"
+        },
+        "import_skipped": {
+          "default": [],
+          "items": {
+            "pattern": "^[a-f0-9]{16}:[1-9][0-9]*$",
+            "type": "string"
+          },
+          "type": "array"
         },
         "reference": {
           "maxLength": 128,
@@ -8721,6 +8753,14 @@
         "dry_run": {
           "default": false,
           "type": "boolean"
+        },
+        "import_skipped": {
+          "default": [],
+          "items": {
+            "pattern": "^[a-f0-9]{16}:[1-9][0-9]*$",
+            "type": "string"
+          },
+          "type": "array"
         },
         "on_conflict": {
           "enum": [

@@ -96,6 +96,14 @@ impl TextValue for crate::db::audit::bulk::SelectionToken {
     }
 }
 
+impl TextValue for crate::db::skipped_rows::ImportKey {
+    const NAME: &'static str = "import key";
+
+    fn schema() -> Schema {
+        json_schema!({"type": "string", "pattern": "^[a-f0-9]{16}:[1-9][0-9]*$", "description": "import_key of a row that an earlier import listed under skipped_rows."})
+    }
+}
+
 impl TextValue for AccountCode {
     const NAME: &'static str = "account code";
 

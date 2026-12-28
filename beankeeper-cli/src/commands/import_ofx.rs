@@ -22,6 +22,7 @@ use crate::cli::{Cli, ImportFormat, TxnImportArgs};
 use crate::db::companies::Company;
 use crate::db::connection::{Db, ReadConn};
 use crate::db::holds::matching::{BankLine, HoldMatchOptions, PayeeKey, match_bank_import};
+use crate::db::skipped_rows::{self, RowFacts, SkippedRow, SkippedRows};
 use crate::db::{accounts, transactions};
 use crate::error::CliError;
 use crate::identity::{Granted, Post};
@@ -111,6 +112,8 @@ pub struct ImportResult {
     pub imported: Vec<ImportedTransaction>,
     pub skipped: Vec<SkippedTransaction>,
     pub errors: Vec<FailedTransaction>,
+    /// Skipped rows whose FITID belongs to a different posted transaction.
+    pub skipped_rows: Vec<SkippedRow>,
     /// Rules that matched lines but did not fire because a target is archived.
     pub inactive_rules: Vec<crate::db::rules::InactiveRuleNotice>,
 }
@@ -602,6 +605,7 @@ fn process_transactions(
     txn_list: &ofx_rs::aggregates::TransactionList,
     result: &mut ImportResult,
     tags: &mut crate::db::rules::StatementAccountTags,
+    skipped: &mut SkippedRows<'_>,
 ) -> Result<(), CliError> {
     for txn in txn_list.transactions() {
         let prepared = match prepare_transaction(txn, ctx.ofx_account_id, ctx.currency) {
@@ -646,11 +650,45 @@ fn process_transactions(
         match post_one(ctx, &prepared, tags) {
             TransactionOutcome::Fatal(error) => return Err(error),
             TransactionOutcome::Imported(t) => result.imported.push(t),
-            TransactionOutcome::Skipped(t) => result.skipped.push(t),
+            TransactionOutcome::Skipped(t) => {
+                note_skipped(ctx, &prepared, skipped)?;
+                result.skipped.push(t);
+            }
             TransactionOutcome::Failed(t) => result.errors.push(t),
         }
     }
     Ok(())
+}
+
+/// Compare a skipped row with the transaction that holds its FITID, since some
+/// banks use one FITID for different transactions.
+fn note_skipped(
+    ctx: &StatementContext<'_>,
+    prepared: &PreparedTransaction,
+    skipped: &mut SkippedRows<'_>,
+) -> Result<(), CliError> {
+    let reference = &prepared.reference;
+    let Some(existing) =
+        transactions::find_reference(ctx.reader, ctx.scope.slug(), reference.as_str())?
+    else {
+        return Ok(());
+    };
+    let direction = if prepared.is_inflow {
+        beankeeper::types::DebitOrCredit::Debit
+    } else {
+        beankeeper::types::DebitOrCredit::Credit
+    };
+    skipped.note(
+        reference,
+        existing,
+        &RowFacts {
+            date: prepared.date,
+            description: &prepared.description,
+            currency: prepared.currency,
+            amount: prepared.amount_minor,
+            bank: Some((ctx.account_code, direction)),
+        },
+    )
 }
 
 /// Validate a currency code from OFX against beankeeper's currency table.
@@ -731,6 +769,12 @@ pub fn run_import_ofx(
         crate::cli::OnConflictArg::Skip => transactions::ConflictStrategy::Skip,
     };
 
+    if !args.import_skipped.is_empty() {
+        return Err(CliError::Usage(
+            "--import-skipped applies only to CSV and JSON import; OFX rows carry the bank's own reference".into(),
+        ));
+    }
+
     // Read and parse OFX.
     let content = args.file.read_text()?;
     let doc = parse_document(&content)?;
@@ -744,9 +788,11 @@ pub fn run_import_ofx(
             imported: Vec::new(),
             skipped: Vec::new(),
             errors: Vec::new(),
+            skipped_rows: Vec::new(),
             inactive_rules: Vec::new(),
         };
         let notices = std::cell::RefCell::default();
+        let mut skipped = SkippedRows::new(db_handle.read(), &scope, &[]);
 
         for stmt in statements(&doc) {
             let currency = validate_currency(stmt.currency)?;
@@ -767,9 +813,10 @@ pub fn run_import_ofx(
                 matching: args.hold_matching,
             };
             if let Some(list) = stmt.transactions {
-                process_transactions(&ctx, list, &mut result, &mut tags)?;
+                process_transactions(&ctx, list, &mut result, &mut tags, &mut skipped)?;
             }
         }
+        result.skipped_rows = skipped.finish(|_| false)?;
         result.inactive_rules = notices.take().finish();
         Ok(result)
     };
@@ -885,6 +932,10 @@ fn render_result(
         for notice in &result.inactive_rules {
             use std::fmt::Write as _;
             let _ = write!(summary, "\n{}", notice.message);
+        }
+        if let Some(notice) = skipped_rows::notice(&result.skipped_rows) {
+            use std::fmt::Write as _;
+            let _ = write!(summary, "\n{notice}");
         }
 
         if !cli.verbosity.quiet {

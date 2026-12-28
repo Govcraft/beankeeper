@@ -58,7 +58,9 @@ Confirm the preview's `row_count` and `source_sha256` with the owner. On
 `STATEMENT_FILE`, explain `details.reason` in plain words. For reason
 `unavailable`, send `content` instead. Report completed changes in plain
 language, distinguish newly imported postings from preexisting matches, and
-offer owner undo using the returned `receipt_id`. With an existing propose-only
+offer owner undo using the returned `receipt_id`. If the result has
+`skipped_rows`, those rows are not in the books: follow
+[Skipped rows](#skipped-rows) before you call the import complete. With an existing propose-only
 credential, opening balances return a `proposal_id` and statement imports
 return `proposals` for the new rows. Report those as pending until they are
 approved through `txn_approve`. Use `txn_proposals` with
@@ -1025,6 +1027,27 @@ occurrences and posts only additional ones. A JSON journal that reuses an
 explicit reference with changed date, currency, description, or lines returns
 `REFERENCE_CONFLICT` and rolls back the batch.
 See [commands.md](references/commands.md) for the full import contract.
+
+### Skipped rows
+
+A row without a bank reference that matches a transaction from an earlier file
+is skipped. It is either an overlap between the two files or a second purchase
+with the same date, description and amount, and the file cannot show which. The
+import lists each one in `skipped_rows`. Never report only a count, and never
+decide for the owner:
+
+1. Tell the owner each row's `date`, `description` and `amount_display`, and that
+   it matches `transaction_id`. If one file clearly repeats a whole period that
+   was imported before, say so and ask about it as a group.
+2. For each row the owner says is a separate transaction, repeat the same import
+   with its `import_key`: `--import-skipped KEY` or `import_skipped: [KEY]`.
+   `ledger_setup_statement_import` and `bk setup statement-import` also need a
+   new `reference`.
+3. A row with `conflict` has a bank reference that belongs to a different
+   transaction, shown there. It has no `import_key`. After the owner confirms
+   it, post it with `txn post` or `txn_post`.
+
+Repeating an import with the same key never posts the row twice.
 
 For migration through MCP, normalize exported journal entries to the same JSON
 schema. Send them through `txn_import` as `transactions`, with `company` and

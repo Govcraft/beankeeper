@@ -17,6 +17,7 @@ use crate::db::audit::{AuditPageLimit, AuditPageOffset, txn_links::TxnLinkKind};
 use crate::db::companies::{CompanyName, CompanySlug};
 use crate::db::ids::{EntryId, PartnerTransactionId, TransactionId};
 use crate::db::rules::{DescriptionPattern, RuleId, RulePriority};
+use crate::db::skipped_rows::ImportKey;
 use crate::db::standing::{BookkeepingPolicy, InformPreference};
 use crate::db::{ActorLabel, BlankActorLabel, LedgerUpgrade, SnapshotOverwrite};
 use crate::error::CliError;
@@ -2671,6 +2672,12 @@ pub struct TxnImportArgs {
     /// Conflict resolution strategy for duplicate references.
     #[arg(long, value_enum, default_value_t = OnConflictArg::Skip)]
     pub on_conflict: OnConflictArg,
+
+    /// Import a row that an earlier import or dry run skipped as identical to
+    /// a posted transaction, because it is a separate one. Pass its
+    /// `import_key`. Repeat the option for more rows. CSV and JSON only.
+    #[arg(long, value_name = "KEY")]
+    pub import_skipped: Vec<ImportKey>,
 }
 
 /// Arguments accepted by `bk txn attach`.

@@ -4,7 +4,10 @@ use beankeeper::types::{Currency, DebitOrCredit, Money, PositiveMoney};
 use chrono::NaiveDate;
 
 use super::{import_ofx, reference::TransactionReference};
-use crate::{db::holds::matching::PayeeKey, error::CliError};
+use crate::{
+    db::{holds::matching::PayeeKey, skipped_rows::RowFacts},
+    error::CliError,
+};
 
 pub(crate) struct SourceRow {
     pub(crate) reference: TransactionReference,
@@ -14,6 +17,20 @@ pub(crate) struct SourceRow {
     pub(crate) amount: PositiveMoney,
     pub(crate) bank_direction: DebitOrCredit,
     pub(crate) metadata: Option<String>,
+}
+
+impl SourceRow {
+    /// The row's movement of the bank account.
+    pub(crate) fn facts<'a>(&'a self, bank: &'a str) -> Result<RowFacts<'a>, CliError> {
+        let money = self.amount.money();
+        Ok(RowFacts {
+            date: self.date,
+            description: &self.description,
+            currency: money.currency(),
+            amount: money.amount().try_into()?,
+            bank: Some((bank, self.bank_direction)),
+        })
+    }
 }
 
 pub(crate) fn read_ofx(

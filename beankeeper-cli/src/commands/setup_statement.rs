@@ -18,6 +18,7 @@ use crate::db::{
     },
     companies::CompanySlug,
     holds::HoldMatchOptions,
+    skipped_rows::ImportKey,
 };
 use crate::error::CliError;
 
@@ -42,6 +43,11 @@ struct StatementArgs {
     statement_format: StatementFormat,
     #[command(flatten)]
     csv: CsvMapping,
+    /// Import a row that an earlier import listed under `skipped_rows`,
+    /// because it is a separate transaction. Pass its `import_key` with a new
+    /// `--reference`. Repeat the option for more rows.
+    #[arg(long, value_name = "KEY")]
+    import_skipped: Vec<ImportKey>,
 }
 
 impl TryFrom<(&StatementArgs, StatementContent)> for StatementInput {
@@ -53,6 +59,7 @@ impl TryFrom<(&StatementArgs, StatementContent)> for StatementInput {
             accounts: (args.bank.clone(), args.suspense.clone()).try_into()?,
             currency: args.currency,
             source: StatementSource::from((args.statement_format, content, args.csv.clone())),
+            import_skipped: args.import_skipped.clone(),
         })
     }
 }

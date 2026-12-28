@@ -32,6 +32,7 @@ pub mod recategorized;
 pub mod rules;
 pub mod schedules;
 pub mod schema;
+pub mod skipped_rows;
 pub(crate) mod snapshot;
 pub mod spend_limits;
 pub mod standing;

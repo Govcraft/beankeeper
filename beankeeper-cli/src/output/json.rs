@@ -948,6 +948,42 @@ pub fn render_verify(
     envelope_ok(meta, report)
 }
 
+#[derive(Serialize)]
+struct ImportResultJson<'a> {
+    dry_run: bool,
+    imported: usize,
+    skipped: usize,
+    errors: usize,
+    transactions: Vec<ImportTransactionJson<'a>>,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    skipped_rows: &'a [crate::db::skipped_rows::SkippedRow],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    inactive_rules: &'a [crate::db::rules::InactiveRuleNotice],
+}
+
+#[derive(Serialize)]
+struct ImportTransactionJson<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<TransactionId>,
+    date: String,
+    description: String,
+    #[serde(flatten)]
+    amount: MoneyField,
+    #[serde(serialize_with = "serialize_display")]
+    currency: Currency,
+    status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    settlement: Option<super::ImportSettlement>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rule: Option<crate::db::rules::RuleId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    contra_account: Option<&'a str>,
+    #[serde(flatten)]
+    rule_effects: Option<&'a crate::db::audit::rule_actions::RuleEffects>,
+}
+
 /// Render an import result as an enveloped JSON response.
 ///
 /// # Errors
@@ -958,40 +994,6 @@ pub fn render_import_result(
     dry_run: bool,
     meta: Meta,
 ) -> Result<String, CliError> {
-    #[derive(Serialize)]
-    struct ImportResultJson<'a> {
-        dry_run: bool,
-        imported: usize,
-        skipped: usize,
-        errors: usize,
-        transactions: Vec<ImportTransactionJson<'a>>,
-        #[serde(skip_serializing_if = "<[_]>::is_empty")]
-        inactive_rules: &'a [crate::db::rules::InactiveRuleNotice],
-    }
-
-    #[derive(Serialize)]
-    struct ImportTransactionJson<'a> {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        id: Option<TransactionId>,
-        date: String,
-        description: String,
-        #[serde(flatten)]
-        amount: MoneyField,
-        #[serde(serialize_with = "serialize_display")]
-        currency: Currency,
-        status: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        reason: Option<String>,
-        #[serde(flatten, skip_serializing_if = "Option::is_none")]
-        settlement: Option<super::ImportSettlement>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        rule: Option<crate::db::rules::RuleId>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        contra_account: Option<&'a str>,
-        #[serde(flatten)]
-        rule_effects: Option<&'a crate::db::audit::rule_actions::RuleEffects>,
-    }
-
     let mut transactions = Vec::new();
 
     for t in &result.imported {
@@ -1058,6 +1060,7 @@ pub fn render_import_result(
             skipped: result.skipped.len(),
             errors: result.errors.len(),
             transactions,
+            skipped_rows: &result.skipped_rows,
             inactive_rules: &result.inactive_rules,
         },
     )

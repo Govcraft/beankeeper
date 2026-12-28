@@ -6,6 +6,16 @@ releases use `beankeeper-cli-vX.Y.Z`; library releases have independent versions
 
 ## [Unreleased]
 
+### Added
+
+- `bk txn import`, `bk setup statement-import` and `bk setup statement-preview` accept `--import-skipped KEY`, and MCP `txn_import`, `ledger_setup_statement_import` and `ledger_setup_statement_preview` accept `import_skipped`, to post a skipped row that is a separate transaction. Each key posts one row, once, however often the import is repeated.
+
+### Fixed
+
+- Imports no longer hide a second purchase that has the same date, description and amount as a row from an earlier file. Without a bank reference it looks like a repeat, so it is still skipped, but every import now lists it under `skipped_rows` with the transaction it matched and the key that imports it. Overlapping files stay safe: nothing more is posted unless you confirm it. To find purchases that earlier versions skipped, preview one fresh export of the whole period: see [Skipped rows](docs/beankeeper/references/commands.md#skipped-rows).
+- CSV and OFX imports list a row whose bank reference already belongs to a transaction with other details, instead of only counting it as skipped.
+- A categorization rule added since the last statement no longer makes `bk setup statement-import` and `ledger_setup_statement_import` refuse an overlapping file without bank references.
+
 ## [0.47.0] - 2026-12-26
 
 This release advances the ledger schema to v61. CSV statement import accepts

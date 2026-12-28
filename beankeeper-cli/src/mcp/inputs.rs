@@ -38,6 +38,7 @@ use crate::db::audit::setup::{
 };
 use crate::db::audit::{AuditPageLimit, AuditPageOffset, txn_links::TxnLinkKind};
 use crate::db::rules::{DescriptionPattern, RuleId, RulePriority};
+use crate::db::skipped_rows::ImportKey;
 use crate::db::standing::{BookkeepingPolicy, InformPreference};
 use crate::db::{
     ActorLabel,
@@ -843,6 +844,9 @@ struct LedgerStatementSource {
     /// CSV column headers, date format and amount direction: an object. Omit for the defaults (`date`, `description` and `amount` columns, dates as YYYY-MM-DD, positive amounts are inflows).
     #[serde(default, deserialize_with = "deserialize_structured")]
     csv: Option<CsvMapping>,
+    /// Skipped rows to import after all, because the owner confirmed they are separate transactions: the `import_key` of each, from `skipped_rows` in an earlier result. Send the same statement with a new `reference`. Repeating a key does not post the row twice.
+    #[serde(default)]
+    import_skipped: Vec<Text<ImportKey>>,
 }
 
 /// A statement tool input that can name a file instead of carrying its contents.
@@ -919,6 +923,11 @@ impl TryFrom<LedgerStatementSource> for (SetupReference, StatementInput) {
             accounts: (input.bank.into_inner(), input.suspense.into_inner()).try_into()?,
             currency: input.currency,
             source: StatementSource::try_from((input.format, content, input.csv))?,
+            import_skipped: input
+                .import_skipped
+                .into_iter()
+                .map(Text::into_inner)
+                .collect(),
         };
         Ok((input.reference.into_inner(), request))
     }
@@ -1225,6 +1234,9 @@ pub(crate) struct TxnImport {
     pub currency: Option<Currency>,
     /// What to do with a journal whose reference already exists: skip (default) leaves it out; error rejects the whole batch.
     pub on_conflict: Option<OnConflictArg>,
+    /// Skipped journals to import after all, because the owner confirmed they are separate transactions: the `import_key` of each, from `skipped_rows` in an earlier result. Repeating the call does not post them twice.
+    #[serde(default)]
+    pub import_skipped: Vec<Text<ImportKey>>,
     /// Set true to run the posting checks and then roll back every change. Defaults to false.
     #[serde(default)]
     pub dry_run: bool,

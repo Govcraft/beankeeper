@@ -271,6 +271,7 @@ try_convert! {
         input.transactions,
         CurrencySetting::from(input.currency).try_into()?,
         input.on_conflict.map_or(crate::db::transactions::ConflictStrategy::Skip, Into::into),
+        input.import_skipped.into_iter().map(Text::into_inner).collect(),
         input.dry_run,
     )?),
     txn_propose(TxnPost) => Transaction(input => TxnRequest::propose_mcp(input)?),
