@@ -6,6 +6,11 @@ releases use `beankeeper-cli-vX.Y.Z`; library releases have independent versions
 
 ## [Unreleased]
 
+## [0.47.1] - 2026-12-28
+
+This release only fixes statement imports. The ledger schema stays at v61, so
+no migration runs and 0.47.0 can still open the same ledger.
+
 ### Added
 
 - `bk txn import`, `bk setup statement-import` and `bk setup statement-preview` accept `--import-skipped KEY`, and MCP `txn_import`, `ledger_setup_statement_import` and `ledger_setup_statement_preview` accept `import_skipped`, to post a skipped row that is a separate transaction. Each key posts one row, once, however often the import is repeated.
