@@ -1,7 +1,5 @@
 use super::asset_from_row;
-use super::{
-    Asset, AssetView, Depreciation, Movement, MovementKind, decode_text, movement_from_row,
-};
+use super::{Asset, AssetView, Depreciation, MovementKind, movements_by_asset};
 use crate::{db::companies::Company, error::CliError, output::amounts::MoneyField};
 use beankeeper::types::{AccountCode, Currency};
 use chrono::NaiveDate;
@@ -43,7 +41,7 @@ impl Rollforward {
             sum[2] += asset
                 .movements
                 .iter()
-                .filter(|m| m.kind == MovementKind::Depreciation)
+                .filter(|m| m.kind != MovementKind::Disposal)
                 .map(|m| i128::from(m.amount))
                 .sum::<i128>();
             if asset.disposal_gain_loss.is_some() {
@@ -187,37 +185,15 @@ pub(super) fn read_assets(
     as_of: Option<NaiveDate>,
 ) -> Result<Vec<Asset>, CliError> {
     let mut query = company.read().prepare(
-        "SELECT id,acquisition_id,details FROM fixed_assets WHERE company_slug=?1 AND (?2 IS NULL OR acquired_on<=?2) ORDER BY acquired_on,id"
+        "SELECT id,acquisition_id,details FROM fixed_assets WHERE company_slug=?1 AND (?2 IS NULL OR COALESCE(json_extract(details,'$.opening_date'),acquired_on)<=?2) ORDER BY acquired_on,id"
     )?;
     Ok(query
         .query_map(params![company.slug(), as_of], asset_from_row)?
         .collect::<rusqlite::Result<_>>()?)
 }
 
-fn movements_through(
-    company: &Company<'_>,
-    as_of: NaiveDate,
-) -> Result<BTreeMap<String, Vec<Movement>>, CliError> {
-    let mut query = company.read().prepare(
-        "SELECT asset_id,transaction_id,kind,date,amount FROM fixed_asset_movements
-          WHERE company_slug=?1 AND date<=?2 ORDER BY asset_id,date,transaction_id",
-    )?;
-    let rows = query.query_map(params![company.slug(), as_of], |row| {
-        movement_from_row(row, decode_text(row, 0)?, 1)
-    })?;
-    let mut by_asset = BTreeMap::<String, Vec<Movement>>::new();
-    for row in rows {
-        let movement = row?;
-        by_asset
-            .entry(movement.asset_id.to_string())
-            .or_default()
-            .push(movement);
-    }
-    Ok(by_asset)
-}
-
 pub(crate) fn list(company: &Company<'_>, as_of: NaiveDate) -> Result<RegisterView, CliError> {
-    let mut histories = movements_through(company, as_of)?;
+    let mut histories = movements_by_asset(company, Some(as_of))?;
     let assets: Vec<_> = read_assets(company, Some(as_of))?
         .into_iter()
         .map(|asset| {

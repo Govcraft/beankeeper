@@ -81,6 +81,8 @@ pub(crate) mod grant;
 pub(crate) mod identity_write;
 pub(crate) mod inventory;
 pub(super) mod investment;
+pub(crate) mod owner_basis;
+pub(crate) mod passive_loss;
 pub mod payment_collection;
 pub mod payroll;
 pub(crate) mod period_certificate;
@@ -91,6 +93,7 @@ pub(super) mod savepoint;
 pub mod setup;
 pub(crate) mod statement;
 pub(crate) mod tax_codes;
+pub(super) mod tax_facts;
 pub mod txn_links;
 
 pub(super) use attachment::store_attachment;
@@ -187,6 +190,8 @@ audit_labels! {
     AuditEntity, "entity" {
         FixedAsset => "fixed_asset",
         FixedAssetMovement => "fixed_asset_movement",
+        FixedAssetTaxRecord => "fixed_asset_tax_record",
+        FixedAssetTaxCharge => "fixed_asset_tax_charge",
         Period => "period",
         StatementReconciliation => "statement_reconciliation",
         Proposal => "proposal",
@@ -211,6 +216,10 @@ audit_labels! {
         BankFeed => "bank_feed",
         ContractorTaxProfile => "contractor_tax_profile",
         ContractorReview => "contractor_review",
+        OwnerBasisSetup => "owner_basis_setup",
+        OwnerBasisYear => "owner_basis_year",
+        PassiveLossSetup => "passive_loss_setup",
+        PassiveLossYear => "passive_loss_year",
         Document => "document",
         InventoryItem => "inventory_item",
         StockMovement => "stock_movement",
@@ -254,6 +263,8 @@ impl AuditEntity {
             Self::Key | Self::Agent | Self::Policy | Self::SpendLimit | Self::Audit => false,
             Self::FixedAsset
             | Self::FixedAssetMovement
+            | Self::FixedAssetTaxRecord
+            | Self::FixedAssetTaxCharge
             | Self::Period
             | Self::StatementReconciliation
             | Self::Proposal
@@ -276,6 +287,10 @@ impl AuditEntity {
             | Self::BankFeed
             | Self::ContractorTaxProfile
             | Self::ContractorReview
+            | Self::OwnerBasisSetup
+            | Self::OwnerBasisYear
+            | Self::PassiveLossSetup
+            | Self::PassiveLossYear
             | Self::Document
             | Self::InventoryItem
             | Self::StockMovement
@@ -344,6 +359,8 @@ audit_labels! {
         BankFeedChange => "bank_feed_change",
         ContractorReviewed => "contractor_reviewed",
         ContractorW9Recorded => "contractor_w9_recorded",
+        OwnerBasisRecorded => "owner_basis_recorded",
+        PassiveLossRecorded => "passive_loss_recorded",
         Reverse => "reverse",
         BudgetSet => "budget_set" | "budget-set",
         BudgetDelete => "budget_delete" | "budget-delete",
@@ -396,6 +413,8 @@ audit_labels! {
 pub(crate) enum Creation {
     FixedAsset,
     FixedAssetMovement,
+    FixedAssetTaxRecord,
+    FixedAssetTaxCharge,
     ReceiptIntake,
     ExpenseClaimRevision,
     Security,
@@ -415,6 +434,8 @@ impl Creation {
         let entity = match self {
             Self::FixedAsset => AuditEntity::FixedAsset,
             Self::FixedAssetMovement => AuditEntity::FixedAssetMovement,
+            Self::FixedAssetTaxRecord => AuditEntity::FixedAssetTaxRecord,
+            Self::FixedAssetTaxCharge => AuditEntity::FixedAssetTaxCharge,
             Self::ReceiptIntake => AuditEntity::ReceiptIntake,
             Self::ExpenseClaimRevision => AuditEntity::ExpenseClaimRevision,
             Self::Security => AuditEntity::Security,
@@ -1050,8 +1071,9 @@ pub fn clear_spend_limits(
 /// Authorization, state change, and audit snapshot share one savepoint.
 ///
 /// # Errors
-/// Rejects insufficient admin grants, non-advancing closes, reopening an
-/// open company, and inconsistent persisted state.
+/// Rejects insufficient admin grants, non-advancing closes, closes after today
+/// that were not explicitly allowed, reopening an open company, and
+/// inconsistent persisted state.
 pub fn change_period(
     grant: grant::Granted<'_, grant::Admin>,
     company: &crate::db::companies::CompanySlug,
@@ -1175,6 +1197,7 @@ fn resolve_period_change(
 
     match change {
         PeriodChange::Close(cutoff) => CloseCutoff::try_from((cutoff, previous)).map(Into::into),
+        PeriodChange::CloseAhead(cutoff) => CloseCutoff::ahead(cutoff, previous).map(Into::into),
         PeriodChange::Reopen(reason) => {
             if previous.is_none() {
                 return Err(CliError::Validation(

@@ -21,6 +21,8 @@ pub mod init;
 pub mod inventory;
 pub mod investment;
 pub mod loan;
+pub mod owner_basis;
+pub mod passive_loss;
 pub mod payroll;
 pub mod period;
 pub mod policy;
@@ -49,6 +51,7 @@ pub mod standing;
 pub(crate) mod statement_source;
 pub mod summary;
 pub mod tax;
+pub mod tax_facts;
 pub mod txn;
 pub mod txn_clear;
 pub mod txn_import;
@@ -84,13 +87,12 @@ pub fn operation(cmd: &Command) -> Operation {
             crate::cli::LoanCommand::Schedule(_) => Operation::LoanSchedule,
             crate::cli::LoanCommand::Pay(_) => Operation::LoanPay,
         },
-        Command::Payroll(crate::cli::PayrollCommand::Preview { .. }) => Operation::PayrollPreview,
-        Command::Payroll(crate::cli::PayrollCommand::Import { .. }) => Operation::PayrollImport,
-        Command::Payroll(crate::cli::PayrollCommand::Fund { .. }) => Operation::PayrollFund,
-        Command::Payroll(crate::cli::PayrollCommand::Show { .. }) => Operation::PayrollShow,
+        Command::Payroll(command) => payroll_operation(command),
         Command::Rule(args) => args.command.operation(),
         Command::Counterparty(args) => args.command.operation(),
         Command::ContractorTax(command) => command.operation(),
+        Command::OwnerBasis(command) => command.operation(),
+        Command::PassiveLoss(command) => command.operation(),
         Command::Document(args) => args.command.operation(),
         Command::Tax(command) => command.operation(),
         Command::ExpenseClaim(args) => args.command.operation(),
@@ -174,6 +176,17 @@ pub fn operation(cmd: &Command) -> Operation {
     }
 }
 
+const fn payroll_operation(command: &crate::cli::PayrollCommand) -> Operation {
+    use crate::cli::PayrollCommand;
+
+    match command {
+        PayrollCommand::Preview { .. } => Operation::PayrollPreview,
+        PayrollCommand::Import { .. } => Operation::PayrollImport,
+        PayrollCommand::Fund { .. } => Operation::PayrollFund,
+        PayrollCommand::Show { .. } => Operation::PayrollShow,
+    }
+}
+
 const fn audit_operation(command: &AuditCommand) -> Operation {
     match command {
         AuditCommand::Log(_) => Operation::AuditLog,
@@ -202,6 +215,7 @@ fn report_operation(command: &ReportCommand) -> Operation {
         ReportCommand::BalanceSheet { .. } => Operation::ReportBalanceSheet,
         ReportCommand::TaxSummary { .. } => Operation::ReportTaxSummary,
         ReportCommand::ScheduleC(_) => Operation::ReportScheduleC,
+        ReportCommand::Form1065 { .. } => Operation::ReportForm1065,
         ReportCommand::Vendor1099(_) => Operation::ReportVendor1099,
         ReportCommand::BudgetVariance(_) => Operation::ReportBudgetVariance,
         ReportCommand::Ledger { .. } => Operation::ReportLedger,
@@ -329,11 +343,9 @@ fn dispatch_ledger(
         Command::Txn(args) => match args.command.as_ref() {
             TxnCommand::Import(_) | TxnCommand::Attach(_) => None,
             command => {
-                let company = if matches!(command, TxnCommand::Reconcile) {
-                    None
-                } else {
-                    Some(require_company(cli)?)
-                };
+                let company = (!matches!(command, TxnCommand::Reconcile))
+                    .then(|| require_company(cli))
+                    .transpose()?;
                 Some(LedgerRequest::Transaction(txn::TxnRequest::try_from_cli(
                     company, command,
                 )?))
@@ -354,6 +366,8 @@ fn dispatch_ledger(
         )),
         Command::Tax(command) => Some(tax::ledger_request(cli, command)?),
         Command::ContractorTax(command) => contractor_tax::ledger_request(cli, command)?,
+        Command::OwnerBasis(command) => Some(owner_basis::ledger_request(cli, command)?),
+        Command::PassiveLoss(command) => Some(passive_loss::ledger_request(cli, command)?),
         Command::Inventory(args) => Some(LedgerRequest::Inventory(
             (require_company(cli)?, &args.command).try_into()?,
         )),
@@ -473,11 +487,10 @@ fn prepare_local_dispatch(cli: &Cli) -> Result<(), CliError> {
             | Command::Recover { .. }
             | Command::Setup(_)
     ) {
-        // Preserve standalone loan calculation without an existing ledger.
+        // `loan schedule` is a pure calculation and must not open, create, or
+        // migrate a ledger, even when `./beankeeper.db` is present.
         let standalone = matches!(&cli.command, Command::Loan(args) if matches!(args.command, crate::cli::LoanCommand::Schedule(_)))
-            && cli.prepared_ledger().is_none()
-            && !cli.db_path()?.try_exists()?
-            && cli.agent_token.is_none();
+            && cli.prepared_ledger().is_none();
         if !standalone {
             cli.command_db()?;
         }
@@ -567,6 +580,8 @@ fn dispatch_local(cli: &Cli, meta: Option<Meta>) -> Result<(), CliError> {
         | Command::Counterparty(_)
         | Command::Document(_)
         | Command::Tax(_)
+        | Command::OwnerBasis(_)
+        | Command::PassiveLoss(_)
         | Command::ExpenseClaim(_)
         | Command::Project(_)
         | Command::Inventory(_)

@@ -26,7 +26,10 @@ use crate::{
 
 use super::reference::TransactionReference;
 
+pub(crate) mod tax;
 pub(crate) mod wire;
+
+use tax::{TaxAction, TaxData, TaxPostArgs, TaxSetArgs, TaxWorksheetArgs};
 
 #[derive(Debug, Args)]
 pub struct FixedAssetArgs {
@@ -67,6 +70,14 @@ pub enum FixedAssetCommand {
     },
     /// Dispose of an asset and post any gain or loss.
     Dispose(DisposeArgs),
+    /// Record an asset's tax depreciation class, elections and business use.
+    TaxSet(Box<TaxSetArgs>),
+    /// Show an asset's tax facts and its deductions for every tax year.
+    TaxShow { id: FixedAssetId },
+    /// Calculate Form 4562 and Form 4797 amounts for a tax year.
+    TaxWorksheet(TaxWorksheetArgs),
+    /// Post a tax year's depreciation for assets kept on the tax basis.
+    TaxPost(TaxPostArgs),
 }
 
 #[derive(Debug, Clone, Args)]
@@ -77,6 +88,9 @@ pub struct RegisterArgs {
     currency: Currency,
     #[arg(long)]
     acquired_on: CalendarDateArg,
+    /// Date of the opening journal, for an asset acquired before the books start.
+    #[arg(long, conflicts_with = "offset_account")]
+    opening_date: Option<CalendarDateArg>,
     #[arg(long)]
     in_service: CalendarDateArg,
     #[arg(long)]
@@ -85,8 +99,17 @@ pub struct RegisterArgs {
     salvage_minor: i64,
     #[arg(long, default_value_t)]
     opening_depreciation_minor: i64,
+    /// Straight-line book life in whole months. For an opening asset, the life left at its
+    /// opening date.
+    #[arg(
+        long,
+        required_unless_present = "tax_basis",
+        conflicts_with = "tax_basis"
+    )]
+    life_months: Option<UsefulLifeMonths>,
+    /// Carry tax depreciation in the ledger instead of a book life.
     #[arg(long)]
-    life_months: UsefulLifeMonths,
+    tax_basis: bool,
     #[arg(long)]
     cost_account: AccountCode,
     #[arg(long)]
@@ -129,6 +152,10 @@ impl FixedAssetCommand {
             Self::Preview { .. } => Operation::FixedAssetPreview,
             Self::Depreciate { .. } => Operation::FixedAssetDepreciate,
             Self::Dispose(_) => Operation::FixedAssetDispose,
+            Self::TaxSet(_) => Operation::FixedAssetTaxSet,
+            Self::TaxShow { .. } => Operation::FixedAssetTaxShow,
+            Self::TaxWorksheet(_) => Operation::FixedAssetTaxWorksheet,
+            Self::TaxPost(_) => Operation::FixedAssetTaxPost,
         }
     }
 }
@@ -146,10 +173,17 @@ pub(crate) enum Action {
     Preview(FixedAssetId, NaiveDate),
     Depreciate(FixedAssetId, NaiveDate),
     Dispose(Disposal),
+    Tax(TaxAction),
 }
 
 impl RegisterArgs {
     fn into_input(self) -> Result<Register, CliError> {
+        if self.life_months.is_some() == self.tax_basis {
+            return Err(CliError::Validation(
+                "give a book life in months, or keep the asset on the tax basis, but not both"
+                    .into(),
+            ));
+        }
         let acquisition = match (
             self.acquisition_transaction,
             self.offset_account,
@@ -169,6 +203,7 @@ impl RegisterArgs {
                 name: self.name,
                 currency: self.currency,
                 acquired_on: self.acquired_on.into(),
+                opening_date: self.opening_date.map(Into::into),
                 in_service: self.in_service.into(),
                 cost: self.cost_minor,
                 salvage_minor: self.salvage_minor,
@@ -209,6 +244,10 @@ impl TryFrom<(&CompanySlug, &FixedAssetCommand)> for FixedAssetRequest {
                 gain_account: input.gain_account.clone(),
                 loss_account: input.loss_account.clone(),
             }),
+            FixedAssetCommand::TaxSet(args) => Action::Tax(args.as_ref().try_into()?),
+            FixedAssetCommand::TaxShow { id } => Action::Tax(TaxAction::Show(id.clone())),
+            FixedAssetCommand::TaxWorksheet(args) => Action::Tax(args.into()),
+            FixedAssetCommand::TaxPost(args) => Action::Tax(args.into()),
         };
         Ok(Self {
             company: company.clone(),
@@ -219,13 +258,14 @@ impl TryFrom<(&CompanySlug, &FixedAssetCommand)> for FixedAssetRequest {
 
 impl FixedAssetRequest {
     pub(crate) const fn operation(&self) -> Operation {
-        match self.action {
+        match &self.action {
             Action::Register(_) => Operation::FixedAssetRegister,
             Action::Show(_, _) => Operation::FixedAssetShow,
             Action::List(_) => Operation::FixedAssetList,
             Action::Preview(_, _) => Operation::FixedAssetPreview,
             Action::Depreciate(_, _) => Operation::FixedAssetDepreciate,
             Action::Dispose(_) => Operation::FixedAssetDispose,
+            Action::Tax(action) => action.operation(),
         }
     }
 
@@ -259,6 +299,7 @@ impl FixedAssetRequest {
                 fixed_assets::dispose(grant, book(), input)
             })?
             .into(),
+            Action::Tax(action) => action.execute(db, actor, &company).map(AssetData::Tax)?,
         };
         Ok(FixedAssetResponse {
             operation,
@@ -287,6 +328,7 @@ pub(crate) enum AssetData {
     Asset(Box<fixed_assets::AssetView>),
     Register(Box<fixed_assets::RegisterView>),
     Charges(Vec<fixed_assets::Depreciation>),
+    Tax(TaxData),
 }
 
 impl From<fixed_assets::AssetView> for AssetData {
@@ -322,6 +364,7 @@ impl FixedAssetResponse {
                         println!("{charge}");
                     }
                 }
+                AssetData::Tax(data) => data.print(),
             },
             OutputFormat::Csv => self.csv()?,
         }
@@ -348,6 +391,7 @@ impl FixedAssetResponse {
                         .map_err(std::io::Error::other)?;
                 }
             }
+            AssetData::Tax(data) => data.write_csv(&mut writer).map_err(std::io::Error::other)?,
         }
         writer.flush()?;
         Ok(())

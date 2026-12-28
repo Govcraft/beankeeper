@@ -247,7 +247,7 @@ impl Simulation {
         }
         if let Expected::Refused(reason) = expected {
             assert_eq!(output.status.code(), Some(3), "{stderr}");
-            assert_eq!(output.stdout, [] as [u8; 0]);
+            assert_eq!(output.stdout, output.stderr);
             let error: Value = serde_json::from_slice(&output.stderr)?;
             assert_eq!(error["error"]["code"], "VALIDATION", "{stderr}");
             assert!(

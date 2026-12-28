@@ -926,6 +926,18 @@ fn check_statement_cutoff_undo(
     transaction_id: &Value,
 ) -> TestResult {
     input["close_period"] = json!(true);
+    let mut mid_month = input.clone();
+    mid_month["period_start"] = json!("2026-03-01");
+    mid_month["period_end"] = json!("2026-03-18");
+    let closed = owner.success("reconcile_statement", &mid_month)?;
+    assert_eq!(closed["period_start"], "2026-03-01");
+    let cutoff = owner.success("period_list", &json!({"company":"acme"}))?;
+    assert_eq!(cutoff[0]["closed_through"], "2026-03-18");
+    owner.success(
+        "audit_undo",
+        &json!({"company":"acme","receipt":closed["receipt"]}),
+    )?;
+
     let closed = owner.success("reconcile_statement", &input)?;
     let cutoff = owner.success("period_list", &json!({"company":"acme"}))?;
     assert_eq!(cutoff[0]["closed_through"], "2026-03-31");

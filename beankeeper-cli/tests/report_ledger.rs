@@ -443,7 +443,7 @@ fn ledger_rejects_running_balance_overflow_before_rendering() -> TestResult {
         ],
     )?;
     assert_eq!(output.status.code(), Some(3));
-    assert_eq!(output.stdout, [] as [u8; 0]);
+    assert_eq!(output.stdout, output.stderr);
     let error: Value = serde_json::from_slice(&output.stderr)?;
     assert!(error["error"]["message"].as_str().is_some_and(|message| {
         message.contains("ledger balance exceeds the supported minor-unit range")

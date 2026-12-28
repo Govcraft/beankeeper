@@ -33,10 +33,15 @@ pub(crate) struct FixedAssetRegister {
     /// company's functional currency.
     currency: Text<Currency>,
     /// Purchase date as YYYY-MM-DD: the date of the acquisition transaction, existing or newly
-    /// posted. It cannot be later than `in_service`.
+    /// posted, unless `opening_date` is given. It cannot be later than `in_service`.
     acquired_on: CalendarDateArg,
+    /// Date of the opening journal as YYYY-MM-DD, for an asset acquired before the books start.
+    /// Give it with that journal as `acquisition_transaction`, and give the original dates as
+    /// `acquired_on` and `in_service`. Omit it for other assets.
+    opening_date: Option<CalendarDateArg>,
     /// Date the asset was placed in service, as YYYY-MM-DD. Depreciation is charged at each
-    /// month end for every complete calendar month after this date.
+    /// month end for every complete calendar month after this date, or after `opening_date` if
+    /// that is later.
     in_service: CalendarDateArg,
     /// Acquisition cost as a positive integer in the currency's minor units, such as 2400000
     /// for 24,000.00 USD.
@@ -51,10 +56,16 @@ pub(crate) struct FixedAssetRegister {
     /// integer in minor units. Defaults to 0, and must be 0 when `offset_account` is used.
     #[serde(default)]
     opening_depreciation_minor: i64,
-    /// Useful life in whole months, from 1 to 1200, such as 60 for five years. Depreciation is
-    /// straight-line over this life.
+    /// Useful life in whole months, from 1 to 1200, such as 60 for five years. Book depreciation
+    /// is straight-line over this life. With `opening_date`, give the life left at that date.
+    /// Required unless `tax_basis` is true.
     #[schemars(range(min = 1, max = 1200))]
-    life_months: u16,
+    life_months: Option<u16>,
+    /// true keeps the asset on the federal tax basis: the ledger carries tax depreciation posted
+    /// with `fixed_asset_tax_post` and there is no book life, so omit `life_months` and
+    /// `salvage_minor`. Defaults to false.
+    #[serde(default)]
+    tax_basis: bool,
     /// Asset account code that carries the asset's cost, as listed by `account_list`. It must be
     /// an active asset account in the functional currency.
     cost_account: Text<AccountCode>,
@@ -65,8 +76,8 @@ pub(crate) struct FixedAssetRegister {
     /// Expense account code debited by each depreciation charge, as listed by `account_list`.
     expense_account: Text<AccountCode>,
     /// Transaction ID of an already posted purchase, as listed by `txn_list`: dated
-    /// `acquired_on`, with one debit of `cost_minor` to `cost_account`. Supply this alone, or
-    /// omit it and give `offset_account` with `reference`.
+    /// `acquired_on`, or `opening_date` if given, with one debit of `cost_minor` to
+    /// `cost_account`. Supply this alone, or omit it and give `offset_account` with `reference`.
     acquisition_transaction: Option<TransactionId>,
     /// Account code credited when Beankeeper posts the purchase itself, such as the bank or
     /// loan account: an asset, liability or equity account. Give it with `reference`; omit both
@@ -85,11 +96,13 @@ impl TryFrom<FixedAssetRegister> for FixedAssetRequest {
             name: wire.name.into_inner(),
             currency: wire.currency.into_inner(),
             acquired_on: wire.acquired_on,
+            opening_date: wire.opening_date,
             in_service: wire.in_service,
             cost_minor: wire.cost_minor,
             salvage_minor: wire.salvage_minor,
             opening_depreciation_minor: wire.opening_depreciation_minor,
-            life_months: wire.life_months.try_into()?,
+            life_months: wire.life_months.map(TryInto::try_into).transpose()?,
+            tax_basis: wire.tax_basis,
             cost_account: wire.cost_account.into_inner(),
             accumulated_account: wire.accumulated_account.into_inner(),
             expense_account: wire.expense_account.into_inner(),
@@ -165,8 +178,10 @@ pub(crate) struct FixedAssetDispose {
     /// Fixed asset ID (`asset_...`) to dispose of, returned by `fixed_asset_register` and listed
     /// by `fixed_asset_list`.
     id: Text<FixedAssetId>,
-    /// Disposal date as YYYY-MM-DD, on or after the in-service date. Depreciation through the
-    /// preceding month end must already be posted with `fixed_asset_depreciate`.
+    /// Disposal date as YYYY-MM-DD, on or after the in-service date and any opening date. For
+    /// an asset with a book life, depreciation through the preceding month end must already be
+    /// posted with `fixed_asset_depreciate`. For an asset on the tax basis, earlier tax years
+    /// must be posted with `fixed_asset_tax_post`.
     date: CalendarDateArg,
     /// Sale proceeds as a nonnegative integer in the asset currency's minor units, such as
     /// 500000 for 5,000.00 USD. Defaults to 0, meaning the asset was scrapped for nothing.

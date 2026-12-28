@@ -174,8 +174,7 @@ New-ledger `init` remains a named-actor bootstrap and rejects any supplied token
 from `--path`. Disable enforcement using an admin token first. Resetting an
 existing encrypted ledger requires its current passphrase so its policy can be
 checked; an unreadable ledger is never erased. A standalone `loan schedule`
-calculation still works without a database; with an existing ledger, it follows
-that ledger's read policy.
+calculation never opens a database, including when `./beankeeper.db` is present.
 
 ## Agent write modes and undo
 
@@ -187,7 +186,7 @@ include its company and transaction ID.
 
 For sign-off, issue the credential with `bk agent issue --write-mode propose-only`.
 This replaces `ledger/post` with `ledger/propose` and signs the restriction into
-the credential. It requires one of those two grants at issuance and is
+the credential. `bk loan pay` and `loan_pay` follow the same rule. It requires one of those two grants at issuance and is
 incompatible with approval, reversal, administration and setup grants. The
 restriction applies with enforcement off too. The same post command or tool
 returns the proposal payload with `status: "pending"`, a `proposal_…` `id`, and

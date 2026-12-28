@@ -327,6 +327,7 @@ enum ReportData {
     Comparison(report_compare::ComparisonResponse),
     Periods(report_periods::MultiColumnReport),
     ScheduleC(report_tax::TaxReport<report_tax::ScheduleSummary>),
+    Form1065(Box<db::owner_basis::Form1065>),
     Vendor1099(report_tax::TaxReport<report_tax::VendorSummary>),
     Trend(report_trend::TrendReport),
     TrialBalance(StatementWindow, Vec<db::BalanceRow>),
@@ -456,15 +457,19 @@ impl ReportReader<'_> {
                 self.currency(currency)?,
             )
             .map(ReportData::ScheduleC),
+            ReportQuery::Form1065(year) => db::owner_basis::form_1065(self.company, year)
+                .map(|report| ReportData::Form1065(Box::new(report))),
             ReportQuery::Vendor1099 {
                 dates,
                 currency,
                 threshold,
+                detail,
             } => report_tax::build_vendors_on(
                 self.reader,
                 self.company,
                 dates,
                 (threshold, self.currency(currency)?).try_into()?,
+                detail,
             )
             .map(ReportData::Vendor1099),
             ReportQuery::BudgetVariance {
@@ -697,6 +702,7 @@ impl ReportData {
             Self::Comparison(report) => report_compare::render(context, report, output),
             Self::Periods(report) => report_periods::render(context, report, output),
             Self::ScheduleC(report) => report_tax::render_schedule(context, report, output),
+            Self::Form1065(report) => report_tax::render_partnership(context, report, output),
             Self::Vendor1099(report) => report_tax::render_vendors(context, report, output),
             Self::Trend(report) => report_trend::render(context, report, output),
             Self::TrialBalance(window, rows) => render_trial_balance(context, window, rows, output),

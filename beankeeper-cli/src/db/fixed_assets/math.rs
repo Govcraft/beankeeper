@@ -81,7 +81,7 @@ pub(super) struct AssetBasis {
 }
 
 impl AssetBasis {
-    fn depreciable(self) -> Result<i64, AssetError> {
+    pub(super) fn depreciable(self) -> Result<i64, AssetError> {
         if self.cost <= 0 || self.opening_depreciation < 0 || self.salvage < 0 {
             return Err(AssetError::InvalidBasis);
         }

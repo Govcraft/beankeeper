@@ -618,6 +618,8 @@ const VERIFICATION_CHECKS: &[&str] = &[
     "open_items",
     "vat",
     "contractor_tax",
+    "owner_basis",
+    "passive_loss",
     "projects",
     "inventory",
     "disbursements",

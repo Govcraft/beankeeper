@@ -2,6 +2,7 @@
 
 mod math;
 mod register_view;
+pub(crate) mod tax;
 mod verification;
 pub(crate) use register_view::{RegisterView, list};
 pub(super) use verification::verify;
@@ -95,28 +96,67 @@ pub(crate) struct Terms {
     pub(crate) name: AccountName,
     pub(crate) currency: Currency,
     pub(crate) acquired_on: NaiveDate,
+    /// Date of the opening journal for an asset owned before these books start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) opening_date: Option<NaiveDate>,
     pub(crate) in_service: NaiveDate,
     pub(crate) cost: PositiveMinorUnits,
     pub(crate) salvage_minor: i64,
     pub(crate) opening_depreciation_minor: i64,
-    pub(crate) life_months: UsefulLifeMonths,
+    /// Absent when the ledger carries tax depreciation instead of a book life.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) life_months: Option<UsefulLifeMonths>,
     pub(crate) accounts: AssetAccounts,
 }
 
 impl Terms {
+    /// Book charges, which are none for an asset kept on the tax basis.
     fn schedule(&self) -> Result<Vec<Charge>, CliError> {
         if self.in_service < self.acquired_on {
             return Err(invalid("in-service date cannot precede acquisition"));
         }
-        Ok(depreciation_schedule(
-            AssetBasis {
-                cost: self.cost.minor_units(),
-                opening_depreciation: self.opening_depreciation_minor,
-                salvage: self.salvage_minor,
-            },
-            self.in_service,
-            self.life_months,
-        )?)
+        if self.recorded_on() < self.acquired_on {
+            return Err(invalid("opening date cannot precede acquisition"));
+        }
+        let basis = AssetBasis {
+            cost: self.cost.minor_units(),
+            opening_depreciation: self.opening_depreciation_minor,
+            salvage: self.salvage_minor,
+        };
+        let Some(life) = self.life_months else {
+            basis.depreciable()?;
+            if self.salvage_minor != 0 {
+                return Err(invalid(
+                    "tax depreciation ignores salvage value, so omit it or give a book life",
+                ));
+            }
+            return Ok(Vec::new());
+        };
+        Ok(depreciation_schedule(basis, self.active_from(), life)?)
+    }
+
+    /// Date of the journal that brought the asset into these books.
+    pub(super) fn recorded_on(&self) -> NaiveDate {
+        self.opening_date.unwrap_or(self.acquired_on)
+    }
+
+    /// First date these books can depreciate or dispose of the asset.
+    fn active_from(&self) -> NaiveDate {
+        self.in_service.max(self.recorded_on())
+    }
+
+    /// Whether the ledger carries tax depreciation for this asset.
+    pub(super) const fn is_tax_basis(&self) -> bool {
+        self.life_months.is_none()
+    }
+
+    fn require_book_life(&self) -> Result<(), CliError> {
+        if self.is_tax_basis() {
+            return Err(invalid(
+                "this asset has no book life; use fixed-asset tax-worksheet and tax-post for its tax depreciation",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -156,6 +196,7 @@ pub(super) struct Asset {
 #[serde(rename_all = "snake_case")]
 pub(super) enum MovementKind {
     Depreciation,
+    TaxDepreciation,
     Disposal,
 }
 
@@ -163,6 +204,7 @@ impl MovementKind {
     pub(super) const fn key(self) -> &'static str {
         match self {
             Self::Depreciation => "depreciation",
+            Self::TaxDepreciation => "tax_depreciation",
             Self::Disposal => "disposal",
         }
     }
@@ -223,7 +265,44 @@ fn movements(company: &Company<'_>, asset: &FixedAssetId) -> Result<Vec<Movement
     let rows = query.query_map(params![company.slug(), asset.to_string()], |row| {
         movement_from_row(row, asset.clone(), 0)
     })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    let mut history = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    history.extend(
+        tax::charges(company, Some(asset))?
+            .iter()
+            .map(Movement::from),
+    );
+    history.sort_by_key(|movement| (movement.date, movement.transaction_id));
+    Ok(history)
+}
+
+/// Every asset's movements in date order, optionally through a date.
+fn movements_by_asset(
+    company: &Company<'_>,
+    as_of: Option<NaiveDate>,
+) -> Result<BTreeMap<String, Vec<Movement>>, CliError> {
+    let mut query = company.read().prepare(
+        "SELECT asset_id,transaction_id,kind,date,amount FROM fixed_asset_movements
+          WHERE company_slug=?1 AND (?2 IS NULL OR date<=?2) ORDER BY asset_id,date,transaction_id",
+    )?;
+    let rows = query.query_map(params![company.slug(), as_of], |row| {
+        movement_from_row(row, decode_text(row, 0)?, 1)
+    })?;
+    let mut all = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    all.extend(
+        tax::charges(company, None)?
+            .iter()
+            .map(Movement::from)
+            .filter(|movement| as_of.is_none_or(|date| movement.date <= date)),
+    );
+    all.sort_by_key(|movement| (movement.date, movement.transaction_id));
+    let mut by_asset = BTreeMap::<String, Vec<Movement>>::new();
+    for movement in all {
+        by_asset
+            .entry(movement.asset_id.to_string())
+            .or_default()
+            .push(movement);
+    }
+    Ok(by_asset)
 }
 
 fn movement_from_row(
@@ -380,7 +459,11 @@ pub(crate) fn register(
         };
         validate_terms(&writer.company, &input.terms)?;
         let expected_acquisition = match &input.acquisition {
-            Acquisition::Existing(id) => Some(*id),
+            Acquisition::Existing(id) => Some(resolve_live_acquisition(
+                &writer.company,
+                *id,
+                &input.terms,
+            )?),
             Acquisition::Post { reference, .. } => {
                 transactions::find_reference(tx.read(), writer.company.slug(), reference.as_str())?
             }
@@ -404,7 +487,7 @@ pub(crate) fn register(
                     ));
                 }
             }
-            return AssetView::with_history(&previous, &[], previous.terms.acquired_on);
+            return AssetView::with_history(&previous, &[], previous.terms.recorded_on());
         }
         let id = acquisition(&writer, &input)?;
         let asset = Asset {
@@ -413,7 +496,7 @@ pub(crate) fn register(
             terms: input.terms,
         };
         audit::fixed_assets::store_asset(tx, actor, writer.company.slug(), &asset)?;
-        AssetView::with_history(&asset, &[], asset.terms.acquired_on)
+        AssetView::with_history(&asset, &[], asset.terms.recorded_on())
     })
 }
 
@@ -428,10 +511,16 @@ fn acquisition(writer: &Writer<'_>, input: &Register) -> Result<TransactionId, C
     let terms = &input.terms;
     match &input.acquisition {
         Acquisition::Existing(id) => {
-            check_acquisition(&writer.company, terms, *id)?;
-            Ok(*id)
+            let live = resolve_live_acquisition(&writer.company, *id, terms)?;
+            check_acquisition(&writer.company, terms, live)?;
+            Ok(live)
         }
         Acquisition::Post { offset, reference } => {
+            if terms.opening_date.is_some() {
+                return Err(invalid(
+                    "an opening date needs the existing opening journal as the acquisition",
+                ));
+            }
             if terms.opening_depreciation_minor != 0
                 || [&terms.accounts.cost, &terms.accounts.accumulated].contains(&offset)
             {
@@ -475,19 +564,74 @@ fn has_reversal(company: &Company<'_>, id: TransactionId) -> Result<bool, CliErr
     )?)
 }
 
-fn moved_or_recategorized(company: &Company<'_>, id: TransactionId) -> Result<bool, CliError> {
-    let view = company.read().bookkeeping_audit();
+fn registered_movement(company: &Company<'_>, id: TransactionId) -> Result<bool, CliError> {
     Ok(company.read().query_row(
-        &format!(
-            "SELECT EXISTS(
-           SELECT 1 FROM {view} WHERE company_slug=?1 AND action='recategorize'
-                AND (entity_id=CAST(?2 AS TEXT) OR related_posting=?2)
-           UNION ALL SELECT 1 FROM fixed_asset_movements WHERE company_slug=?1 AND transaction_id=?2
-        )"
-        ),
+        "SELECT EXISTS(SELECT 1 FROM fixed_asset_movements WHERE company_slug=?1 AND transaction_id=?2)",
         params![company.slug(), id],
         |row| row.get(0),
     )?)
+}
+
+fn active_correction(
+    company: &Company<'_>,
+    original: TransactionId,
+) -> Result<Option<TransactionId>, CliError> {
+    let view = company.read().bookkeeping_audit();
+    Ok(company
+        .read()
+        .query_row(
+            &format!(
+                "SELECT related_posting FROM {view}
+                 WHERE company_slug=?1 AND entity='transaction' AND action='recategorize'
+                   AND entity_id=CAST(?2 AS TEXT)
+                   AND related_posting IS NOT NULL
+                   AND CAST(related_posting AS TEXT) NOT IN (
+                     SELECT original_id FROM posting_reversals WHERE company_slug=?1
+                   )
+                 ORDER BY id DESC LIMIT 1"
+            ),
+            params![company.slug(), original],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+fn holds_cost_debit(
+    company: &Company<'_>,
+    id: TransactionId,
+    terms: &Terms,
+) -> Result<bool, CliError> {
+    let (_, entries) = transactions::get_transaction(company, id)?;
+    Ok(entries.iter().any(|entry| {
+        entry.account_code == terms.accounts.cost.as_str()
+            && entry.direction == DebitOrCredit::Debit
+            && entry.amount.minor_units() == terms.cost.minor_units()
+    }))
+}
+
+fn resolve_live_acquisition(
+    company: &Company<'_>,
+    id: TransactionId,
+    terms: &Terms,
+) -> Result<TransactionId, CliError> {
+    let mut current = id;
+    let mut seen = std::collections::BTreeSet::new();
+    loop {
+        if !seen.insert(current) {
+            return Err(invalid(
+                "acquisition recategorization chain is cyclic and cannot be registered",
+            ));
+        }
+        if holds_cost_debit(company, current, terms)?
+            && active_correction(company, current)?.is_none()
+        {
+            return Ok(current);
+        }
+        match active_correction(company, current)? {
+            Some(next) => current = next,
+            None => return Ok(current),
+        }
+    }
 }
 
 fn check_acquisition(
@@ -496,16 +640,46 @@ fn check_acquisition(
     id: TransactionId,
 ) -> Result<(), CliError> {
     let (journal, entries) = transactions::get_transaction(company, id)?;
-    if journal.date != terms.acquired_on
-        || journal.currency != terms.currency
-        || journal.status() != super::holds::EntryStatus::Posted
-        || audit::is_reversal(company.read(), company.slug(), id)?
-        || has_reversal(company, id)?
-        || moved_or_recategorized(company, id)?
-    {
-        return Err(invalid(
-            "acquisition must be a posted, unreversed transaction in the asset currency and date",
-        ));
+    if journal.status() != super::holds::EntryStatus::Posted {
+        return Err(invalid(format!(
+            "acquisition #{id} must be a posted transaction"
+        )));
+    }
+    if journal.currency != terms.currency {
+        return Err(invalid(format!(
+            "acquisition #{id} is in {} but the asset is in {}",
+            journal.currency, terms.currency
+        )));
+    }
+    match terms.opening_date {
+        Some(opening) if journal.date != opening => {
+            return Err(invalid(format!(
+                "acquisition #{id} is dated {} but --opening-date is {opening}",
+                journal.date
+            )));
+        }
+        None if journal.date != terms.acquired_on => {
+            return Err(invalid(format!(
+                "acquisition #{id} is dated {} but --acquired-on is {}; for an opening journal, give its date as --opening-date",
+                journal.date, terms.acquired_on
+            )));
+        }
+        _ => {}
+    }
+    if audit::is_reversal(company.read(), company.slug(), id)? || has_reversal(company, id)? {
+        return Err(invalid(format!(
+            "acquisition #{id} is reversed or is itself a reversal"
+        )));
+    }
+    if registered_movement(company, id)? {
+        return Err(invalid(format!(
+            "transaction #{id} is a fixed-asset depreciation or disposal, not an acquisition"
+        )));
+    }
+    if active_correction(company, id)?.is_some() {
+        return Err(invalid(format!(
+            "acquisition #{id} was recategorized; register the live destination transaction that now holds the cost debit"
+        )));
     }
     let targets = [
         (
@@ -536,6 +710,11 @@ fn check_acquisition(
         }
         return Err(invalid(format!(
             "acquisition #{id} needs an exact {side} on account {code}"
+        )));
+    }
+    if tax::posted(company.read(), company.slug(), id)? {
+        return Err(invalid(format!(
+            "transaction #{id} is tax depreciation, not an acquisition"
         )));
     }
     Ok(())
@@ -584,6 +763,7 @@ pub(crate) fn preview(
     through: NaiveDate,
 ) -> Result<Vec<Depreciation>, CliError> {
     let asset = get(company, id)?;
+    asset.terms.require_book_life()?;
     Ok(planned_charges(&asset, &movements(company, id)?, through)?
         .into_iter()
         .map(|charge| Depreciation {
@@ -608,6 +788,7 @@ pub(crate) fn depreciate(
         };
         let asset = get(&writer.company, id)?;
         let terms = &asset.terms;
+        terms.require_book_life()?;
         planned_charges(&asset, &movements(&writer.company, id)?, through)?
             .into_iter()
             .map(|charge| {
@@ -646,7 +827,7 @@ pub(crate) fn depreciate(
 fn accumulated(asset: &Asset, history: &[Movement], as_of: NaiveDate) -> Result<i64, CliError> {
     history
         .iter()
-        .filter(|item| item.kind == MovementKind::Depreciation && item.date <= as_of)
+        .filter(|item| item.kind != MovementKind::Disposal && item.date <= as_of)
         .try_fold(asset.terms.opening_depreciation_minor, |sum, charge| {
             sum.checked_add(charge.amount).ok_or_else(|| {
                 CliError::Database("accumulated depreciation exceeds the stored range".into())
@@ -654,15 +835,13 @@ fn accumulated(asset: &Asset, history: &[Movement], as_of: NaiveDate) -> Result<
         })
 }
 
-fn disposal_lines(
-    company: &Company<'_>,
+/// Check that book depreciation is complete before a disposal date.
+fn check_book_charges(
     asset: &Asset,
     history: &[Movement],
     input: &Disposal,
-) -> Result<Vec<PostEntryParams>, CliError> {
-    let terms = &asset.terms;
-    let costs = &terms.accounts;
-    if input.date < terms.in_service || history.iter().any(|movement| movement.date >= input.date) {
+) -> Result<(), CliError> {
+    if history.iter().any(|movement| movement.date >= input.date) {
         return Err(invalid(
             "disposal must follow the last asset movement and cannot precede service",
         ));
@@ -681,6 +860,17 @@ fn disposal_lines(
             "post depreciation through the month end preceding disposal first",
         ));
     }
+    Ok(())
+}
+
+fn disposal_lines(
+    company: &Company<'_>,
+    asset: &Asset,
+    history: &[Movement],
+    input: &Disposal,
+) -> Result<Vec<PostEntryParams>, CliError> {
+    let terms = &asset.terms;
+    let costs = &terms.accounts;
     let depreciation = accumulated(asset, history, input.date)?;
     let gain = disposal_gain(terms.cost.minor_units(), depreciation, input.proceeds_minor)?;
     require_account(company, &input.gain_account, &[AccountType::Revenue])?;
@@ -741,7 +931,7 @@ pub(crate) fn dispose(
             }
             let active_history: Vec<_> = history
                 .iter()
-                .filter(|item| item.kind == MovementKind::Depreciation)
+                .filter(|item| item.kind != MovementKind::Disposal)
                 .cloned()
                 .collect();
             let planned = disposal_lines(&writer.company, &asset, &active_history, &input)?;
@@ -758,6 +948,16 @@ pub(crate) fn dispose(
                 ));
             }
             return AssetView::with_history(&asset, &history, input.date);
+        }
+        if input.date < asset.terms.active_from() {
+            return Err(invalid(
+                "disposal cannot precede service or the opening journal",
+            ));
+        }
+        if asset.terms.is_tax_basis() {
+            history = writer.close_tax_basis(&asset, input.date)?;
+        } else {
+            check_book_charges(&asset, &history, &input)?;
         }
         let entries = disposal_lines(&writer.company, &asset, &history, &input)?;
         let txn = writer.post(
@@ -835,9 +1035,9 @@ pub(crate) fn show(
     as_of: NaiveDate,
 ) -> Result<AssetView, CliError> {
     let asset = get(company, id)?;
-    if asset.terms.acquired_on > as_of {
+    if asset.terms.recorded_on() > as_of {
         return Err(CliError::NotFound(format!(
-            "asset {id} had not been acquired by {as_of}"
+            "asset {id} was not in these books by {as_of}"
         )));
     }
     AssetView::with_history(&asset, &movements(company, id)?, as_of)
@@ -851,9 +1051,10 @@ pub(super) fn protects(
     if reader.schema_version()? < super::schema::FIXED_ASSETS_SCHEMA_VERSION {
         return Ok(false);
     }
-    Ok(reader.query_row(
+    let registered: bool = reader.query_row(
         "SELECT EXISTS(SELECT 1 FROM fixed_assets WHERE company_slug=?1 AND acquisition_id=?2
                        UNION ALL SELECT 1 FROM fixed_asset_movements WHERE company_slug=?1 AND transaction_id=?2)",
         params![company,id], |row| row.get(0),
-    )?)
+    )?;
+    Ok(registered || tax::posted(reader, company, id)?)
 }

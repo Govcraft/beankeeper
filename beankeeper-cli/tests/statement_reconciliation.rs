@@ -1518,3 +1518,268 @@ fn typed_proof_locks_clearings_and_carries_forward_without_the_audit_snapshot()
     assert_eq!(february["opening_balance"], 10_000);
     Ok(())
 }
+
+fn list_statements(ledger: &Ledger, extra: &[&str]) -> Value {
+    let mut flags = vec!["reconcile", "list"];
+    flags.extend_from_slice(extra);
+    ledger.json(&flags, None)
+}
+
+fn pending_periods(list: &Value) -> Vec<(String, String)> {
+    list["unreconciled_months"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|month| {
+            let date = |key: &str| month[key].as_str().unwrap_or_default().to_owned();
+            (date("period_start"), date("period_end"))
+        })
+        .collect()
+}
+
+#[test]
+fn statements_close_on_the_18th_and_continue_from_the_day_after() {
+    let ledger = seeded();
+    for (reference, date) in [
+        ("POL-1", "2026-01-05"),
+        ("POL-2", "2026-01-18"),
+        ("POL-3", "2026-01-19"),
+        ("POL-4", "2026-02-20"),
+    ] {
+        ledger.clear_ref(reference, &["--date", date]);
+    }
+    let january = complete_month(&ledger, "2026-01-18", "300", &["--close-period"]);
+    assert_eq!(january["period_start"], "2025-12-19");
+    assert_eq!(january["period_end"], "2026-01-18");
+    assert_eq!(january["period_close"]["previous_cutoff"], Value::Null);
+    assert_eq!(
+        ledger.json(&["period", "list"], None)[0]["closed_through"],
+        "2026-01-18"
+    );
+    // The rest of January belongs to the next statement, not to a calendar month.
+    let list = list_statements(&ledger, &["--account", "1200"]);
+    assert_eq!(
+        pending_periods(&list),
+        [("2026-01-19".to_owned(), "2026-02-18".to_owned())]
+    );
+    assert_eq!(
+        list["unreconciled_months"][0]["message"],
+        "Commission Receivable (1200, USD) needs its statement through 2026-02-18 checked."
+    );
+
+    // A closing date can drift, and the statement still starts where the last one ended.
+    let february = complete_month(&ledger, "2026-02-20", "430", &[]);
+    assert_eq!(february["period_start"], "2026-01-19");
+    assert_eq!(february["opening_balance"], 30_000);
+    assert_eq!(february["cleared_net"], 13_000);
+    assert_eq!(february["prior_statement"], january["receipt"]);
+    let list = list_statements(&ledger, &["--account", "1200"]);
+    assert_eq!(pending_periods(&list), []);
+    assert_eq!(ledger.json(&["verify"], None)["status"], "healthy");
+}
+
+#[test]
+fn overlapping_statements_are_refused() {
+    let ledger = seeded();
+    ledger.clear_ref("POL-1", &["--date", "2026-01-05"]);
+    complete_month(&ledger, "2026-01-18", "100", &[]);
+    for (start, end, message) in [
+        (Some("2026-01-18"), "2026-02-18", "must start after"),
+        (None, "2026-01-18", "must start after"),
+        (None, "2026-01-10", "must start after"),
+        (Some("2026-03-01"), "2026-02-18", "is after period_end"),
+    ] {
+        let mut args = vec![
+            "reconcile",
+            "statement",
+            "--account",
+            "1200",
+            "--period-end",
+            end,
+            "--statement-ending-balance",
+            "100",
+        ];
+        if let Some(start) = start {
+            args.extend(["--period-start", start]);
+        }
+        let refused = ledger.co_run(&args, None);
+        assert_eq!(refused.code, Some(3), "{start:?} {end}");
+        assert!(refused.stderr.contains(message), "{}", refused.stderr);
+    }
+    let list = list_statements(&ledger, &["--account", "1200"]);
+    assert_eq!(list["statements"].as_array().map(Vec::len), Some(1));
+}
+
+#[test]
+fn a_gap_between_statements_stays_on_the_list() {
+    let ledger = seeded();
+    ledger.clear_ref("POL-1", &["--date", "2026-01-05"]);
+    complete_month(&ledger, "2026-01-08", "100", &[]);
+    // POL-2 and POL-3 fall between the statements and were never cleared.
+    ledger.clear_ref("POL-4", &["--date", "2026-01-20"]);
+    let later = complete_month(
+        &ledger,
+        "2026-02-08",
+        "180",
+        &["--period-start", "2026-01-20"],
+    );
+    assert_eq!(later["period_start"], "2026-01-20");
+    let list = list_statements(&ledger, &["--account", "1200"]);
+    assert_eq!(
+        pending_periods(&list),
+        [("2026-01-09".to_owned(), "2026-02-08".to_owned())]
+    );
+    assert_eq!(ledger.json(&["verify"], None)["status"], "healthy");
+}
+
+#[test]
+fn a_skipped_calendar_month_stays_on_the_list() {
+    let ledger = seeded();
+    ledger.co(&[
+        "txn",
+        "post",
+        "-d",
+        "February commission",
+        "--date",
+        "2026-02-10",
+        "--debit",
+        "1200:5",
+        "--credit",
+        "4000:5",
+    ]);
+    ledger.clear_ref("POL-1", &["--date", "2026-01-05"]);
+    complete_month(&ledger, "2026-01-31", "100", &[]);
+    let march = complete_month(&ledger, "2026-03-31", "100", &[]);
+    assert_eq!(march["period_start"], "2026-03-01");
+    let list = list_statements(&ledger, &["--account", "1200"]);
+    assert_eq!(
+        pending_periods(&list),
+        [("2026-02-01".to_owned(), "2026-02-28".to_owned())]
+    );
+}
+
+/// The account codes listed under `key`.
+fn listed<'a>(list: &'a Value, key: &str) -> Vec<&'a str> {
+    list[key]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| row["account"].as_str())
+        .collect()
+}
+
+/// Post 10 from the revenue account to each account in January 2026.
+fn activity(ledger: &Ledger, accounts: &[(&str, &str, &str)]) {
+    for (code, name, ty) in accounts {
+        ledger.co(&["account", "create", code, name, "--type", ty]);
+        ledger.co(&[
+            "txn",
+            "post",
+            "-d",
+            "Activity",
+            "--date",
+            "2026-01-12",
+            "--debit",
+            &format!("{code}:10"),
+            "--credit",
+            "4000:10",
+            "--reference",
+            code,
+        ]);
+    }
+}
+
+#[test]
+fn list_keeps_asking_about_accounts_without_a_recorded_role() {
+    let ledger = seeded();
+    activity(
+        &ledger,
+        &[
+            ("1300", "Savings", "asset"),
+            ("1400", "Brokerage", "asset"),
+            ("1510", "Accumulated Depreciation", "asset"),
+            ("2010", "Business Visa", "liability"),
+            ("2100", "Truck Loan", "liability"),
+        ],
+    );
+    ledger.co(&["account", "classify", "1400", "non_cash"]);
+    let list = list_statements(&ledger, &[]);
+    assert_eq!(
+        listed(&list, "unreconciled_months"),
+        ["1200", "1300", "1400", "1510", "2010", "2100"]
+    );
+    assert_eq!(listed(&list, "accounts_without_statements"), [""; 0]);
+}
+
+#[test]
+fn list_leaves_out_registered_assets_unless_they_were_matched() {
+    let ledger = seeded();
+    activity(
+        &ledger,
+        &[
+            ("1500", "Van", "asset"),
+            ("1510", "Accumulated Depreciation", "asset"),
+        ],
+    );
+    ledger.co(&[
+        "account",
+        "create",
+        "5100",
+        "Depreciation",
+        "--type",
+        "expense",
+    ]);
+    ledger.co(&[
+        "fixed-asset",
+        "register",
+        "--name",
+        "Van",
+        "--currency",
+        "USD",
+        "--acquired-on",
+        "2026-01-15",
+        "--in-service",
+        "2026-01-15",
+        "--cost-minor",
+        "36000",
+        "--life-months",
+        "36",
+        "--cost-account",
+        "1500",
+        "--accumulated-account",
+        "1510",
+        "--expense-account",
+        "5100",
+        "--offset-account",
+        "1200",
+        "--reference",
+        "van-purchase",
+    ]);
+    let list = list_statements(&ledger, &[]);
+    assert_eq!(listed(&list, "unreconciled_months"), ["1200"]);
+    assert_eq!(
+        listed(&list, "accounts_without_statements"),
+        ["1500", "1510"]
+    );
+    let plain = ledger.co(&["reconcile", "list"]);
+    assert!(plain.contains("Accumulated Depreciation (1510, USD) does not get statements."));
+
+    // Cash or a cleared line outweighs the asset register.
+    ledger.co(&["account", "classify", "1500", "cash"]);
+    ledger.co(&[
+        "txn",
+        "clear",
+        "--reference",
+        "1510",
+        "--account",
+        "1510",
+        "--date",
+        "2026-01-12",
+    ]);
+    let list = list_statements(&ledger, &[]);
+    assert_eq!(
+        listed(&list, "unreconciled_months"),
+        ["1200", "1500", "1510"]
+    );
+    assert_eq!(listed(&list, "accounts_without_statements"), [""; 0]);
+}
