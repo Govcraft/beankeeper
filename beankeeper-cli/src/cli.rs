@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::ffi::OsString;
+use std::io::Read as _;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
@@ -2156,7 +2157,10 @@ EXAMPLES:\n  \
     $ bk --company acme txn import --file statement.ofx --account 1000 --suspense 9000 --on-conflict error\n\
     \n  \
     Import OFX from stdin with explicit format:\n    \
-    $ cat statement.ofx | bk --company acme txn import --file - --input-format ofx --account 1000 --suspense 9000\
+    $ cat statement.ofx | bk --company acme txn import --file - --input-format ofx --account 1000 --suspense 9000\n\
+    \n  \
+    Preview a card statement PDF that prints purchases as positive amounts:\n    \
+    $ bk --company acme txn import --file statement.pdf --account 2100 --suspense 9000 --positive-amount outflow --dry-run\
 ")]
     Import(TxnImportArgs),
 
@@ -2686,19 +2690,24 @@ pub struct TxnImportArgs {
     #[arg(long)]
     pub dry_run: bool,
 
+    /// Preview the rows of a PDF statement that could not be verified. They
+    /// cannot be posted. The result lists every doubt and unread line.
+    #[arg(long, requires = "dry_run")]
+    pub allow_unverified: bool,
+
     /// CSV column mappings, sign convention, and default currency.
     #[command(flatten)]
     pub options: crate::commands::txn_import::ImportOptions,
 
-    /// Pending-hold matching settings for CSV and OFX.
+    /// Pending-hold matching settings for CSV, OFX, and PDF.
     #[command(flatten)]
     pub(crate) hold_matching: crate::db::holds::matching::HoldMatchOptions,
 
-    /// Bank/asset account code (required for OFX and CSV import).
+    /// Bank or card account code (required for OFX, CSV, and PDF import).
     #[arg(long)]
     pub account: Option<String>,
 
-    /// Suspense/clearing contra account code (required for OFX and CSV import).
+    /// Suspense/clearing contra account code (required for OFX, CSV, and PDF import).
     #[arg(long)]
     pub suspense: Option<String>,
 
@@ -3364,6 +3373,19 @@ pub enum ImportFormat {
     Json,
     /// OFX / QFX bank statement.
     Ofx,
+    /// PDF bank or card statement with selectable text.
+    Pdf,
+}
+
+impl ImportFormat {
+    /// Whether rows are bank lines that rules and pending holds apply to,
+    /// rather than journals that are already balanced.
+    pub(crate) const fn has_statement_rows(self) -> bool {
+        match self {
+            Self::Csv | Self::Ofx | Self::Pdf => true,
+            Self::Json => false,
+        }
+    }
 }
 
 /// A command input read from standard input or a filesystem path.
@@ -3390,6 +3412,17 @@ impl InputSource {
         match self {
             Self::Stdin => Ok(std::io::read_to_string(std::io::stdin().lock())?),
             Self::Path(path) => Ok(std::fs::read_to_string(path)?),
+        }
+    }
+
+    pub(crate) fn read_bytes(&self) -> Result<Vec<u8>, CliError> {
+        match self {
+            Self::Stdin => {
+                let mut bytes = Vec::new();
+                std::io::stdin().lock().read_to_end(&mut bytes)?;
+                Ok(bytes)
+            }
+            Self::Path(path) => Ok(std::fs::read(path)?),
         }
     }
 }

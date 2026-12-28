@@ -823,11 +823,11 @@ mod tests {
         };
         assert!(
             described("ledger_setup_statement_preview")
-                .contains("in an active setup generation. Supply content. ")
+                .contains("in an active setup generation. Supply content. A PDF needs")
         );
         assert!(
             described("ledger_setup_statement_import")
-                .starts_with("Submit bounded CSV or OFX statement contents. Direct grants post")
+                .starts_with("Submit bounded CSV, OFX or PDF statement contents. A PDF needs")
         );
         Ok(())
     }

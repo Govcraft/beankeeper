@@ -24,6 +24,7 @@ pub mod loan;
 pub mod owner_basis;
 pub mod passive_loss;
 pub mod payroll;
+pub(crate) mod pdf_statement;
 pub mod period;
 pub mod policy;
 mod posting_output;

@@ -50,7 +50,8 @@ bookkeeper in either write mode can call `ledger_setup_book_create`, `ledger_set
 `target.generation`.
 
 Use `ledger_setup_opening_post` for opening balances and
-`ledger_setup_statement_import` for CSV or OFX/QFX statement text. Reuse
+`ledger_setup_statement_import` for CSV, OFX/QFX or PDF statements (a PDF as a
+file in the imports folder or as Base64 content). Reuse
 the same reference and inputs on a retry. On a local connection, ask the owner
 to save the export in the `imports` folder beside the ledger file and pass its
 name as `file` instead of pasting `content`. Supply exactly one of the two.
@@ -1014,6 +1015,14 @@ units; positive means inflow unless `--positive-amount outflow` is set. Map
 headers with `--date-col`, `--description-col`, `--amount-col`, `--reference-col`,
 and parse dates with `--date-format` (default `%Y-%m-%d`). Set `--currency` when
 needed (otherwise `BEANKEEPER_CURRENCY`, then USD).
+
+A PDF statement with selectable text imports the same way with `--file
+statement.pdf`. Nothing posts unless its rows add up from the printed opening
+balance to the closing balance and nothing else is in doubt; the error says what
+is. If it names several accounts, ask the owner which one belongs to `--account`
+and pass its last digits with `--statement-account` (`statement_account` in the
+MCP `csv` object). Ask the owner before you set `--positive-amount` or
+`--date-format` to settle a doubt. Unverified rows can only be previewed.
 
 JSON is an array of `{date, description, entries, currency?, reference?,
 metadata?}`. Each entry needs `account_code`, `direction` (`debit`/`credit`), and

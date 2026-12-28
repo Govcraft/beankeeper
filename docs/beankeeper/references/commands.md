@@ -268,7 +268,7 @@ rejected. See the [HTTP client example](../../../README.md#streamable-http) and
 | `ledger_setup_book_create`, `ledger_setup_book_initialize`, `ledger_setup_chart_apply`, `ledger_setup_account_add` | Configure books and accounts on the agent’s bookkeeper connection or in an active setup session |
 | `ledger_setup_book_update` | Write a profile revision in an active setup session |
 | `ledger_setup_opening_post` | Post a balanced opening journal directly and return an owner undo receipt |
-| `ledger_setup_statement_import` | Import CSV or OFX statement contents directly and return an owner undo receipt |
+| `ledger_setup_statement_import` | Import CSV, OFX or PDF statement contents directly and return an owner undo receipt |
 | `ledger_setup_opening_preview` | Preview checked opening entries and totals with an active setup credential |
 | `ledger_setup_opening_reserve` | Hold a previewed opening journal and return its approval proposal ID |
 | `ledger_setup_statement_preview` | Freeze bounded statement content with a setup generation and request reference |
@@ -1336,7 +1336,7 @@ but each transaction can be reversed only once.
 
 ### `bk txn import`
 
-Import transactions from OFX, CSV, or JSON files.
+Import transactions from OFX, CSV, PDF, or JSON files.
 
 ```bash
 bk --company acme txn import \
@@ -1351,16 +1351,18 @@ cat data.ofx | bk --company acme txn import \
 
 **Flags:**
 - `--file PATH`: Input file (use `-` for stdin)
-- `--input-format {ofx|csv|json}`: Auto-detected from extension if omitted; `--format` remains a hidden compatibility alias
-- `--account CODE`: Bank/asset account (required for OFX and CSV)
-- `--suspense CODE`: Contra account for unclassified entries (required for OFX and CSV; CSV requires a different account from `--account`)
+- `--input-format {ofx|csv|pdf|json}`: Auto-detected from extension if omitted; `--format` remains a hidden compatibility alias
+- `--account CODE`: Bank or card account (required for OFX, CSV, and PDF)
+- `--suspense CODE`: Contra account for unclassified entries (required for OFX, CSV, and PDF; CSV and PDF require a different account from `--account`)
 - `--dry-run`: Validate without persisting
 - `--on-conflict {error|skip}` (default: skip)
-- `--currency CODE`: CSV/JSON default currency (`BEANKEEPER_CURRENCY`, then USD); JSON transactions may override it
+- `--statement-account ACCOUNT`: PDF only; the account to import when the statement covers several, by number, last digits or kind such as `savings`
+- `--allow-unverified`: PDF only, with `--dry-run`; preview the rows that were read although they could not be verified
+- `--currency CODE`: CSV/JSON/PDF default currency (`BEANKEEPER_CURRENCY`, then USD); JSON transactions may override it
 - `--date-col NAME`, `--description-col NAME`, `--amount-col NAME`: CSV headers (defaults: `date`, `description`, `amount`)
-- `--reference-col NAME`: CSV reference header (default: use `reference` if present); an explicit header name must exist
-- `--date-format FORMAT`: CSV strftime date format (default: `%Y-%m-%d`)
-- `--positive-amount {inflow|outflow}`: CSV sign convention (default: inflow)
+- `--reference-col NAME`: CSV reference header or PDF heading (CSV default: use `reference` if present); an explicit header name must exist
+- `--date-format FORMAT`: strftime date format (CSV default: `%Y-%m-%d`; PDF dates are recognized)
+- `--positive-amount {inflow|outflow}`: CSV and PDF sign convention (default: inflow)
 
 CSV example (`--account 1000 --suspense 9000`):
 
@@ -1377,6 +1379,18 @@ Descriptions support CSV quoting. Invalid dates, excess
 currency precision, missing accounts, and missing/duplicate headers fail validation.
 A `$0.00` cash row is recorded by reference and skipped for posting so the rest
 of the file can import. Replaying the same reference is a duplicate.
+
+A PDF needs selectable text and an asset or liability `--account`. Its rows must
+add up from the printed opening balance to the closing balance, and no row, sign,
+date or account may be in doubt; otherwise the import exits 3, posts nothing, and
+says what is in doubt. JSON results add a signed `amount` to every PDF row
+(negative is money out) and `statement` with `balance_check` (`matched`,
+`mismatched` or `not_found`), `opening_balance`, `closing_balance`, `problems`,
+`account`, `other_accounts` (`account` and `rows`) and `unread_lines` (`page`,
+`text`, and `problem` for a line that looks like a transaction). If the PDF holds
+several accounts, pass `--statement-account`. If the message says positive amounts
+mean the opposite, confirm with the owner and retry with `--positive-amount
+outflow`. `--allow-unverified` works only with `--dry-run`.
 
 In CSV, OFX/QFX and setup statement imports, start a description with an
 account code in brackets, such as `[4000] Deposit`, to choose the contra

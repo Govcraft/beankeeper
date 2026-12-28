@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Take};
 
+use base64::{Engine as _, prelude::BASE64_STANDARD};
 use beankeeper::core::{JournalEntry, Transaction};
 use beankeeper::types::{
     Account, AccountCode, AccountType, Currency, DebitOrCredit, Entry, PositiveMoney, Sha256Hex,
@@ -15,9 +16,10 @@ use sha2::{Digest, Sha256};
 
 use super::{ActiveSession, Generation};
 use crate::commands::{
+    pdf_statement,
     reference::TransactionReference,
     statement_source::{self, SourceRow},
-    txn_import::{CsvMapping, read_csv_statement},
+    txn_import::{CsvMapping, read_csv_statement, read_pdf_statement},
 };
 use crate::db::{
     accounts,
@@ -36,8 +38,13 @@ pub(crate) const MAX_CONTENT_BYTES: usize = 1024 * 1024;
 pub(crate) const MAX_ROWS: usize = 5_000;
 
 pub(crate) struct StatementContent {
-    text: Box<str>,
+    body: StatementBody,
     hash: Sha256Hex,
+}
+
+enum StatementBody {
+    Text(Box<str>),
+    Pdf(Box<[u8]>),
 }
 
 impl StatementContent {
@@ -45,9 +52,47 @@ impl StatementContent {
         let mut reader: Take<_> = reader.take((MAX_CONTENT_BYTES + 1) as u64);
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes)?;
+        if bytes.starts_with(pdf_statement::SIGNATURE) {
+            return Self::pdf(bytes);
+        }
         String::from_utf8(bytes)
             .map_err(|_| CliError::Validation("statement content must be UTF-8".into()))?
             .try_into()
+    }
+
+    fn pdf(bytes: Vec<u8>) -> Result<Self, CliError> {
+        require_bounded_content(bytes.len())?;
+        Ok(Self {
+            hash: Sha256Hex::from_digest(Sha256::digest(&bytes).into()),
+            body: StatementBody::Pdf(bytes.into_boxed_slice()),
+        })
+    }
+
+    /// The PDF itself, decoding inline content sent as Base64.
+    fn into_pdf(self) -> Result<Self, CliError> {
+        match &self.body {
+            StatementBody::Pdf(_) => Ok(self),
+            StatementBody::Text(text) => BASE64_STANDARD
+                .decode(text.split_whitespace().collect::<String>())
+                .ok()
+                .filter(|bytes| bytes.starts_with(pdf_statement::SIGNATURE))
+                .ok_or_else(|| {
+                    CliError::Validation(
+                        "PDF statement content must be a PDF file, encoded as Base64 when sent inline"
+                            .into(),
+                    )
+                })
+                .and_then(Self::pdf),
+        }
+    }
+
+    fn text(&self) -> Result<&str, CliError> {
+        match &self.body {
+            StatementBody::Text(text) => Ok(text),
+            StatementBody::Pdf(_) => Err(CliError::Validation(
+                "the statement is a PDF; set its format to pdf".into(),
+            )),
+        }
     }
 
     #[cfg(test)]
@@ -66,7 +111,7 @@ impl TryFrom<String> for StatementContent {
         }
         Ok(Self {
             hash: Sha256Hex::from_digest(Sha256::digest(text.as_bytes()).into()),
-            text: text.into_boxed_str(),
+            body: StatementBody::Text(text.into_boxed_str()),
         })
     }
 }
@@ -89,7 +134,7 @@ impl JsonSchema for StatementContent {
             "type": "string",
             "minLength": 1,
             "maxLength": MAX_CONTENT_BYTES,
-            "description": "Full text of the CSV or OFX statement file as a UTF-8 string, at most 1048576 bytes."
+            "description": "Full text of the CSV or OFX statement file as a UTF-8 string, or a PDF statement encoded as Base64, at most 1048576 bytes."
         })
     }
 }
@@ -97,7 +142,7 @@ impl JsonSchema for StatementContent {
 fn require_bounded_content(len: usize) -> Result<(), CliError> {
     if len > MAX_CONTENT_BYTES {
         return Err(CliError::Validation(format!(
-            "statement content exceeds {MAX_CONTENT_BYTES} UTF-8 bytes"
+            "statement content exceeds {MAX_CONTENT_BYTES} bytes"
         )));
     }
     Ok(())
@@ -107,13 +152,16 @@ fn require_bounded_content(len: usize) -> Result<(), CliError> {
     Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, clap::ValueEnum,
 )]
 #[serde(rename_all = "lowercase")]
-#[schemars(description = "Format of the statement: `csv` or `ofx`. Send `ofx` for a QFX file.")]
+#[schemars(
+    description = "Format of the statement: `csv`, `ofx`, or `pdf`. Send `ofx` for a QFX file."
+)]
 /// Format of the bank statement approved for import.
 pub enum StatementFormat {
     Csv,
     #[value(alias = "qfx")]
     #[serde(alias = "qfx")]
     Ofx,
+    Pdf,
 }
 
 pub(crate) enum StatementSource {
@@ -122,6 +170,10 @@ pub(crate) enum StatementSource {
         mapping: CsvMapping,
     },
     Ofx(StatementContent),
+    Pdf {
+        content: StatementContent,
+        mapping: CsvMapping,
+    },
 }
 
 impl TryFrom<(StatementFormat, StatementContent, Option<CsvMapping>)> for StatementSource {
@@ -131,24 +183,28 @@ impl TryFrom<(StatementFormat, StatementContent, Option<CsvMapping>)> for Statem
         (format, content, csv): (StatementFormat, StatementContent, Option<CsvMapping>),
     ) -> Result<Self, Self::Error> {
         match (format, csv) {
-            (StatementFormat::Csv, csv) => Ok(Self::Csv {
-                content,
-                mapping: csv.unwrap_or_default(),
-            }),
-            (StatementFormat::Ofx, None) => Ok(Self::Ofx(content)),
             (StatementFormat::Ofx, Some(_)) => Err(CliError::Validation(
-                "CSV field mapping is only valid for CSV statements".into(),
+                "CSV field mapping is only valid for CSV and PDF statements".into(),
             )),
+            (format, csv) => (format, content, csv.unwrap_or_default()).try_into(),
         }
     }
 }
 
-impl From<(StatementFormat, StatementContent, CsvMapping)> for StatementSource {
-    fn from((format, content, mapping): (StatementFormat, StatementContent, CsvMapping)) -> Self {
-        match format {
+impl TryFrom<(StatementFormat, StatementContent, CsvMapping)> for StatementSource {
+    type Error = CliError;
+
+    fn try_from(
+        (format, content, mapping): (StatementFormat, StatementContent, CsvMapping),
+    ) -> Result<Self, Self::Error> {
+        Ok(match format {
             StatementFormat::Csv => Self::Csv { content, mapping },
             StatementFormat::Ofx => Self::Ofx(content),
-        }
+            StatementFormat::Pdf => Self::Pdf {
+                content: content.into_pdf()?,
+                mapping,
+            },
+        })
     }
 }
 
@@ -157,19 +213,24 @@ impl StatementSource {
         match self {
             Self::Csv { .. } => StatementFormat::Csv,
             Self::Ofx(_) => StatementFormat::Ofx,
+            Self::Pdf { .. } => StatementFormat::Pdf,
         }
     }
 
     fn content(&self) -> &StatementContent {
         match self {
-            Self::Csv { content, .. } | Self::Ofx(content) => content,
+            Self::Csv { content, .. } | Self::Ofx(content) | Self::Pdf { content, .. } => content,
         }
     }
 
-    fn decode(&self, request: &StatementInput) -> Result<Vec<SourceRow>, CliError> {
+    fn decode(
+        &self,
+        request: &StatementInput,
+        bank: AccountType,
+    ) -> Result<Vec<SourceRow>, CliError> {
         match self {
             Self::Csv { content, mapping } => read_csv_statement(
-                &content.text,
+                content.text()?,
                 mapping,
                 request.currency,
                 request.accounts.bank.as_str(),
@@ -177,7 +238,20 @@ impl StatementSource {
                 MAX_ROWS,
             ),
             Self::Ofx(content) => {
-                statement_source::read_ofx(&content.text, request.currency, MAX_ROWS)
+                statement_source::read_ofx(content.text()?, request.currency, MAX_ROWS)
+            }
+            Self::Pdf { content, mapping } => {
+                let StatementBody::Pdf(bytes) = &content.body else {
+                    return Err(CliError::Validation("the statement is not a PDF".into()));
+                };
+                read_pdf_statement(
+                    bytes,
+                    mapping,
+                    request.currency,
+                    (request.accounts.bank.as_str(), bank),
+                    request.accounts.suspense.as_str(),
+                    MAX_ROWS,
+                )
             }
         }
     }
@@ -251,7 +325,9 @@ impl StatementInput {
             format: self.source.format(),
             content_hash: self.source.content().hash.as_str(),
             mapping: match &self.source {
-                StatementSource::Csv { mapping, .. } => Some(mapping),
+                StatementSource::Csv { mapping, .. } | StatementSource::Pdf { mapping, .. } => {
+                    Some(mapping)
+                }
                 StatementSource::Ofx(_) => None,
             },
         };
@@ -358,7 +434,9 @@ pub(super) fn prepare(
     let rules = rules::RuleBook::load(&scope)?;
     let mut notices = rules::InactiveRuleNotices::default();
     let mut tags = rules::StatementAccountTags::default();
-    let sources = request.source.decode(request)?;
+    let sources = request
+        .source
+        .decode(request, bank.account.account_type())?;
     if sources.is_empty() {
         return Err(CliError::Validation(
             "statement contains no nonzero transactions".into(),

@@ -82,6 +82,12 @@
                 "string",
                 "null"
               ]
+            },
+            "statement_account": {
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "type": [
@@ -95,7 +101,8 @@
         "format": {
           "enum": [
             "csv",
-            "ofx"
+            "ofx",
+            "pdf"
           ],
           "type": "string"
         },
@@ -185,6 +192,12 @@
                 "string",
                 "null"
               ]
+            },
+            "statement_account": {
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "type": [
@@ -198,7 +211,8 @@
         "format": {
           "enum": [
             "csv",
-            "ofx"
+            "ofx",
+            "pdf"
           ],
           "type": "string"
         },
@@ -5780,6 +5794,12 @@
                 "string",
                 "null"
               ]
+            },
+            "statement_account": {
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "type": [
@@ -5802,7 +5822,8 @@
         "format": {
           "enum": [
             "csv",
-            "ofx"
+            "ofx",
+            "pdf"
           ],
           "type": "string"
         },
@@ -5892,6 +5913,12 @@
                 "string",
                 "null"
               ]
+            },
+            "statement_account": {
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "type": [
@@ -5914,7 +5941,8 @@
         "format": {
           "enum": [
             "csv",
-            "ofx"
+            "ofx",
+            "pdf"
           ],
           "type": "string"
         },

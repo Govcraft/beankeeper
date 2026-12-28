@@ -9,13 +9,14 @@ mod replay;
 use crate::operation::Operation;
 use std::{collections::HashMap, fmt::Write as _, io};
 
-use beankeeper::types::{Currency, DebitOrCredit, Money, PositiveMoney};
+use beankeeper::types::{AccountType, Currency, DebitOrCredit, Money, PositiveMoney};
 use chrono::NaiveDate;
 use clap::{Args, ValueEnum};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::pdf_statement::{PdfStatement, ReadOptions, StatementCheck, StatementRow};
 use super::reference::TransactionReference;
 use super::statement_source::SourceRow;
 use crate::cli::{Cli, ImportFormat, OnConflictArg, OutputFormat, TxnImportArgs};
@@ -33,17 +34,25 @@ use crate::db::{
 use crate::error::CliError;
 use crate::identity::{Granted, Post};
 use crate::mcp::input_values::Text;
+use crate::output::amounts::{MoneyField, format_money_grouped};
 use crate::output::{ImportSettlement, json};
 use crate::request::CurrencySetting;
 
-/// Options for CSV mapping and the default CSV/JSON transaction currency.
+/// Options for CSV mapping and the default CSV/JSON/PDF transaction currency.
 #[derive(Args, Debug)]
 pub struct ImportOptions {
     #[command(flatten)]
     mapping: CsvMapping,
-    /// Default currency for CSV/JSON (JSON objects may override it).
+    /// Default currency for CSV/JSON/PDF (JSON objects may override it).
     #[arg(long)]
     currency: Option<Currency>,
+}
+
+impl ImportOptions {
+    /// Refuse options that only a PDF statement supports.
+    pub(crate) fn require_single_account(&self) -> Result<(), CliError> {
+        self.mapping.require_single_account()
+    }
 }
 
 #[derive(Args, Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -67,24 +76,54 @@ pub(crate) struct CsvMapping {
         description = "Header of the CSV column that holds the signed amount in major units, such as -125.50. Defaults to `amount`."
     )]
     amount_col: String,
-    /// CSV header containing a reference (optional unless explicitly selected).
+    /// CSV header or PDF heading containing a reference (optional unless explicitly selected).
     #[arg(long)]
     #[schemars(
-        description = "Header of the CSV column that holds each row's stable reference. When omitted, a column named `reference` is used if present; rows without one get a reference derived from their content."
+        description = "Header of the CSV column, or the PDF heading, that holds each row's stable reference. When omitted, a CSV column named `reference` is used if present; rows without one get a reference derived from their content."
     )]
     reference_col: Option<String>,
-    /// CSV date format using strftime syntax.
+    /// Date format using strftime syntax. PDF dates are recognized when omitted.
     #[arg(long, default_value = "%Y-%m-%d")]
     #[schemars(
-        description = "Format of the CSV dates in strftime syntax, such as %m/%d/%Y. Defaults to %Y-%m-%d."
+        description = "Format of the dates in strftime syntax, such as %m/%d/%Y. Defaults to %Y-%m-%d for CSV; PDF dates are recognized when omitted."
     )]
     date_format: String,
-    /// Meaning of positive CSV amounts. Negative amounts mean the opposite.
-    #[arg(long, value_enum, default_value = "inflow")]
+    /// Meaning of positive CSV or PDF amounts. Negative amounts mean the opposite. Defaults to inflow.
+    #[arg(long, value_enum)]
+    #[serde(serialize_with = "serialize_positive_amount")]
     #[schemars(
-        description = "What a positive CSV amount means for the statement account: `inflow` (money in, negative amounts are money out) or `outflow` (money out, negative amounts are money in). Defaults to `inflow`."
+        with = "PositiveAmount",
+        description = "What a positive CSV or PDF amount means for the statement account: `inflow` (money in, negative amounts are money out) or `outflow` (money out, negative amounts are money in). Defaults to `inflow`."
     )]
-    positive_amount: PositiveAmount,
+    positive_amount: Option<PositiveAmount>,
+    /// Account to import when a PDF statement covers several: its number, its last digits, or a kind such as savings.
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Which account of a PDF statement to import when it covers several: the account number, its last digits, or a kind such as `savings`. Only for PDF. Omit it to be told which accounts the PDF holds."
+    )]
+    statement_account: Option<String>,
+}
+
+/// An omitted meaning is the default one, so both forms describe the same request.
+#[allow(clippy::ref_option, clippy::trivially_copy_pass_by_ref)]
+fn serialize_positive_amount<S: serde::Serializer>(
+    positive: &Option<PositiveAmount>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    positive.unwrap_or_default().serialize(serializer)
+}
+
+impl CsvMapping {
+    /// Only a PDF can hold several accounts to choose from.
+    fn require_single_account(&self) -> Result<(), CliError> {
+        if self.statement_account.is_some() {
+            return Err(CliError::Usage(
+                "--statement-account applies only to PDF import".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Default for CsvMapping {
@@ -95,18 +134,22 @@ impl Default for CsvMapping {
             amount_col: "amount".into(),
             reference_col: None,
             date_format: "%Y-%m-%d".into(),
-            positive_amount: PositiveAmount::Inflow,
+            positive_amount: None,
+            statement_account: None,
         }
     }
 }
 
 /// The direction of positive bank statement amounts.
-#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(
+    ValueEnum, Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(rename_all = "lowercase")]
 #[schemars(
     description = "What a positive statement amount means for the statement account: `inflow` (money in) or `outflow` (money out). Negative amounts mean the opposite."
 )]
 enum PositiveAmount {
+    #[default]
     Inflow,
     Outflow,
 }
@@ -451,7 +494,6 @@ fn prepare_csv(
         record[columns.amount].trim(),
         currency,
     )?)?;
-    let description = record[columns.description].to_string();
     // Blank CSV cells mean the source row has no explicit reference.
     let reference = columns
         .reference
@@ -459,7 +501,39 @@ fn prepare_csv(
         .filter(|cell| !cell.trim().is_empty())
         .map(new_reference)
         .transpose()?;
-    let date = parse_date(&record[columns.date], &mapping.date_format)?;
+    let line = StatementLine {
+        date: parse_date(&record[columns.date], &mapping.date_format)?,
+        description: record[columns.description].to_string(),
+        signed,
+        positive: mapping.positive_amount.unwrap_or_default(),
+        reference,
+    };
+    prepare_statement_line(line, currency, bank, suspense)
+}
+
+/// A bank line with its amount as signed by the source.
+struct StatementLine {
+    date: NaiveDate,
+    description: String,
+    signed: StatementCashAmount,
+    positive: PositiveAmount,
+    reference: Option<TransactionReference>,
+}
+
+/// Balance a bank line against the suspense account.
+fn prepare_statement_line(
+    line: StatementLine,
+    currency: Currency,
+    bank: &str,
+    suspense: &str,
+) -> Result<PreparedTransaction, CliError> {
+    let StatementLine {
+        date,
+        description,
+        signed,
+        positive,
+        reference,
+    } = line;
     let metadata = Some(statement_payee(&description)?);
     if signed.is_zero() {
         return Ok(PreparedTransaction {
@@ -472,7 +546,7 @@ fn prepare_csv(
             zero_cash: true,
         });
     }
-    let inflow = (signed.minor_units() > 0) == (mapping.positive_amount == PositiveAmount::Inflow);
+    let inflow = (signed.minor_units() > 0) == (positive == PositiveAmount::Inflow);
     let (debit, credit) = if inflow {
         (bank, suspense)
     } else {
@@ -504,6 +578,24 @@ fn prepare_csv(
     })
 }
 
+/// The required and distinct accounts of a statement import.
+fn statement_accounts<'a>(
+    format: &str,
+    bank: Option<&'a str>,
+    suspense: Option<&'a str>,
+) -> Result<(&'a str, &'a str), CliError> {
+    let bank =
+        bank.ok_or_else(|| CliError::Usage(format!("--account is required for {format} import")))?;
+    let suspense = suspense
+        .ok_or_else(|| CliError::Usage(format!("--suspense is required for {format} import")))?;
+    if bank == suspense {
+        return Err(invalid(format!(
+            "{format} --account and --suspense must be different"
+        )));
+    }
+    Ok((bank, suspense))
+}
+
 fn read_transactions(
     content: &str,
     format: ImportFormat,
@@ -514,18 +606,13 @@ fn read_transactions(
     let currency = CurrencySetting::from(options.currency).try_into()?;
     match format {
         ImportFormat::Json => {
+            options.require_single_account()?;
             let inputs: Vec<InputTransaction> = serde_json::from_str(content)
                 .map_err(|error| invalid(format!("JSON import: {error}")))?;
             prepare_json_batch(inputs, currency)
         }
         ImportFormat::Csv => {
-            let bank =
-                bank.ok_or_else(|| CliError::Usage("--account is required for CSV import".into()))?;
-            let suspense = suspense
-                .ok_or_else(|| CliError::Usage("--suspense is required for CSV import".into()))?;
-            if bank == suspense {
-                return Err(invalid("CSV --account and --suspense must be different"));
-            }
+            let (bank, suspense) = statement_accounts("CSV", bank, suspense)?;
             read_csv(
                 content,
                 &options.mapping,
@@ -535,7 +622,9 @@ fn read_transactions(
                 usize::MAX,
             )
         }
-        ImportFormat::Ofx => Err(CliError::Usage("expected CSV or JSON import".into())),
+        ImportFormat::Ofx | ImportFormat::Pdf => {
+            Err(CliError::Usage("expected CSV or JSON import".into()))
+        }
     }
 }
 
@@ -547,6 +636,7 @@ fn read_csv(
     suspense: &str,
     max_rows: usize,
 ) -> Result<Vec<PreparedTransaction>, CliError> {
+    mapping.require_single_account()?;
     let mut reader = csv::ReaderBuilder::new()
         .trim(csv::Trim::Headers)
         .from_reader(content.as_bytes());
@@ -578,17 +668,26 @@ pub(crate) fn read_csv_statement(
     suspense: &str,
     max_rows: usize,
 ) -> Result<Vec<SourceRow>, CliError> {
+    let rows = read_csv(content, mapping, currency, bank, suspense, max_rows)?;
+    source_rows(rows, ImportFormat::Csv, currency, bank)
+}
+
+fn source_rows(
+    rows: Vec<PreparedTransaction>,
+    format: ImportFormat,
+    currency: Currency,
+    bank: &str,
+) -> Result<Vec<SourceRow>, CliError> {
     let mut occurrences = HashMap::new();
-    read_csv(content, mapping, currency, bank, suspense, max_rows)?
-        .into_iter()
+    rows.into_iter()
         .filter(|row| !row.zero_cash)
         .map(|mut row| {
-            let reference = row_reference(&mut row, ImportFormat::Csv, &mut occurrences)?;
+            let reference = row_reference(&mut row, format, &mut occurrences)?;
             let bank_entry = row
                 .entries
                 .iter()
                 .find(|entry| entry.account_code == bank)
-                .ok_or_else(|| invalid("CSV row has no bank entry"))?;
+                .ok_or_else(|| invalid("statement row has no bank entry"))?;
             let amount =
                 PositiveMoney::new(Money::from_minor(i128::from(bank_entry.amount), currency))
                     .map_err(|error| invalid(error.to_string()))?;
@@ -605,6 +704,75 @@ pub(crate) fn read_csv_statement(
         .collect()
 }
 
+/// Read a PDF statement for an account, honoring the mapping options that
+/// describe any statement. Its columns are recognized, not mapped.
+fn read_pdf(
+    bytes: &[u8],
+    mapping: &CsvMapping,
+    currency: Currency,
+    account: (&str, AccountType),
+) -> Result<PdfStatement, CliError> {
+    let defaults = CsvMapping::default();
+    if mapping.date_col != defaults.date_col
+        || mapping.description_col != defaults.description_col
+        || mapping.amount_col != defaults.amount_col
+    {
+        return Err(CliError::Usage(
+            "the date, description, and amount columns of a PDF are recognized; only CSV columns can be mapped".into(),
+        ));
+    }
+    Ok(PdfStatement::read(
+        bytes,
+        &ReadOptions {
+            account,
+            currency,
+            date_format: &mapping.date_format,
+            reference: mapping.reference_col.as_deref(),
+            positive_is_inflow: mapping.positive_amount.unwrap_or_default()
+                == PositiveAmount::Inflow,
+            positive_is_certain: mapping.positive_amount.is_some(),
+            statement_account: mapping.statement_account.as_deref(),
+        },
+    )?)
+}
+
+fn prepare_pdf_rows(
+    rows: Vec<StatementRow>,
+    currency: Currency,
+    bank: &str,
+    suspense: &str,
+) -> Result<Vec<PreparedTransaction>, CliError> {
+    rows.into_iter()
+        .map(|row| {
+            let line = StatementLine {
+                date: row.date,
+                description: row.description,
+                signed: row.amount.try_into()?,
+                positive: PositiveAmount::Inflow,
+                reference: row.reference,
+            };
+            prepare_statement_line(line, currency, bank, suspense)
+        })
+        .collect()
+}
+
+/// Normalize a PDF statement whose printed balances prove it was read completely.
+pub(crate) fn read_pdf_statement(
+    bytes: &[u8],
+    mapping: &CsvMapping,
+    currency: Currency,
+    bank: (&str, AccountType),
+    suspense: &str,
+    max_rows: usize,
+) -> Result<Vec<SourceRow>, CliError> {
+    let (rows, _) = read_pdf(bytes, mapping, currency, bank)?.verified()?;
+    if rows.len() > max_rows {
+        return Err(invalid(format!("statement exceeds {max_rows} rows")));
+    }
+    let rows = prepare_pdf_rows(rows, currency, bank.0, suspense)?;
+    source_rows(rows, ImportFormat::Pdf, currency, bank.0)
+}
+
 fn row_reference(
     prepared: &mut PreparedTransaction,
     format: ImportFormat,
@@ -614,10 +782,10 @@ fn row_reference(
         return Ok(reference);
     }
     let bytes = serde_json::to_vec(prepared).map_err(|error| invalid(error.to_string()))?;
-    let prefix = if format == ImportFormat::Csv {
-        "csv"
-    } else {
-        "json"
+    let prefix = match format {
+        ImportFormat::Csv => "csv",
+        ImportFormat::Pdf => "pdf",
+        ImportFormat::Json | ImportFormat::Ofx => "json",
     };
     let hash = format!("{prefix}:sha256:{:x}", Sha256::digest(bytes));
     // Count only unreferenced rows with the same normalized content, so unrelated
@@ -635,6 +803,9 @@ pub struct BatchResult {
     skipped: usize,
     errors: usize,
     transactions: Vec<ImportOutcome>,
+    /// How completely a PDF statement was read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    statement: Option<StatementCheck>,
     /// Rules that matched rows but did not fire because a target is archived.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     inactive_rules: Vec<db::rules::InactiveRuleNotice>,
@@ -651,6 +822,9 @@ struct ImportOutcome {
     date: String,
     description: String,
     reference: String,
+    /// The change a PDF row makes to the statement account; negative is money out.
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    amount: Option<MoneyField>,
     status: ImportStatus,
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     settlement: Option<ImportSettlement>,
@@ -711,6 +885,25 @@ struct ImportContext<'a> {
 }
 
 impl ImportContext<'_> {
+    /// The change a PDF row makes to the statement account.
+    fn statement_amount(&self, prepared: &PreparedTransaction) -> Option<MoneyField> {
+        let bank = self.bank.filter(|_| self.format == ImportFormat::Pdf)?;
+        let minor = if prepared.zero_cash {
+            0
+        } else {
+            let entry = prepared
+                .entries
+                .iter()
+                .find(|entry| entry.account_code == bank)?;
+            let amount = i128::from(entry.amount);
+            match entry.direction {
+                DebitOrCredit::Debit => amount,
+                DebitOrCredit::Credit => -amount,
+            }
+        };
+        Some(MoneyField::from_minor("amount", minor, prepared.currency))
+    }
+
     fn post_batch(&self, prepared: Vec<PreparedTransaction>) -> Result<BatchResult, CliError> {
         let mut result = BatchResult {
             dry_run: self.dry_run,
@@ -718,6 +911,7 @@ impl ImportContext<'_> {
             skipped: 0,
             errors: 0,
             transactions: Vec::with_capacity(prepared.len()),
+            statement: None,
             inactive_rules: Vec::new(),
         };
         let mut notices = db::rules::InactiveRuleNotices::default();
@@ -816,7 +1010,7 @@ fn post_import(
 ) -> Result<ImportOutcome, CliError> {
     let reference = row_reference(&mut prepared, ctx.format, occurrences)?;
     // A changed rule or chart cannot change the identity of a CSV replay.
-    let skip_source = ctx.format == ImportFormat::Csv
+    let skip_source = ctx.format.has_statement_rows()
         && ctx.strategy == transactions::ConflictStrategy::Skip
         && transactions::reference_exists(ctx.db.read(), ctx.scope.slug(), reference.as_str())?;
     if prepared.zero_cash {
@@ -825,7 +1019,7 @@ fn post_import(
     if let Some(matched) = match_csv_hold(ctx, &prepared, &reference, tags, skip_source)? {
         return Ok(matched);
     }
-    let (rule, contra_account) = if !skip_source && ctx.format == ImportFormat::Csv {
+    let (rule, contra_account) = if !skip_source && ctx.format.has_statement_rows() {
         let (rule, contra) = categorize_csv(&mut prepared, ctx, notices, tags)?;
         (rule, Some(contra))
     } else {
@@ -857,6 +1051,7 @@ fn post_import(
         on_conflict: ctx.strategy,
         actor: ctx.actor,
     };
+    let amount = ctx.statement_amount(&prepared);
     let committed = commit(ctx, skip_source, &params, &prepared, rule)?;
     Ok(ImportOutcome {
         id: committed.id,
@@ -864,6 +1059,7 @@ fn post_import(
         date: prepared.date.to_string(),
         description: prepared.description,
         reference: reference.into(),
+        amount,
         status: committed.status,
         settlement: None,
         contra_account,
@@ -884,7 +1080,7 @@ fn match_csv_hold(
     tags: &mut db::rules::StatementAccountTags,
     skip_source: bool,
 ) -> Result<Option<ImportOutcome>, CliError> {
-    let Some(bank) = ctx.bank.filter(|_| ctx.format == ImportFormat::Csv) else {
+    let Some(bank) = ctx.bank.filter(|_| ctx.format.has_statement_rows()) else {
         return Ok(None);
     };
     let Some(entry) = prepared
@@ -925,6 +1121,7 @@ fn match_csv_hold(
         date: prepared.date.to_string(),
         description: prepared.description.clone(),
         reference: reference.to_string(),
+        amount: ctx.statement_amount(prepared),
         status: ImportStatus::Imported,
         existing_id: None,
         entries: Vec::new(),
@@ -1027,12 +1224,14 @@ fn record_zero_cash(
     };
     let existing_id =
         transactions::find_reference(ctx.db.read(), ctx.scope.slug(), reference.as_str())?;
+    let amount = ctx.statement_amount(&prepared);
     Ok(ImportOutcome {
         id: None,
         batch_transaction: None,
         date: prepared.date.to_string(),
         description: prepared.description,
         reference: reference.into(),
+        amount,
         status: if already || (!recorded && !ctx.dry_run) {
             ImportStatus::Skipped
         } else {
@@ -1140,14 +1339,45 @@ fn load_csv_rules(
     bank: Option<&str>,
     suspense: Option<&str>,
 ) -> Result<db::rules::RuleBook, CliError> {
-    if format != ImportFormat::Csv {
+    if !format.has_statement_rows() {
         return Ok(db::rules::RuleBook::default());
     }
     for code in [bank, suspense].into_iter().flatten() {
         accounts::require_active(scope, code)
-            .map_err(|error| invalid(format!("CSV account validation: {error}")))?;
+            .map_err(|error| invalid(format!("statement account validation: {error}")))?;
     }
     db::rules::RuleBook::load(scope)
+}
+
+/// Read the PDF named on the command line and prepare its rows.
+fn read_pdf_file(
+    scope: &Company<'_>,
+    args: &TxnImportArgs,
+) -> Result<(Vec<PreparedTransaction>, Option<StatementCheck>), CliError> {
+    let (bank, suspense) =
+        statement_accounts("PDF", args.account.as_deref(), args.suspense.as_deref())?;
+    let currency = CurrencySetting::from(args.options.currency).try_into()?;
+    let account_type =
+        accounts::row_to_account(&accounts::get_active_account(scope, bank)?)?.account_type();
+    let statement = read_pdf(
+        &args.file.read_bytes()?,
+        &args.options.mapping,
+        currency,
+        (bank, account_type),
+    )?;
+    let (rows, check) = if args.allow_unverified {
+        statement.unverified()
+    } else {
+        statement.verified().map_err(|error| {
+            invalid(format!(
+                "{error}\nPreview the rows that were read with --allow-unverified --dry-run, or import a CSV or OFX export instead."
+            ))
+        })?
+    };
+    Ok((
+        prepare_pdf_rows(rows, currency, bank, suspense)?,
+        Some(check),
+    ))
 }
 
 /// Route the suspense line to an explicit tag or the first matching rule.
@@ -1166,7 +1396,7 @@ fn categorize_csv<'a>(
         .entries
         .iter()
         .find(|entry| entry.account_code == bank)
-        .ok_or_else(|| invalid("CSV row has no bank entry"))?;
+        .ok_or_else(|| invalid("statement row has no bank entry"))?;
     let amount = Money::from_minor(i128::from(bank_entry.amount), prepared.currency);
     let line = db::rules::LineFacts::bank_line(&prepared.description, bank_entry.direction, amount);
     let (contra, firing) = ctx
@@ -1177,12 +1407,12 @@ fn categorize_csv<'a>(
         .entries
         .iter_mut()
         .find(|entry| entry.account_code == fallback)
-        .ok_or_else(|| invalid("CSV row has no suspense entry"))?;
+        .ok_or_else(|| invalid("statement row has no suspense entry"))?;
     contra_entry.account_code.clone_from(&contra);
     Ok((firing.rule, contra))
 }
 
-/// Run the CSV/JSON importer, committing the entire batch or rolling it back.
+/// Run the CSV/JSON/PDF importer, committing the entire batch or rolling it back.
 ///
 /// # Errors
 ///
@@ -1202,22 +1432,33 @@ pub fn run(
         suspense,
         on_conflict,
         hold_matching,
+        allow_unverified,
         ..
     } = args;
     let strategy = match on_conflict {
         OnConflictArg::Error => transactions::ConflictStrategy::Error,
         OnConflictArg::Skip => transactions::ConflictStrategy::Skip,
     };
-    let content = file.read_text()?;
-    let prepared = read_transactions(
-        &content,
-        format,
-        options,
-        account.as_deref(),
-        suspense.as_deref(),
-    )?;
+    if *allow_unverified && format != ImportFormat::Pdf {
+        return Err(CliError::Usage(
+            "--allow-unverified applies only to PDF import".into(),
+        ));
+    }
     let actor = cli.principal();
-    let company_slug = company.parse()?;
+    let company_slug: CompanySlug = company.parse()?;
+    let (prepared, check) = if format == ImportFormat::Pdf {
+        let scope = Company::bind(db.read(), company_slug.clone())?;
+        read_pdf_file(&scope, args)?
+    } else {
+        let prepared = read_transactions(
+            &file.read_text()?,
+            format,
+            options,
+            account.as_deref(),
+            suspense.as_deref(),
+        )?;
+        (prepared, None)
+    };
     let import = || {
         let scope = Company::bind(db.read(), company_slug)?;
         let rules = load_csv_rules(&scope, format, account.as_deref(), suspense.as_deref())?;
@@ -1233,7 +1474,10 @@ pub fn run(
             dry_run: *dry_run,
             matching: *hold_matching,
         };
-        let result = ctx.post_batch(prepared)?;
+        let result = BatchResult {
+            statement: check,
+            ..ctx.post_batch(prepared)?
+        };
         // Render before committing, so a serialization failure cannot hide a commit.
         // A rendering error must leave the ledger untouched.
         Ok((
@@ -1286,6 +1530,12 @@ pub(crate) fn render_result(
     if matched > 0 {
         let _ = write!(summary, " Matched {matched} card holds to posted charges.");
     }
+    if let Some(check) = &result.statement {
+        let _ = write!(summary, "\n{check}");
+        if result.dry_run {
+            write_preview(&mut summary, &result.transactions);
+        }
+    }
     for row in &result.transactions {
         if let Some(rule) = &row.rule {
             let effects = row.rule_effects.describe();
@@ -1313,6 +1563,27 @@ pub(crate) fn render_result(
         }
     }
     Ok(Some(summary))
+}
+
+/// List the rows of a previewed PDF, so they can be compared with the statement.
+fn write_preview(summary: &mut String, rows: &[ImportOutcome]) {
+    let amounts = rows
+        .iter()
+        .map(|row| {
+            row.amount
+                .map(|amount| format_money_grouped(amount.money()))
+                .unwrap_or_default()
+        })
+        .collect::<Vec<_>>();
+    let width = amounts.iter().map(String::len).max().unwrap_or_default();
+    summary.push_str("\nRows (negative amounts are money out):");
+    for (row, amount) in rows.iter().zip(amounts) {
+        let _ = write!(
+            summary,
+            "\n  {}  {amount:>width$}  {}",
+            row.date, row.description
+        );
+    }
 }
 
 /// Table-mode `[note]`/`[warn]` lines for each row's settlement link, written
@@ -1350,6 +1621,17 @@ pub(crate) fn print_rendered(rendered: Option<&str>, notes: &[String]) {
 mod tests {
     use super::*;
 
+    /// A retried statement import is matched by a hash of these bytes, so they
+    /// must not change between releases.
+    #[test]
+    fn default_mapping_keeps_the_form_that_identifies_a_retry() -> Result<(), serde_json::Error> {
+        let bytes = r#"{"date_col":"date","description_col":"description","amount_col":"amount","reference_col":null,"date_format":"%Y-%m-%d","positive_amount":"inflow"}"#;
+        assert_eq!(serde_json::to_string(&CsvMapping::default())?, bytes);
+        let explicit = serde_json::from_str::<CsvMapping>(r#"{"positive_amount":"inflow"}"#)?;
+        assert_eq!(serde_json::to_string(&explicit)?, bytes);
+        Ok(())
+    }
+
     #[test]
     fn dry_run_rows_are_only_transactions_the_batch_created() -> Result<(), CliError> {
         let outcome = |id: Option<i64>, reference: &str| -> Result<ImportOutcome, CliError> {
@@ -1359,6 +1641,7 @@ mod tests {
                 date: "2026-01-01".into(),
                 description: "x".into(),
                 reference: reference.into(),
+                amount: None,
                 status: ImportStatus::Imported,
                 settlement: None,
                 contra_account: None,

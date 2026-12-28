@@ -1,6 +1,7 @@
 //! Statement tools read a named file only inside the local ledger's import folder.
 
 use assert_cmd::prelude::*;
+use base64::{Engine as _, prelude::BASE64_STANDARD};
 use beankeeper_cli::db::Db;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -10,6 +11,9 @@ use super::{
     TestResult, assert_parameter_rejection, bk, identity_client, identity_ledger, payload,
     proposal_identity, tempdir,
 };
+
+#[path = "../support/pdf.rs"]
+mod pdf;
 
 const JANUARY: &str = "date,description,amount,reference\n2026-01-02,Deposit,12,jan-deposit\n2026-01-03,Coffee,-4.50,jan-coffee\n";
 const PASSPHRASE: &str = "mcp-test-passphrase";
@@ -403,5 +407,61 @@ fn file_imports_follow_the_credential_write_mode_and_ceiling() -> TestResult {
         "{response}"
     );
     assert!(!response.to_string().contains("STATEMENT_FILE"));
+    Ok(())
+}
+
+#[test]
+fn pdf_statements_import_from_a_file_or_as_base64() -> TestResult {
+    let books = Books::new()?;
+    let token = books.bookkeeper()?;
+    let mut agent = identity_client(&books.path, &books.passfile, Some(&token), false)?;
+    let page = "\
+Opening balance  100.00
+Closing balance  107.50
+Date         Description     Amount
+2026-01-02   Deposit          12.00
+2026-01-03   Coffee           -4.50
+";
+    let pdf = pdf::statement(&[page]);
+    fs::create_dir_all(&books.imports)?;
+    fs::write(books.imports.join("january.pdf"), &pdf)?;
+    let request = |reference: &str, source: &Value| {
+        let mut request = request(reference, source);
+        request["format"] = json!("pdf");
+        request["csv"] = json!({"date_format": "%Y-%m-%d"});
+        request
+    };
+
+    let imported = agent.success(
+        "ledger_setup_statement_import",
+        &request("january", &file("january.pdf")),
+    )?;
+    assert_eq!(imported["format"], "pdf");
+    assert_eq!(imported["created"].as_array().map(Vec::len), Some(2));
+    assert_eq!(imported["source_sha256"], hex::encode(Sha256::digest(&pdf)));
+    let encoded = content(&BASE64_STANDARD.encode(&pdf));
+    assert_eq!(
+        agent.success(
+            "ledger_setup_statement_import",
+            &request("january", &encoded)
+        )?,
+        imported
+    );
+
+    let short = pdf::statement(&[&page.replace("-4.50", "-4.5")]);
+    let mut wrong_format = request("wrong", &file("january.pdf"));
+    wrong_format["format"] = json!("csv");
+    for (input, expected) in [
+        (
+            request("short", &content(&BASE64_STANDARD.encode(&short))),
+            "add up to 112.00",
+        ),
+        (request("text", &content(JANUARY)), "encoded as Base64"),
+        (wrong_format, "set its format to pdf"),
+    ] {
+        let failure = payload(&agent.call("ledger_setup_statement_import", &input)?)?;
+        assert_eq!(failure["code"], "VALIDATION");
+        assert!(failure.to_string().contains(expected), "{failure}");
+    }
     Ok(())
 }
