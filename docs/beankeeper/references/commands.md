@@ -274,9 +274,9 @@ rejected. See the [HTTP client example](../../../README.md#streamable-http) and
 | `ledger_setup_statement_preview` | Freeze bounded statement content with a setup generation and request reference |
 | `ledger_setup_statement_commit` | Approve the exact batch with `company`, `batch_id`, and `preview_sha256` |
 | `ledger_setup_statement_receipt` | Read audited import provenance with `company` and `batch_id` |
-| `period_close`, `period_reopen`, `period_list` | `company`; close requires `through` (YYYY-MM-DD), reopen requires nonempty `reason`; close/reopen require `ledger/admin` under enforcement |
-| `reconcile_statement` | Match and lock a monthly statement using existing clearings. Provide `company`, `account`, `period_end` and `statement_ending_balance`. Returns an audited undo receipt. |
-| `reconcile_list` | List statement receipts and outstanding account months. Provide `company` and optionally filter by `account` or `currency`. |
+| `period_close`, `period_reopen`, `period_list` | `company`; close requires `through` (YYYY-MM-DD) and accepts `allow_future`, reopen requires nonempty `reason`; close/reopen require `ledger/admin` under enforcement |
+| `reconcile_statement` | Match and lock a statement that closes on any date using existing clearings. Provide `company`, `account`, `period_end` and `statement_ending_balance`, and optionally `period_start`. Returns an audited undo receipt. |
+| `reconcile_list` | List statement receipts and outstanding statement periods. Provide `company` and optionally filter by `account` or `currency`. |
 | `company_list`, `company_show` | List companies; show accepts `slug` |
 | `company_create` | `slug`, `name`, optional `description`. Uses the same audited insert as CLI creation and setup book creation |
 | `company_delete` | `slug`. This call confirms deletion, records the prior company in the audit log, and returns `{"deleted":"slug"}`. Returns `VALIDATION` for retained data. Requires `ledger/admin` under enforcement |
@@ -299,8 +299,13 @@ rejected. See the [HTTP client example](../../../README.md#streamable-http) and
 | `disbursement_list` | List payment instructions |
 | `document_show`, `document_print`, `document_list`, `document_allocations`, `document_aging`, `document_proposals` | Inspect issued terms, allocations, due-date aging and document proposals |
 | `contractor_tax_review` | Record or revise a reviewed contractor payment against posted evidence |
-| `contractor_tax_worksheet`, `contractor_tax_preview` | Run the redacted 2025 worksheet or preview legacy candidates |
+| `contractor_tax_profile` | Record a vendor classification with missing or masked W-9 status and no stored TIN |
+| `contractor_tax_worksheet`, `contractor_tax_preview` | Run the redacted worksheet for 2025 or 2026, or preview legacy candidates |
 | `contractor_tax_w9`, `contractor_tax_export` | Import checked identity details and export a protected local artifact using a signed tax-details grant |
+| `owner_basis_setup`, `owner_basis_year` | Record S corporation or partnership owners, opening tax figures and each year's tax facts |
+| `owner_basis_worksheet`, `owner_basis_show` | Compute shareholder or partner basis for 2025 or 2026, or read the recorded facts and receipts |
+| `passive_loss_setup`, `passive_loss_year` | Record rental properties and other passive activities, losses carried in and each year's facts |
+| `passive_loss_worksheet`, `passive_loss_show` | Limit rental and other passive losses with Form 8582 for 2025 or 2026, or read the recorded facts and receipts |
 | `document_draft`, `document_amend`, `document_issue`, `document_allocate`, `document_credit`, `document_revoke`, `document_approve`, `document_reject` | Draft, issue, settle and review invoices and bills |
 | `project_list`, `project_show`, `project_time`, `project_unbilled`, `project_report` | Read project history, budgets, profitability and unbilled work |
 | `project_create`, `project_archive`, `project_record`, `project_approve`, `project_split`, `project_budget`, `project_draft_invoice`, `project_cancel_invoice` | Set up projects, record and approve work, split journal entries, and prepare invoices |
@@ -324,6 +329,8 @@ rejected. See the [HTTP client example](../../../README.md#streamable-http) and
 | `txn_bulk_recategorize` | `company`, source `account`, `to_account`; selector filters `from`, `to`, `description`, `amount_gt`, `amount_lt`, `amount_eq`, `currency`, `reference`, `metadata`, `meta`, `tax_category`, `direction`; optional `dry_run`, `selection_token`, `date`, `to_tax_category`, `posting_description`, `posting_reference`, `on_conflict` |
 | `txn_bulk_associate` | `company`, `counterparty`; optional `account`, the same selector filters, `dry_run`, `selection_token` and `replace_existing` |
 | `txn_bulk_attribute` | `company`, revenue or expense `account`, `project`; the same selector filters; optional `dry_run`, `selection_token`, `date`, `billable`, `replace_existing` |
+| `loan_schedule` | `loan` as an object with `principal`, `rate` and `months` or `payment`, or with `lender_schedule_csv`; optional `limit` (default 60 payments) and `offset`. Reads no books |
+| `loan_pay` | `company`, the same `loan` object, `payment_number`, `liability`, `interest_account`, `paying_account`, `reference`; optional `date` (defaults to the due date of a lender's schedule) and `on_conflict`. Posts or proposes one payment |
 | `payroll_preview` | Preview aggregate payroll and return a reviewed import digest |
 | `payroll_import` | Post or propose the exact reviewed aggregate payroll journal |
 | `payroll_show` | Read the payroll liabilities and their reconciled withdrawals |
@@ -343,6 +350,10 @@ rejected. See the [HTTP client example](../../../README.md#streamable-http) and
 | `fixed_asset_preview` | Preview unposted depreciation charges through a date |
 | `fixed_asset_depreciate` | Post pending full-month depreciation charges |
 | `fixed_asset_dispose` | Dispose of an asset and record the gain or loss |
+| `fixed_asset_tax_set` | Record an asset's MACRS class, elections, business use and prior depreciation |
+| `fixed_asset_tax_show` | Show an asset's tax facts and yearly deductions |
+| `fixed_asset_tax_worksheet` | Calculate Form 4562 and Form 4797 amounts for a tax year |
+| `fixed_asset_tax_post` | Post a tax year's depreciation for assets kept on the tax basis |
 | `expense_claim_receipt_intake` | Stage a local receipt and optional supplied OCR findings |
 | `expense_claim_receipt_show` | Read receipt evidence and unconfirmed OCR findings |
 | `expense_claim_create` | Create a draft from confirmed facts and staged evidence |
@@ -504,6 +515,7 @@ family:
 | Payroll run | Import an export of kind `reversal` with `payroll_import` |
 | Vendor disbursement | Return evidence through `disbursement_reconcile` |
 | Fixed asset depreciation or disposal | None: check `fixed_asset_preview` and confirm the disposal first |
+| Tax depreciation | Correct the facts with `fixed_asset_tax_set`, then run `fixed_asset_tax_post` again |
 | Investment trade | None: confirm quantity, amount and date first, and inspect `investment_lots` before any further entry |
 
 Archiving a counterparty or a project has no reverse tool.
@@ -705,18 +717,18 @@ file or `-` for stdin in the CLI. Supply bounded content directly to MCP.
 ### Report kinds
 
 `report.kind` accepts `trial-balance`, `balance`,
-`income-statement`, `balance-sheet`, `tax-summary`, `schedule-c`, `1099`, `ledger`, `budget-variance`,
+`income-statement`, `balance-sheet`, `tax-summary`, `schedule-c`, `form-1065`, `1099`, `ledger`, `budget-variance`,
 `cash-flow`, `cash-forecast`, `aging`, `reconciliation`, or `trend`, including their period/comparison and
-metadata options. These are the 13 canonical CLI report kinds; `1099-nec` is an
-alias for `1099`. Trial balance, account balance, balance sheet, and
+metadata options. These are the 15 canonical CLI report kinds; `1099-nec` is an
+alias for `1099`, and `1065` for `form-1065`. `form-1065` takes only `year`. Trial balance, account balance, balance sheet, and
 reconciliation take `as_of` as an alias for `to` (CLI: `--as-of` for `--to`).
 Aging takes `as_of`. Use `from` and `to` for other date-range reports.
 
 ### Read-only tools
 
-Read-only mode removes `contractor_tax_review`, `contractor_tax_w9`, `contractor_tax_export`,
+Read-only mode removes `contractor_tax_review`, `contractor_tax_profile`, `contractor_tax_w9`, `contractor_tax_export`, `owner_basis_setup`, `owner_basis_year`, `passive_loss_setup`, `passive_loss_year`,
 `company_create`, `company_delete`, `tax_configure`, `bank_feed_connect`, `bank_feed_sync`, `bank_feed_disconnect`,
-`bank_feed_post`, `bank_feed_link`, `payroll_import`, `payroll_fund`,
+`bank_feed_post`, `bank_feed_link`, `loan_pay`, `payroll_import`, `payroll_fund`,
 `collection_create_link`, `collection_apply`, `collection_resolve_receipt`, `collection_report_evidence`, `collection_reconcile_payout`, `collection_reconcile_refund`,
 `document_draft`, `document_amend`, `document_issue`, `document_allocate`, `document_credit`, `document_revoke`, `document_approve`, `document_reject`,
 `project_create`, `project_archive`, `project_record`, `project_approve`, `project_split`, `project_budget`, `project_draft_invoice`, `project_cancel_invoice`,
@@ -732,7 +744,7 @@ Read-only mode removes `contractor_tax_review`, `contractor_tax_w9`, `contractor
 `ledger_setup_opening_preview`, `ledger_setup_opening_reserve`,
 `ledger_setup_statement_preview`, `ledger_setup_statement_commit`,
 `rule_create`, `rule_amend`, `rule_apply`, `rule_undo`, `rule_delete`, `bookkeeping_policy_set`,
-`inform_preference_set`, `reconcile_statement`, `audit_undo`, `restore`, `restore_undo`, `fixed_asset_register`, `fixed_asset_depreciate`, `fixed_asset_dispose`,
+`inform_preference_set`, `reconcile_statement`, `audit_undo`, `restore`, `restore_undo`, `fixed_asset_register`, `fixed_asset_depreciate`, `fixed_asset_dispose`, `fixed_asset_tax_set`, `fixed_asset_tax_post`,
 `expense_claim_receipt_intake`, `expense_claim_create`, `expense_claim_amend`, `expense_claim_submit`, `expense_claim_approve`, `expense_claim_reject`, `expense_claim_record_payment`, `expense_claim_void`,
 `inventory_register`, `inventory_move`, `inventory_match_document`,
 `disbursement_draft`, `disbursement_preview`, `disbursement_approve`, `disbursement_revoke`,
@@ -760,7 +772,6 @@ When `txn post` or `txn_post` omits currency, the posting uses
 | `bk account delete` | Permanent catalog deletion uses local confirmation. |
 | `bk txn attach` | The CLI reads an attachment from a local file. |
 | `bk schedule create`, `bk schedule cancel`, `bk schedule run` | Recurring template management and execution are deferred until the MCP scheduling contract is available. |
-| `bk loan pay` | The dedicated loan-terms input and payment calculation are deferred. Agents can already post a balanced payment through `txn_post`. |
 
 Results match the CLI JSON `data` payload. JSON text content is always included;
 `structuredContent` is also supplied when its shape is supported by the negotiated
@@ -774,7 +785,7 @@ for Claude Desktop and Codex examples without plaintext secrets.
 |---|---|
 | `bk export` | The CLI supports writing a full ledger export to a local file. |
 | `bk agent list`, `bk agent limit show`, `bk policy show` | Owner-managed credential and authorization settings use the local CLI. |
-| `bk schedule list`, `bk loan schedule` | These operations predate a corresponding MCP input contract. |
+| `bk schedule list` | This operation predates a corresponding MCP input contract. |
 
 ## Period close and locking
 
@@ -788,7 +799,9 @@ bk --company acme period reopen --reason "Correct a missing January receipt"
 Each company closes independently. A close locks **all transaction dates on or
 before** the inclusive cutoff, across currencies. An active close can only advance
 the cutoff. An equal or earlier date is a validation error. A close later than
-today in the local time zone returns `FUTURE_PERIOD_CUTOFF`. Reopen clears the
+today in the local time zone returns `FUTURE_PERIOD_CUTOFF` unless you pass
+`--allow-future` (`allow_future: true` in MCP). Closing ahead blocks new postings
+dated today, too, until the cutoff has passed or you reopen. Reopen clears the
 company's entire cutoff and requires a nonempty reason. Both operations require
 `ledger/admin` when capability enforcement is on; listing requires `ledger/read`.
 No token is needed with enforcement off unless the caller supplies one.
@@ -1642,17 +1655,21 @@ Find orphaned intercompany correlations. Does not require `--company` (scans all
 
 ```bash
 bk loan schedule --principal 200000 --rate 6 --months 360 --currency USD --json
+bk loan schedule --principal 41400 --rate 7 --payment 865
+bk loan schedule --lender-schedule truck-loan.csv
 ```
 
 | Flag | Meaning |
 |------|---------|
 | `--principal AMOUNT` | Required original principal, positive major currency units |
 | `--rate PERCENT` | Required nominal annual percentage, 0 through 100, up to four decimal places |
-| `--months N` | Required number of monthly payments, 1 through 1,200 |
+| `--months N` | Number of monthly payments, 1 through 1,200. Required without `--payment` |
+| `--payment AMOUNT` | Lender's fixed monthly payment, used instead of the calculated one |
+| `--lender-schedule FILE` | Lender's schedule as CSV, or `-` for stdin. Replaces the four flags above |
 | `--currency CODE` | Currency; defaults to `BEANKEEPER_CURRENCY`, then USD |
 
-No company or database is needed unless an agent token is supplied, which
-triggers normal database-backed token verification. Table mode shows the
+No company or database is needed. `loan schedule` does not open, create, or
+migrate a ledger file. Table mode shows the
 regular payment, total interest, total paid and every payment split. JSON uses
 the standard envelope with command `loan.schedule` and minor-unit integers plus
 decimal display companions. CSV columns are
@@ -1665,18 +1682,35 @@ regular payment is at least one minor unit and payments cap at the remaining
 principal plus interest, so very small loans can finish early. Zero-rate loans
 are supported. All CLI monetary values, including totals, must fit `i64`.
 
+With `--payment` and no `--months`, payments continue until the loan is repaid,
+and the last one is smaller. With both, the last payment of the term clears the
+whole remaining balance, so it can be a balloon. The payment must cover each
+month's interest. Lenders round interest in their own ways, so a calculated split
+can differ from the lender's by a cent or two. Use `--lender-schedule` when the
+books must match exactly.
+
+`--lender-schedule` uses the lender's figures exactly as printed. The CSV needs a
+header row with `date`, `payment`, `principal`, `interest` and `balance`, in any
+order; other columns are ignored. Dates are `YYYY-MM-DD` and amounts are plain
+major currency units, such as `865.00`. Payments can vary and the schedule can end
+before payoff. The command rejects a row whose principal and interest do not add
+up to the payment, whose balance does not follow from the row above, or whose date
+is earlier than the row above. The original principal is the first balance plus
+the first principal. Table output adds the due dates. The CSV output of
+`loan schedule` has minor units and no dates, so it is not a lender schedule.
+
 ### `bk loan pay`
 
-Accepts all schedule flags plus the required flags below, and requires a
+Accepts the schedule flags plus the required flags below, and requires a
 company through `--company` or `BEANKEEPER_COMPANY`.
 
 | Flag | Meaning |
 |------|---------|
-| `--payment-number N` | One-based payment number present in the calculated schedule |
+| `--payment-number N` | One-based payment number present in the schedule |
 | `--liability CODE` | Existing liability account, debited for principal |
 | `--interest-account CODE` | Existing expense account, debited for interest |
 | `--paying-account CODE` | Existing asset account, credited for the payment total |
-| `--date YYYY-MM-DD` | Transaction date |
+| `--date YYYY-MM-DD` | Transaction date. Optional with `--lender-schedule`, where it defaults to the due date |
 | `--reference KEY` | Nonempty unique reference for this loan and payment |
 | `--on-conflict error\|skip` | Duplicate reference behavior, default `error` |
 
@@ -1684,6 +1718,10 @@ company through `--company` or `BEANKEEPER_COMPANY`.
 bk --company acme loan pay --principal 200000 --rate 6 --months 360 \
   --payment-number 1 --liability 2000 --interest-account 5100 \
   --paying-account 1000 --date 2026-11-20 --reference mortgage-2026-11 --json
+
+bk --company acme loan pay --lender-schedule truck-loan.csv \
+  --payment-number 1 --liability 2100 --interest-account 5100 \
+  --paying-account 1000 --reference truck-2025-06 --json
 ```
 
 Posts through the existing transaction validation and atomic audited path;
@@ -1695,10 +1733,37 @@ the posted entries. Retry with the same reference; `skip` reports the existing
 transaction and does not promise its terms match the supplied calculation.
 
 No loan records or schema migrations are introduced. Both commands are
-stateless: original terms and payment number are explicit, payment order is
+stateless: the terms or lender schedule and the payment number are explicit, payment order is
 not enforced, and liability balances are not used to recalculate payments.
-Persistent loan tracking, extra payments, fees, daily interest and variable
-rates are outside scope. These commands do not add MCP tools.
+Persistent loan tracking and fees are outside scope. The calculator does not
+cover extra payments, daily interest or variable rates; a lender schedule can.
+
+With a propose-only agent credential, `loan pay` saves a proposal instead of
+posting, as `txn post` does. JSON returns the proposal with `status: "pending"`,
+table output prints its ID, and the CSV `status` is `proposed`.
+
+### Loans over MCP
+
+`loan_schedule` and `loan_pay` take the loan as one object. Send the lender's
+schedule as CSV text, at most 128 KiB, instead of a file path:
+
+```json
+{
+  "company": "acme",
+  "loan": {"lender_schedule_csv": "date,payment,principal,interest,balance\n2025-06-15,865.00,623.50,241.50,40776.50\n"},
+  "payment_number": 1,
+  "liability": "2100",
+  "interest_account": "5100",
+  "paying_account": "1000",
+  "reference": "truck-2025-06",
+  "on_conflict": "skip"
+}
+```
+
+`loan_schedule` takes `loan` with optional `limit` and `offset`, and returns 60
+payments by default. Its totals always cover the whole loan. Send
+`_meta.pagination.next_offset` as `offset` for the next page. Other results
+match the CLI JSON `data`.
 
 ## Budgets
 
@@ -1905,22 +1970,50 @@ CSV has a `section` column and includes unmatched rows. JSON/CSV use integer
 minor units; JSON adds decimal display strings. No deduction limits are applied.
 See [the supported line table and full contract](../../tax-exports.md).
 
+### `bk report form-1065`
+
+```sh
+bk --company acme report form-1065 --year 2025 --json
+bk --company acme --format csv report form-1065 --year 2025
+```
+
+Alias: `1065`. `--year` is 2025 or 2026 and required. Global `--format` and
+`--json` choose the output. Needs an `owner-basis setup` for a partnership, with
+a `line` on each ordinary account and each partner's `role` and
+`guaranteed_payments`. JSON `data` includes `complete`, `unresolved`, `notices`,
+`page_1`, `page_1_sources`, `schedule_k`, `self_employment`, `schedule_m1`,
+`schedule_m2` and `partners`. Rely on the figures only when `complete` is true.
+See [Form 1065 and Schedule K-1](../../form-1065.md).
+
 ### `bk report 1099`
 
 ```sh
-bk --company llc report 1099 --to 2026-12-31 --threshold 600 --json
+bk --company llc report 1099 --to 2026-12-31 --json
 bk --company llc report 1099 --to 2026-12-31 --threshold 0 --format csv
 ```
 
 Alias: `1099-nec`. Options: `--from`, `--to`, `--currency`, `--threshold`,
 `--output-format table|json|csv`. Dates/currency match `tax-summary`. Threshold
-is a nonnegative major-unit decimal, default `600`; equality qualifies.
-Only totals at or above the threshold appear; `0` lists every payee.
-Annotate transactions with nonempty string `payee` and optional string `tin`,
-`payee_address`. Grouping uses exact payee strings; conflicting nonempty details
-fail validation. Each transaction contributes its full debit total, counted
-once even with split debit legs. JSON includes `threshold` and `vendors` with
-payee/details, payment count, total, and `meets_threshold`. CSV carries all vendor
+is a nonnegative major-unit decimal. When omitted it defaults to `600` through
+2025 and `2000` from 2026; equality qualifies. Only totals at or above the
+threshold appear; `0` lists every payee. Annotate transactions with nonempty
+string `payee` and optional string `tin`, `payee_address`, and `vendor_id`.
+Grouping prefers `vendor_id`, then a linked counterparty, then a
+whitespace-normalized payee. Conflicting nonempty details fail validation.
+Customer receipts and credit-card or processor-settled lines are excluded. So are
+payments to your own card or loan account when it has a bank feed, a reconciled
+statement or statement clearings, `transfer` links, and payments reviewed in
+`contractor-tax` as `outside_box_one`, such as a refundable deposit. A payment
+counts when the books do not show that it is not a vendor's.
+JSON `left_out` lists every payment not counted, including vendors under the
+threshold, with `payee`, `reason`, `payment_count`, `total`, `recorded_payees`
+and `transaction_ids`. `left_out_totals` has one row per `reason` with
+`payment_count` and `total`; the table and CSV standard error show the same totals.
+Over MCP, `left_out` omits `charged_to_liability`, `money_received` and
+`no_payment` rows, where no money left an account, unless `detail` is true.
+Each included transaction contributes its full debit total, counted once even
+with split debit legs. JSON includes `threshold` and `vendors` with
+payee/details, payment count, total, `recorded_payees`, and `meets_threshold`. CSV carries all vendor
 fields, currency, period, and threshold. Monetary fields use minor units, with
 JSON decimal displays. Trace using `txn list --filter-metadata 'payee=Name'`.
 MCP `report` kinds `schedule-c` and `1099` return the same JSON payloads; vendor
@@ -2678,8 +2771,8 @@ required grant produces `FORBIDDEN` (exit 7), naming that grant without secrets.
 New-ledger `init` rejects supplied tokens. To overwrite an enforced ledger,
 first disable enforcement with an admin token; `init --force` checks the actual
 `--path`/`--db` destination with the existing passphrase. Unreadable ledgers are
-not overwritten. `loan schedule` without an existing database remains a
-standalone calculation; otherwise it follows the read policy.
+not overwritten. `loan schedule` is a standalone calculation and does not open
+a ledger.
 
 Stdio MCP filters tools by token grants at startup; HTTP filters discovery by
 the current request's token and policy. Both recheck policy and grants on every call. `--read-only` removes all writes even with broader grants. Restart stdio MCP to refresh discovery after a policy change.
@@ -2819,6 +2912,29 @@ statement reconciliation state intact. The show command lists allocations
 and outstanding balances per liability entry. Payroll calculation, payment
 execution and payroll forms remain with the provider.
 
+### Several runs in one file
+
+Replace the top-level `run` object with a `runs` array to review and import many
+runs with one digest. Each item is `{"run": {...}}` or `{"gusto": {...}}` in the
+single-run format, and all items share `accounts`:
+
+```json
+{
+  "runs": [
+    {"run": {"key": {"provider": "provider-adapter", "organization": "employer-key", "run": "2026-01a"}, "...": "..."}},
+    {"run": {"key": {"provider": "provider-adapter", "organization": "employer-key", "run": "2026-01b"}, "...": "..."}}
+  ],
+  "accounts": [{"component": "gross_wages", "code": "5000"}]
+}
+```
+
+Preview returns one `digest`, the `run_count`, `totals` per account and side to
+compare with the provider's report, and the journal of each run. Import posts or
+proposes every run or none, and returns the payroll ID of each. Runs already
+imported with the same content are returned with `existing: true`, so a file
+can grow through the year. Run keys must be distinct, all runs must use one
+currency, and the file limit is 64 KiB.
+
 ### Gusto aggregate totals
 
 For simple US wage runs, the same commands accept a local Gusto totals export.
@@ -2837,6 +2953,54 @@ a `totals` object with these decimal-string fields from the
 Supply aggregate totals only. The adapter does not need employee records or
 provider credentials. It recognizes gross wages and employer tax expense
 against net pay and combined employee and employer taxes payable.
+
+### Gusto annual summary
+
+An annual summary has no per-run amounts, so the export must say how the totals
+divide. Replace `run` with `gusto_summary`:
+
+```json
+{
+  "gusto_summary": {
+    "organization": "employer-key",
+    "year": 2025,
+    "revision": 1,
+    "totals": {
+      "gross_pay": "200.00",
+      "net_pay": "140.00",
+      "employee_taxes": "40.00",
+      "employer_taxes": "15.00",
+      "employee_benefits_deductions": "20.00"
+    },
+    "split": {
+      "equal": [
+        {"run_id": "2025-01a", "period": {"start": "2025-01-01", "end": "2025-01-15"}, "check_date": "2025-01-15"},
+        {"run_id": "2025-01b", "period": {"start": "2025-01-16", "end": "2025-01-31"}, "check_date": "2025-01-31"}
+      ]
+    }
+  },
+  "accounts": [
+    {"component": "gross_wages", "code": "5000"},
+    {"component": "employer_taxes", "code": "5200"},
+    {"component": "net_pay", "code": "2000"},
+    {"component": "tax_withholdings", "code": "2100"},
+    {"component": "benefit_withholdings", "code": "2200"}
+  ]
+}
+```
+
+- `split.equal` states that every run was identical. Each total must divide
+  exactly by the number of runs. A remainder is refused rather than assigned to
+  a run. Journal memos say `1/24 of 2025 annual total`, so these amounts stay
+  distinguishable from figures Gusto reported for a run.
+- `split.listed` takes the same fields plus `totals` for each run. The listed
+  runs must add up to every annual total.
+
+Gross pay must equal net pay, employee taxes and employee benefit deductions
+combined, and every check date must fall in `year`. Employee benefit deductions
+go to `benefit_withholdings`. Preview and import then work as for a batch. Use
+Gusto's own run IDs where you have them: importing the finalized run later under
+the same ID is then refused instead of posting its wages twice.
 
 ## Invoices and bills
 

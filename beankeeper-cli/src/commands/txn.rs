@@ -505,7 +505,7 @@ fn execute_linked_proposal(
     })
 }
 
-fn execute_posting(
+pub(super) fn execute_posting(
     db: &Db,
     company: &CompanySlug,
     request: &PostingRequest,
@@ -539,25 +539,6 @@ fn execute_proposal_posting(
     with_post_params(company, request, actor, |params| {
         Granted::<Propose>::with_db(db, actor, |grant| {
             proposals::create_from_command(grant, params, request.0.status)
-        })
-    })
-}
-
-pub(super) fn execute_direct_posting(
-    db: &Db,
-    company: &CompanySlug,
-    request: &PostingRequest,
-    actor: &db::Actor,
-) -> Result<transactions::PostResult, CliError> {
-    db::get_company(db.read(), company)?;
-    with_post_params(company, request, actor, |params| {
-        Granted::<Post>::with_db(db, actor, |grant| {
-            transactions::post_from_source_with_status(
-                grant,
-                params,
-                transactions::PostingSource::Command,
-                request.0.status,
-            )
         })
     })
 }
@@ -732,10 +713,6 @@ pub(super) fn run_reconcile_all(cli: &Cli, _scope: AllCompanies) -> Result<(), C
     LedgerRequest::Transaction(TxnRequest::Reconcile)
         .execute(&db, &cli.principal())?
         .render(cli, None)
-}
-
-fn orphaned_correlations(count: usize) -> CliError {
-    CliError::Validation(format!("{count} orphaned correlation(s) found"))
 }
 
 #[cfg(test)]

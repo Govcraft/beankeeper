@@ -569,7 +569,7 @@ fn oversized_runs_require_override_and_previews_show_the_count() -> TestResult {
         ])
         .output()?;
     assert_eq!(blocked.status.code(), Some(3));
-    assert_eq!(blocked.stdout, [] as [u8; 0]);
+    assert_eq!(blocked.stdout, blocked.stderr);
     let error: Value = serde_json::from_slice(&blocked.stderr)?;
     assert_eq!(error["ok"], false);
     assert_eq!(error["error"]["code"], "VALIDATION");

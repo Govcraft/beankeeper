@@ -1,4 +1,4 @@
-//! Exact clearing and monthly statement evidence for approval-mode agents.
+//! Exact clearing and account statement evidence for approval-mode agents.
 
 use serde::{Deserialize, Serialize};
 
@@ -38,7 +38,7 @@ impl ReconciliationChange {
     pub(super) const fn title(&self) -> &'static str {
         match self {
             Self::ClearEntries { .. } => "Change statement clearings",
-            Self::CompleteStatement { .. } => "Complete a monthly statement",
+            Self::CompleteStatement { .. } => "Complete an account statement",
         }
     }
 

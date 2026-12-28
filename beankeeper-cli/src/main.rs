@@ -12,6 +12,37 @@ use beankeeper_cli::{commands, error::CliError, operation::Operation, output::js
 use beankeeper_cli::{db::BlankActorLabel, request::CalendarDateError};
 
 fn main() -> ExitCode {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if !is_broken_pipe_panic_info(info) {
+            default_hook(info);
+        }
+    }));
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+        Ok(code) => code,
+        Err(payload) if is_broken_pipe_panic(payload.as_ref()) => ExitCode::SUCCESS,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
+fn is_broken_pipe_panic_info(info: &std::panic::PanicHookInfo<'_>) -> bool {
+    is_broken_pipe_message(&info.to_string())
+}
+
+fn is_broken_pipe_panic(payload: &(dyn std::any::Any + Send)) -> bool {
+    let message = payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or("");
+    is_broken_pipe_message(message)
+}
+
+fn is_broken_pipe_message(message: &str) -> bool {
+    message.contains("Broken pipe") || message.contains("broken pipe")
+}
+
+fn run() -> ExitCode {
     let args: Vec<_> = std::env::args_os().collect();
     let cli = match Cli::try_parse_from(&args) {
         Ok(cli) => cli,

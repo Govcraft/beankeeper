@@ -270,3 +270,39 @@ fn bills_apply_debit_settlements_and_closed_periods_block_issue() -> TestResult 
     books.data(&["verify"])?;
     Ok(())
 }
+
+#[test]
+fn a_document_control_account_keeps_its_statement_reminders() -> TestResult {
+    let books = Books::new()?;
+    books.data(&[
+        "account",
+        "create",
+        "2010",
+        "Business Visa",
+        "--type",
+        "liability",
+    ])?;
+    books.post("2026-01-05", "5000:20", "2010:20")?;
+    for (kind, control, offset) in [("invoice", "1000", "4000"), ("bill", "2010", "5000")] {
+        let terms = json!({
+            "kind":kind, "number":kind, "counterparty_id":books.party, "control_account":control,
+            "lines":[{"description":"Service", "quantity":"1", "unit_price_minor":1_000, "account":offset}],
+        })
+        .to_string();
+        let drafted = books.data(&["document", "draft", "--terms", &terms])?;
+        let id = drafted["record"]["id"]
+            .as_str()
+            .ok_or("missing document ID")?;
+        books.issue(id, "2026-01-10")?;
+    }
+    let list = books.data(&["reconcile", "list"])?;
+    let pending: Vec<_> = list["unreconciled_months"]
+        .as_array()
+        .ok_or("missing periods")?
+        .iter()
+        .map(|month| month["account"].as_str())
+        .collect();
+    assert_eq!(pending, [Some("1000"), Some("2010")]);
+    assert_eq!(list["accounts_without_statements"], json!([]));
+    Ok(())
+}

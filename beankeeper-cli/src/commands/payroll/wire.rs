@@ -21,7 +21,7 @@ use super::{Export, PayrollAction, PayrollRequest};
 #[serde(deny_unknown_fields)]
 pub(crate) struct PayrollPreview {
     company: Text<CompanySlug>,
-    /// Aggregate payroll run as a JSON string of at most 64 KiB, with no employee-level data.
+    /// One or more aggregate payroll runs as a JSON string of at most 64 KiB, with no employee-level data.
     /// Shape: `{"run": {"key": {"provider", "organization", "run"}, "revision": 1, "kind":
     /// "regular" | "off_cycle" | "reversal", "period": {"start", "end"}, "pay_date",
     /// "currency", "total_minor", "components": [{"component", "amount_minor"}], "reverses":
@@ -33,6 +33,14 @@ pub(crate) struct PayrollPreview {
     /// processed regular or off-cycle Gusto run may be sent as `gusto`: `processed`, `organization`,
     /// `run_id`, `revision`, `period`, `check_date`, `kind` and `totals` with decimal USD strings,
     /// where every total except gross pay, net pay and employee and employer taxes must be zero.
+    /// For several runs under one digest, send `runs` instead: an array of `{"run": ...}` or
+    /// `{"gusto": ...}` items with distinct keys and one currency. For a Gusto annual summary, send
+    /// `gusto_summary`: `{"organization", "year", "revision", "totals", "split"}`, where `totals`
+    /// holds decimal USD strings `gross_pay`, `net_pay`, `employee_taxes`, `employer_taxes` and
+    /// `employee_benefits_deductions`. `split` is `{"equal": [{"run_id", "period", "check_date"}]}`,
+    /// which is refused unless every total divides exactly, or `{"listed": [...]}` with the same
+    /// fields plus each run's own `totals`, which must add up to the annual ones. Ask the user
+    /// which split is true; the summary itself does not say.
     #[schemars(length(max = 65536))]
     export_json: String,
 }

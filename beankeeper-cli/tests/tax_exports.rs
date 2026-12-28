@@ -316,7 +316,17 @@ fn schedule_c_matches_tax_summary_and_preserves_unmatched_activity_in_all_format
 fn vendor_threshold_counts_split_payments_once_and_retains_details() -> TestResult {
     let books = Books::seeded()?;
     for kind in ["1099", "1099-nec"] {
-        let report = books.report(kind, YEAR)?;
+        let defaulted = books.report(kind, YEAR)?;
+        assert_eq!(defaulted["data"]["threshold"], 200_000);
+        assert_eq!(defaulted["data"]["threshold_display"], "2000.00");
+        assert_eq!(
+            rows(&defaulted["data"], "vendors")?.as_slice(),
+            [] as [Value; 0]
+        );
+        let report = books.report(
+            kind,
+            &[YEAR[0], YEAR[1], YEAR[2], YEAR[3], "--threshold", "600"],
+        )?;
         assert_eq!(report["meta"]["command"], "report.1099");
         let data = &report["data"];
         assert_eq!(data["threshold"], 60_000);
@@ -366,7 +376,16 @@ fn vendor_threshold_counts_split_payments_once_and_retains_details() -> TestResu
     assert_eq!(records[1]["payee"], "Other, Vendor");
     let table = ok(
         &books.path,
-        &["--company", "llc", "report", "1099", "--to", "2026-12-31"],
+        &[
+            "--company",
+            "llc",
+            "report",
+            "1099",
+            "--to",
+            "2026-12-31",
+            "--threshold",
+            "600",
+        ],
     )?;
     assert!(table.contains("700.00") && table.contains("Jordan Key") && table.contains("600.00"));
     let filtered = ok(
@@ -481,8 +500,20 @@ fn report_dates_and_currency_follow_tax_summary_defaults() -> TestResult {
         &["--currency", "JPY", "--meta", "payee=JPY Vendor"],
     )?;
     let jpy = books.report("1099", &["--currency", "JPY", "--to", "2026-12-31"])?;
-    assert_eq!(jpy["data"]["threshold"], 600);
-    assert_eq!(jpy["data"]["vendors"][0]["total_display"], "600");
+    assert_eq!(jpy["data"]["threshold"], 2000);
+    assert_eq!(jpy["data"]["vendors"].as_array().map(Vec::len), Some(0));
+    let jpy_listed = books.report(
+        "1099",
+        &[
+            "--currency",
+            "JPY",
+            "--to",
+            "2026-12-31",
+            "--threshold",
+            "600",
+        ],
+    )?;
+    assert_eq!(jpy_listed["data"]["vendors"][0]["total_display"], "600");
     for threshold in ["-1", "0.001", "no", "99999999999999999999999"] {
         let out = bk(
             &books.path,
@@ -511,7 +542,14 @@ fn empty_books_and_payee_metadata_edge_cases() -> TestResult {
     }
     assert_eq!(empty["data"]["currency"], "USD");
     assert_eq!(
-        rows(&books.report("1099", YEAR)?["data"], "vendors")?.as_slice(),
+        rows(
+            &books.report(
+                "1099",
+                &[YEAR[0], YEAR[1], YEAR[2], YEAR[3], "--threshold", "0"]
+            )?["data"],
+            "vendors"
+        )?
+        .as_slice(),
         [] as [Value; 0]
     );
     for metadata in [
@@ -523,7 +561,14 @@ fn empty_books_and_payee_metadata_edge_cases() -> TestResult {
         books.post("2026-01-01", "5000:700", "1000:700", &["-m", metadata])?;
     }
     assert_eq!(
-        rows(&books.report("1099", YEAR)?["data"], "vendors")?.as_slice(),
+        rows(
+            &books.report(
+                "1099",
+                &[YEAR[0], YEAR[1], YEAR[2], YEAR[3], "--threshold", "0"]
+            )?["data"],
+            "vendors"
+        )?
+        .as_slice(),
         [] as [Value; 0]
     );
     books.post(
@@ -532,7 +577,13 @@ fn empty_books_and_payee_metadata_edge_cases() -> TestResult {
         "1000:700",
         &["--meta", "payee=Vendor", "--meta", "tin="],
     )?;
-    assert!(books.report("1099", YEAR)?["data"]["vendors"][0]["tin"].is_null());
+    assert!(
+        books.report(
+            "1099",
+            &[YEAR[0], YEAR[1], YEAR[2], YEAR[3], "--threshold", "0"]
+        )?["data"]["vendors"][0]["tin"]
+            .is_null()
+    );
     Ok(())
 }
 
@@ -575,7 +626,7 @@ fn conflicting_or_nonstring_vendor_details_fail_without_disclosing_tins() -> Tes
             ],
         )?;
         assert_eq!(out.status.code(), Some(3));
-        assert_eq!(out.stdout, [] as [u8; 0]);
+        assert_eq!(out.stdout, out.stderr);
         let error: Value = serde_json::from_slice(&out.stderr)?;
         let message = error["error"]["message"].as_str().ok_or("message")?;
         assert!(message.contains(&format!("conflicting {key}")));
@@ -627,7 +678,7 @@ fn aggregate_overflow_fails_both_reports_without_partial_output() -> TestResult 
             ],
         )?;
         assert_eq!(out.status.code(), Some(3));
-        assert_eq!(out.stdout, [] as [u8; 0]);
+        assert_eq!(out.stdout, out.stderr);
         let error: Value = serde_json::from_slice(&out.stderr)?;
         assert_eq!(error["error"]["code"], "VALIDATION");
         assert!(
@@ -686,7 +737,10 @@ fn another_company_with_same_account_codes_never_affects_exports() -> TestResult
         100_000
     );
     assert_eq!(
-        books.report("1099", YEAR)?["data"]["vendors"][0]["total"],
+        books.report(
+            "1099",
+            &[YEAR[0], YEAR[1], YEAR[2], YEAR[3], "--threshold", "600"]
+        )?["data"]["vendors"][0]["total"],
         70_000
     );
     Ok(())

@@ -68,6 +68,38 @@ pub fn should_use_color(no_color_flag: bool) -> bool {
     std::io::stdout().is_terminal()
 }
 
+/// Whether stdout and stderr write to the same file, pipe or terminal.
+///
+/// Returns `false` when either stream cannot be inspected.
+#[cfg(unix)]
+pub(crate) fn stdout_shares_stderr() -> bool {
+    use std::os::{
+        fd::{AsFd, BorrowedFd},
+        unix::fs::MetadataExt,
+    };
+
+    fn identity(stream: BorrowedFd<'_>) -> std::io::Result<(u64, u64)> {
+        let metadata = std::fs::File::from(stream.try_clone_to_owned()?).metadata()?;
+        Ok((metadata.dev(), metadata.ino()))
+    }
+
+    matches!(
+        (
+            identity(std::io::stdout().as_fd()),
+            identity(std::io::stderr().as_fd()),
+        ),
+        (Ok(stdout), Ok(stderr)) if stdout == stderr
+    )
+}
+
+/// Whether stdout and stderr write to the same terminal.
+///
+/// Other shared destinations cannot be identified on this platform.
+#[cfg(not(unix))]
+pub(crate) fn stdout_shares_stderr() -> bool {
+    std::io::stdout().is_terminal() && std::io::stderr().is_terminal()
+}
+
 /// A navigation target for Desktop hosts that expose the transaction register.
 #[derive(Debug, Clone, serde::Serialize)]
 pub(crate) struct DesktopRegister {

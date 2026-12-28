@@ -182,7 +182,7 @@ fn reconcile_still_reports_orphans_alongside_plain_text() -> Result<(), Box<dyn 
     )?;
     drop(conn);
 
-    let (success, stdout, _) = run_bk(&db, &["--json", "txn", "reconcile"]);
+    let (success, stdout, stderr) = run_bk(&db, &["--json", "txn", "reconcile"]);
     assert!(!success, "orphans make reconcile exit non-zero");
     let v = parse(&stdout);
     let data = v["data"]
@@ -191,6 +191,9 @@ fn reconcile_still_reports_orphans_alongside_plain_text() -> Result<(), Box<dyn 
     assert_eq!(data.len(), 1, "{v}");
     assert_eq!(data[0]["transaction_id"], Value::from(orphan));
     assert_eq!(data[0]["partner_id"], Value::from(999));
+    let error = parse(&stderr);
+    assert_eq!(error["error"]["code"], "VALIDATION");
+    assert_eq!(error["error"]["message"], "1 orphaned correlation(s) found");
     Ok(())
 }
 

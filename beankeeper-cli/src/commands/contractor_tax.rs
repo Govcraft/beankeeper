@@ -20,7 +20,7 @@ use crate::{
         companies::{Company, CompanySlug},
         contractor_tax::{
             self, ContractorTaxError, ContractorWorksheet, LegacyCandidate, PaymentReview,
-            ReviewReceipt, TaxClassification, TaxProfile, TaxYear,
+            ReviewReceipt, TaxClassification, TaxProfile, TaxYear, W9Status,
         },
         counterparties::CounterpartyId,
         ids::ReceiptId,
@@ -40,6 +40,15 @@ pub enum ContractorTaxCommand {
         payment: Box<PaymentReview>,
         #[arg(long)]
         expected_receipt: Option<ReceiptId>,
+    },
+    /// Record a classification without storing a full taxpayer ID.
+    Profile {
+        party: CounterpartyId,
+        #[arg(long, value_enum)]
+        classification: TaxClassification,
+        /// missing when no W-9 is on file, or masked when one is on file but its full taxpayer ID is not available.
+        #[arg(long, value_enum, default_value = "missing")]
+        w9_status: W9Status,
     },
     /// Explain classified and unresolved payments for the specified year.
     Worksheet {
@@ -72,6 +81,7 @@ impl ContractorTaxCommand {
     pub(crate) const fn operation(&self) -> Operation {
         match self {
             Self::Review { .. } => Operation::ContractorTaxReview,
+            Self::Profile { .. } => Operation::ContractorTaxProfile,
             Self::Worksheet { .. } => Operation::ContractorTaxWorksheet,
             Self::Preview { .. } => Operation::ContractorTaxPreview,
             Self::W9 { .. } => Operation::ContractorTaxW9,
@@ -176,6 +186,11 @@ fn host_private(_: &std::fs::Metadata) -> bool {
 /// Redacted operations supported in both CLI and MCP.
 pub(crate) enum ContractorTaxAction {
     Review(Box<PaymentReview>, Option<ReceiptId>),
+    Profile {
+        party: CounterpartyId,
+        classification: TaxClassification,
+        w9_status: W9Status,
+    },
     Worksheet(TaxYear),
     Preview(TaxYear),
     W9Artifact {
@@ -203,6 +218,7 @@ impl ContractorTaxRequest {
     pub(crate) const fn operation(&self) -> Operation {
         match self.action {
             ContractorTaxAction::Review(..) => Operation::ContractorTaxReview,
+            ContractorTaxAction::Profile { .. } => Operation::ContractorTaxProfile,
             ContractorTaxAction::Worksheet(_) => Operation::ContractorTaxWorksheet,
             ContractorTaxAction::Preview(_) => Operation::ContractorTaxPreview,
             ContractorTaxAction::W9Artifact { .. } => Operation::ContractorTaxW9,
@@ -219,6 +235,18 @@ impl ContractorTaxRequest {
             ContractorTaxAction::Review(payment, expected) => Response::Review(Box::new(
                 audit::review_payment(db, actor, &self.company, *payment, expected)?,
             )),
+            ContractorTaxAction::Profile {
+                party,
+                classification,
+                w9_status,
+            } => Response::Profile(Box::new(audit::record_profile(
+                db,
+                actor,
+                &self.company,
+                party,
+                classification,
+                w9_status,
+            )?)),
             ContractorTaxAction::Worksheet(year) => {
                 let company = Company::bind(db.read(), self.company)?;
                 Response::Worksheet(Box::new(contractor_tax::worksheet(&company, year)?))
@@ -317,6 +345,15 @@ pub(crate) fn ledger_request(
             payment,
             expected_receipt,
         } => ContractorTaxAction::Review(payment.clone(), *expected_receipt),
+        ContractorTaxCommand::Profile {
+            party,
+            classification,
+            w9_status,
+        } => ContractorTaxAction::Profile {
+            party: party.clone(),
+            classification: *classification,
+            w9_status: *w9_status,
+        },
         ContractorTaxCommand::Worksheet { year } => ContractorTaxAction::Worksheet(*year),
         ContractorTaxCommand::Preview { year } => ContractorTaxAction::Preview(*year),
         ContractorTaxCommand::W9 { .. } | ContractorTaxCommand::Export { .. } => return Ok(None),

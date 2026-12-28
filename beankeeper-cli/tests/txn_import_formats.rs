@@ -129,7 +129,7 @@ fn validation_error(output: &Output, expected: &str) -> TestResult {
             .is_some_and(|message| message.contains(expected)),
         "{value}"
     );
-    assert_eq!(output.stdout, b"");
+    assert_eq!(output.stdout, output.stderr);
     Ok(())
 }
 
@@ -614,6 +614,20 @@ fn stdin_explicit_formats_and_legacy_alias_work() -> TestResult {
         .args(["txn", "import", "--file", "-"])
         .assert()
         .code(2);
+    Ok(())
+}
+
+#[test]
+fn an_unknown_file_type_names_the_input_format_flag() -> TestResult {
+    let ledger = Ledger::new()?;
+    let output = ledger.import("statement.txt", "", BANK_FLAGS)?;
+    assert_eq!(output.status.code(), Some(2));
+    let message = String::from_utf8(output.stderr)?;
+    assert!(
+        message.contains("specify --input-format explicitly"),
+        "{message}"
+    );
+    assert_eq!(ledger.count("transactions")?, 0);
     Ok(())
 }
 

@@ -58,6 +58,7 @@ pub(crate) use crate::commands::collection::wire::{
     CollectionCheckout, CollectionDelivery, CollectionEvidence, CollectionPayout,
     CollectionReceiptResolution, CollectionRefund, CollectionShow,
 };
+pub(crate) use crate::commands::loan::wire::{LoanPay, LoanSchedule};
 pub(crate) use crate::commands::payroll::wire::{
     PayrollFund, PayrollImport, PayrollPreview, PayrollShow,
 };
@@ -69,6 +70,9 @@ pub(crate) use crate::commands::expense_claim::wire::{
     ExpenseAmendInput, ExpenseCreateInput, ExpenseIntakeInput, ExpensePaymentInput,
     ExpenseReceiptInput, ExpenseRejectInput, ExpenseRevisionInput, ExpenseShowInput,
     ExpenseVoidInput,
+};
+pub(crate) use crate::commands::fixed_asset::tax::{
+    FixedAssetTaxPost, FixedAssetTaxSet, FixedAssetTaxShow, FixedAssetTaxWorksheet,
 };
 pub(crate) use crate::commands::fixed_asset::wire::{
     FixedAssetAt, FixedAssetDispose, FixedAssetList, FixedAssetRegister,
@@ -86,14 +90,14 @@ fn deserialize_currency<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Cu
     Text::<Currency>::deserialize(deserializer).map(Text::into_inner)
 }
 
-fn deserialize_optional_currency<'de, D: Deserializer<'de>>(
+pub(crate) fn deserialize_optional_currency<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Currency>, D::Error> {
     Option::<Text<Currency>>::deserialize(deserializer).map(|value| value.map(Text::into_inner))
 }
 
 /// Decode JSON text only at fields whose wire shape is an object or array.
-fn deserialize_structured<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+pub(crate) fn deserialize_structured<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: Deserializer<'de>,
     T: de::DeserializeOwned,
@@ -1404,6 +1408,9 @@ pub(crate) enum ReportOptions {
     BalanceSheet(BalanceSheetInput),
     /// Summarise Schedule C tags, including unmapped and untagged activity.
     ScheduleC(TaxPeriodInput),
+    /// Prepare Form 1065 page 1, Schedules K, M-1 and M-2, and each partner's Schedule K-1; it is not a filed form.
+    #[serde(rename = "form-1065", alias = "1065")]
+    Form1065(Form1065Input),
     /// Summarise vendor payments from payee metadata against a threshold; it is not a filed form.
     #[serde(rename = "1099", alias = "1099-nec")]
     Vendor1099(Vendor1099Input),
@@ -1587,6 +1594,12 @@ pub(crate) struct TaxPeriodInput {
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct Form1065Input {
+    pub year: crate::db::tax_facts::FactYear,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Vendor1099Input {
     /// First payment date included, as YYYY-MM-DD. Omit for no start date.
     pub from: Option<Date>,
@@ -1596,8 +1609,11 @@ pub(crate) struct Vendor1099Input {
     #[serde(default, deserialize_with = "deserialize_optional_currency")]
     #[schemars(with = "Option<Text<Currency>>")]
     pub currency: Option<Currency>,
-    /// Reporting threshold as a nonnegative decimal in major units. Defaults to 600.
+    /// Reporting threshold as a nonnegative decimal in major units. Defaults to 600 through 2025 and 2000 from 2026.
     pub threshold: Option<Amount>,
+    /// Set true to also list the `left_out` payments where no money left an account: card purchases, unpaid bills, money received and journals. Defaults to false; `left_out_totals` always counts them.
+    #[serde(default)]
+    pub detail: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -2029,6 +2045,9 @@ pub(crate) struct PeriodClose {
     pub company: Company,
     /// Last closed date as YYYY-MM-DD, inclusive. New postings dated on or before it are rejected.
     pub through: Text<crate::db::periods::PeriodDate>,
+    /// Set true to accept a `through` date after today, only when the owner asks to close ahead. Postings dated today stay blocked until that date has passed. Defaults to false.
+    #[serde(default)]
+    pub allow_future: bool,
 }
 
 /// Explicitly unlock previously closed company dates.
@@ -2239,15 +2258,17 @@ mod company_scope_tests {
     }
 }
 
-/// Match existing clearings to one calendar-month statement.
+/// Match existing clearings to one account statement.
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReconcileStatement {
     company: Company,
     /// Code of the account the statement belongs to, as listed by `account_list`.
     account: Account,
-    /// Last calendar day of the statement month, as YYYY-MM-DD, such as 2026-01-31.
-    period_end: Text<crate::db::statement::StatementMonth>,
+    /// Closing date printed on the statement, as YYYY-MM-DD, such as 2026-01-31 or 2026-02-18.
+    period_end: Text<crate::db::periods::PeriodDate>,
+    /// First day the statement covers, as YYYY-MM-DD. Defaults to the first of the month when this statement and the previous one both close at a month-end, otherwise to the day after the previous statement. An account's first statement defaults to one monthly cycle.
+    period_start: Option<Text<crate::db::periods::PeriodDate>>,
     /// Ending balance printed on the statement, as a decimal in major units.
     statement_ending_balance: Amount,
     /// ISO 4217 currency of the statement. Defaults to `BEANKEEPER_CURRENCY` or USD.
@@ -2275,7 +2296,8 @@ impl TryFrom<ReconcileStatement> for crate::commands::reconcile::ReconcileReques
             input.company.into_inner(),
             StatementInput {
                 account: input.account.into_inner(),
-                month: input.period_end.into_inner(),
+                end: input.period_end.into_inner(),
+                start: input.period_start.map(Text::into_inner),
                 ending: input.statement_ending_balance.into_inner(),
                 currency: crate::request::CurrencySetting::from(input.currency).try_into()?,
                 statement_ref: input.statement_ref.map(Text::into_inner),
@@ -2292,7 +2314,7 @@ impl TryFrom<ReconcileStatement> for crate::commands::reconcile::ReconcileReques
     }
 }
 
-/// List statement receipts and completed months that still need statements.
+/// List statement receipts, finished periods that still need statements, and accounts that cannot get one.
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReconcileList {
@@ -2483,6 +2505,18 @@ pub(crate) struct BankFeedLink {
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct ContractorTaxProfileInput {
+    pub company: Company,
+    /// ID of the vendor party, as listed by `counterparty_list`.
+    pub party: crate::db::counterparties::CounterpartyId,
+    /// Federal tax classification: individual, partnership, corporation, other or unknown.
+    pub classification: crate::db::contractor_tax::TaxClassification,
+    /// missing when no W-9 is on file, or masked when one is on file but its full taxpayer ID is not available.
+    pub w9_status: crate::db::contractor_tax::W9Status,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ContractorTaxW9Input {
     pub company: Company,
     /// ID of the recipient party the W-9 belongs to, as listed by `counterparty_list`.
@@ -2518,6 +2552,76 @@ pub(crate) struct ContractorTaxReviewInput {
     pub payment: Box<crate::db::contractor_tax::PaymentReview>,
     /// Receipt ID of the latest review of this payment, when revising it. Omit for a first review.
     pub expected_receipt: Option<crate::db::ids::ReceiptId>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OwnerBasisSetupInput {
+    pub company: Company,
+    /// Owners, opening tax balances and account treatments: an object with `entity`, `first_year`, `owners` and optional `accounts` and `excluded_transactions`. It replaces the recorded setup as a whole.
+    #[serde(deserialize_with = "deserialize_structured")]
+    pub setup: Box<crate::db::owner_basis::BasisSetup>,
+    /// Receipt ID of the recorded setup, when replacing it. Omit for a first setup.
+    pub expected_receipt: Option<crate::db::ids::ReceiptId>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OwnerBasisYearInput {
+    pub company: Company,
+    /// Tax facts for one year: an object with `year` and optional `adjustments`, `liabilities`, `allocations`, `owners` and `earnings_and_profits_first`. It replaces the facts recorded for that year as a whole.
+    #[serde(deserialize_with = "deserialize_structured")]
+    pub facts: Box<crate::db::owner_basis::BasisYearFacts>,
+    /// Receipt ID of the facts recorded for this year, when replacing them. Omit for a year's first facts.
+    pub expected_receipt: Option<crate::db::ids::ReceiptId>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OwnerBasisWorksheetInput {
+    pub company: Company,
+    pub year: crate::db::tax_facts::FactYear,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OwnerBasisShowInput {
+    pub company: Company,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PassiveLossSetupInput {
+    pub company: Company,
+    /// Activities with their accounts and suspended losses: an object with `first_year`, `activities` and optional `outside_accounts` and `excluded_transactions`. It replaces the recorded setup as a whole.
+    #[serde(deserialize_with = "deserialize_structured")]
+    pub setup: Box<crate::db::passive_loss::PassiveSetup>,
+    /// Receipt ID of the recorded setup, when replacing it. Omit for a first setup.
+    pub expected_receipt: Option<crate::db::ids::ReceiptId>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PassiveLossYearInput {
+    pub company: Company,
+    /// Facts for one year: an object with `year`, `filing_status`, `activities` and optional `other_modified_agi_minor` and `real_estate_professional`. It replaces the facts recorded for that year as a whole.
+    #[serde(deserialize_with = "deserialize_structured")]
+    pub facts: Box<crate::db::passive_loss::PassiveYearFacts>,
+    /// Receipt ID of the facts recorded for this year, when replacing them. Omit for a year's first facts.
+    pub expected_receipt: Option<crate::db::ids::ReceiptId>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PassiveLossWorksheetInput {
+    pub company: Company,
+    pub year: crate::db::tax_facts::FactYear,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PassiveLossShowInput {
+    pub company: Company,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]

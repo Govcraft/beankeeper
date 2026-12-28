@@ -32,6 +32,8 @@ pub(crate) const fn operation(command: &PeriodCommand) -> Operation {
 pub enum PeriodRequest {
     /// Reject postings through an inclusive, canonical cutoff date.
     Close(CompanySlug, periods::PeriodDate),
+    /// Reject postings through a cutoff explicitly allowed to be after today.
+    CloseAhead(CompanySlug, periods::PeriodDate),
     /// Unlock the posting period and record a nonblank explanation.
     Reopen(CompanySlug, periods::ReopenReason),
     /// Read the cutoff and its last change.
@@ -43,7 +45,14 @@ impl TryFrom<(CompanySlug, &PeriodCommand)> for PeriodRequest {
 
     fn try_from((company, command): (CompanySlug, &PeriodCommand)) -> Result<Self, Self::Error> {
         Ok(match command {
-            PeriodCommand::Close { through } => Self::Close(company, through.parse()?),
+            PeriodCommand::Close {
+                through,
+                allow_future: false,
+            } => Self::Close(company, through.parse()?),
+            PeriodCommand::Close {
+                through,
+                allow_future: true,
+            } => Self::CloseAhead(company, through.parse()?),
             PeriodCommand::Reopen { reason } => Self::Reopen(company, reason.parse()?),
             PeriodCommand::List => Self::List(company),
         })
@@ -55,7 +64,7 @@ impl PeriodRequest {
     #[must_use]
     pub const fn operation(&self) -> Operation {
         match self {
-            Self::Close(..) => Operation::PeriodClose,
+            Self::Close(..) | Self::CloseAhead(..) => Operation::PeriodClose,
             Self::Reopen(..) => Operation::PeriodReopen,
             Self::List(_) => Operation::PeriodList,
         }
@@ -65,7 +74,10 @@ impl PeriodRequest {
     #[must_use]
     pub const fn company(&self) -> &CompanySlug {
         match self {
-            Self::Close(company, _) | Self::Reopen(company, _) | Self::List(company) => company,
+            Self::Close(company, _)
+            | Self::CloseAhead(company, _)
+            | Self::Reopen(company, _)
+            | Self::List(company) => company,
         }
     }
 
@@ -76,6 +88,9 @@ impl PeriodRequest {
     pub(crate) fn execute(self, db: &Db, actor: &Actor) -> Result<PeriodResponse, CliError> {
         let (company, change) = match self {
             Self::Close(company, through) => (company, periods::PeriodChange::Close(through)),
+            Self::CloseAhead(company, through) => {
+                (company, periods::PeriodChange::CloseAhead(through))
+            }
             Self::Reopen(company, reason) => (company, periods::PeriodChange::Reopen(reason)),
             Self::List(company) => {
                 let scoped = crate::db::companies::Company::bind(db.read(), company)?;
