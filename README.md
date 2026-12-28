@@ -1874,10 +1874,9 @@ account and currency first. Statement history remains available in
 each account's closing day. It asks about every asset and liability account with
 activity unless your records show that the account cannot get a statement: the
 cost and accumulated depreciation accounts of registered fixed assets, inventory
-accounts, liabilities from payroll imports, VAT accounts, and the receivable or
-payable accounts of issued invoices and bills. Those are named once under
-`accounts_without_statements`. An account that is classified as cash, has a bank
-feed, or has cleared or reconciled activity stays on the list.
+accounts, liabilities from payroll imports, and VAT accounts. Those are named
+once under `accounts_without_statements`. An account that is classified as cash,
+has a bank feed, or has cleared or reconciled activity stays on the list.
 
 Managed agents with posting access can run `txn_clear` and
 `reconcile_statement`. The existing `ledger/reconcile` grant also supports

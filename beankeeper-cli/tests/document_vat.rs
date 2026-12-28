@@ -395,7 +395,7 @@ fn cash_income_excludes_output_vat_from_a_partial_receipt() -> TestResult {
 }
 
 #[test]
-fn statement_list_leaves_out_vat_and_document_control_accounts() -> TestResult {
+fn statement_list_leaves_out_vat_but_keeps_receivables() -> TestResult {
     let temp = tempfile::tempdir()?;
     let path = temp.path().join("statements.db");
     seed(&path)?;
@@ -424,13 +424,13 @@ fn statement_list_leaves_out_vat_and_document_control_accounts() -> TestResult {
     let pending = list["unreconciled_months"]
         .as_array()
         .ok_or("missing periods")?;
-    assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0]["account"], "1000");
+    assert_eq!(pending.len(), 2);
+    assert_eq!(pending[0]["account"], "1100");
+    assert_eq!(pending[1]["account"], "1000");
     let accounts = list["accounts_without_statements"]
         .as_array()
         .ok_or("missing accounts")?;
-    assert_eq!(accounts.len(), 2);
-    assert_eq!(accounts[0]["account"], "1100");
-    assert_eq!(accounts[1]["account"], "2200");
+    assert_eq!(accounts.len(), 1);
+    assert_eq!(accounts[0]["account"], "2200");
     Ok(())
 }

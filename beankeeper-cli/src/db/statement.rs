@@ -462,9 +462,10 @@ impl fmt::Display for UntrackedAccount {
 /// SQL for the codes of company `?1`'s accounts that cannot get a statement.
 ///
 /// Only a recorded role proves that: fixed asset cost and accumulated
-/// depreciation, inventory, imported payroll liabilities, VAT, and the
-/// receivable or payable of an issued document. An account that holds cash, has
-/// a bank feed, or has been matched to a statement gets them whatever its role.
+/// depreciation, inventory, imported payroll liabilities and VAT. The control
+/// account of an invoice or bill is no proof, since it can be a credit card. An
+/// account that holds cash, has a bank feed, or has been matched to a statement
+/// gets them whatever its role.
 fn accounts_without_statements(reader: ReadConn<'_>) -> Result<String, CliError> {
     let version = reader.schema_version()?;
     let recorded = |sources: &[(SchemaVersion, &str)]| {
@@ -481,10 +482,6 @@ fn accounts_without_statements(reader: ReadConn<'_>) -> Result<String, CliError>
             "SELECT e.account_code FROM payroll_runs r
              JOIN entries e ON e.transaction_id = r.transaction_id
              WHERE r.company_slug = ?1",
-        ),
-        (
-            schema::DOCUMENT_SCHEMA_VERSION,
-            "SELECT control_account FROM book_documents WHERE company_slug = ?1",
         ),
         (
             schema::FIXED_ASSETS_SCHEMA_VERSION,

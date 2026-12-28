@@ -114,12 +114,12 @@ of the payable selection.
 - `unreconciled_months` lists finished statement periods before the as-of date
   with posted activity in the report currency and no active statement
   reconciliation. It covers every asset and liability account except those that
-  the books show cannot get a statement, such as the accounts of registered
-  fixed assets, inventory, payroll imports, VAT, and issued invoices and bills.
-  `bk reconcile list` names those accounts. Periods follow the
-  closing day of the account's statements, or calendar months before the first
-  one. Each `months` item includes `account` (code), `account_name`, currency,
-  period dates and a repeatable `message`, such as
+  the books show cannot get a statement: the accounts of registered fixed
+  assets, inventory, payroll imports and VAT. `bk reconcile list` names those
+  accounts. Periods follow the closing day of the account's statements, or
+  calendar months before the first one. Each `months` item includes `account`
+  (code), `account_name`, currency, period dates and a repeatable `message`,
+  such as
   "Checking (1000, USD) needs its October 2026 statement checked." Items are
   ordered most recent first, including the year to distinguish older statements.
   Plain CLI output lists these messages; CLI JSON and MCP return the same records.

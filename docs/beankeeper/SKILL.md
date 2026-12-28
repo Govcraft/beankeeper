@@ -1422,12 +1422,12 @@ The list asks for a statement on every asset and liability account with
 activity, including credit cards, loans, savings and brokerage accounts. It
 leaves out an account only when a record shows that it cannot get one: the cost
 and accumulated depreciation accounts of registered fixed assets, inventory
-accounts, liabilities from payroll imports, VAT accounts, and the receivable or
-payable accounts of issued invoices and bills. `accounts_without_statements`
-names each of those once, and they need nothing. An account that is classified
-as cash, has a bank feed, or has cleared or reconciled activity stays in
-`unreconciled_months` whatever its role. Account names are never used as proof,
-so an equipment account with no registered asset still appears there.
+accounts, liabilities from payroll imports, and VAT accounts.
+`accounts_without_statements` names each of those once, and they need nothing.
+An account that is classified as cash, has a bank feed, or has cleared or
+reconciled activity stays in `unreconciled_months` whatever its role. Account
+names are never used as proof, so an equipment account with no registered asset
+still appears there, and so do receivables and payables.
 
 Use the balance report to inspect clearings before completing the statement.
 
