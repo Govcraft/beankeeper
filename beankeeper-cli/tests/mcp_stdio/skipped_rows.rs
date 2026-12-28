@@ -174,11 +174,10 @@ fn proposed_import_lists_a_late_purchase_and_proposes_it_when_confirmed() -> Tes
     Ok(())
 }
 
-#[test]
-fn a_rule_added_between_statements_does_not_block_the_overlap() -> TestResult {
-    let dir = tempdir()?;
-    let path = dir.path().join("rule.db");
-    let passfile = dir.path().join("passphrase");
+/// Books with a meals account for a categorization rule to choose.
+fn books_with_meals(directory: &Path) -> Result<Client, Box<dyn Error>> {
+    let path = directory.join("rule.db");
+    let passfile = directory.join("passphrase");
     identity_ledger(&path, &passfile)?;
     let db = Db::open_existing(&path, Some(&"mcp-test-passphrase".into()))?;
     let owner = proposal_identity(
@@ -194,6 +193,77 @@ fn a_rule_added_between_statements_does_not_block_the_overlap() -> TestResult {
             "code":"5000", "name":"Meals", "account_type":"expense"
         }),
     )?;
+    Ok(client)
+}
+
+fn ofx(name: &str, amount: &str) -> String {
+    format!(
+        "OFXHEADER:100\nDATA:OFXSGML\nVERSION:102\nSECURITY:NONE\nENCODING:USASCII\n\
+         CHARSET:1252\nCOMPRESSION:NONE\nOLDFILEUID:NONE\nNEWFILEUID:NONE\n\n\
+         <OFX><SIGNONMSGSRSV1><SONRS><STATUS><CODE>0<SEVERITY>INFO</STATUS>\
+         <DTSERVER>20260301<LANGUAGE>ENG</SONRS></SIGNONMSGSRSV1>\
+         <BANKMSGSRSV1><STMTTRNRS><TRNUID>1<STATUS><CODE>0<SEVERITY>INFO</STATUS>\
+         <STMTRS><CURDEF>USD<BANKACCTFROM><BANKID>1<ACCTID>9<ACCTTYPE>CHECKING</BANKACCTFROM>\
+         <BANKTRANLIST><DTSTART>20260201<DTEND>20260331<STMTTRN><TRNTYPE>DEBIT\
+         <DTPOSTED>20260227<TRNAMT>{amount}<FITID>F1<NAME>{name}</STMTTRN></BANKTRANLIST>\
+         <LEDGERBAL><BALAMT>1<DTASOF>20260301</LEDGERBAL></STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>"
+    )
+}
+
+#[test]
+fn a_rule_added_between_statements_does_not_block_bank_references() -> TestResult {
+    let dir = tempdir()?;
+    let mut client = books_with_meals(dir.path())?;
+    let csv = |date: &str, name: &str, amount: &str| {
+        format!("date,description,amount,reference\n{date},{name},{amount},bank-1\n")
+    };
+    let submit = |client: &mut Client, reference: &str, format: &str, content: &str| {
+        let mut request = import(reference, content, &[]);
+        request["format"] = json!(format);
+        client.call("ledger_setup_statement_import", &request)
+    };
+    let coffee = csv("2026-02-27", "Coffee", "-4.50");
+    let bank_file = ofx("Coffee", "-4.50");
+    submit(&mut client, "csv", "csv", &coffee)?;
+    submit(&mut client, "ofx", "ofx", &bank_file)?;
+    assert_eq!(transactions(&mut client)?, 2);
+    client.success(
+        "rule_create",
+        &json!({"company":"acme", "contains":"Coffee", "account":"5000"}),
+    )?;
+
+    for (reference, format, content) in [
+        ("csv-overlap", "csv", &coffee),
+        ("ofx-overlap", "ofx", &bank_file),
+    ] {
+        let overlap = payload(&submit(&mut client, reference, format, content)?)?;
+        assert_eq!(overlap["created"], json!([]), "{overlap}");
+        assert_eq!(overlap["preexisting"].as_array().map(Vec::len), Some(1));
+        assert!(overlap.get("skipped_rows").is_none(), "{overlap}");
+    }
+    for (reference, format, content) in [
+        ("date", "csv", csv("2026-02-28", "Coffee", "-4.50")),
+        ("amount", "csv", csv("2026-02-27", "Coffee", "-4.51")),
+        ("direction", "csv", csv("2026-02-27", "Coffee", "4.50")),
+        (
+            "description",
+            "csv",
+            csv("2026-02-27", "Coffee bar", "-4.50"),
+        ),
+        ("ofx-amount", "ofx", ofx("Coffee", "-4.51")),
+    ] {
+        let refused = payload(&submit(&mut client, reference, format, &content)?)?;
+        assert_eq!(refused["code"], "VALIDATION", "{reference}: {refused}");
+    }
+    assert_eq!(transactions(&mut client)?, 2);
+    client.success("verify", &json!({}))?;
+    Ok(())
+}
+
+#[test]
+fn a_rule_added_between_statements_does_not_block_the_overlap() -> TestResult {
+    let dir = tempdir()?;
+    let mut client = books_with_meals(dir.path())?;
 
     let first = statement(&mut client, &import("february", FEBRUARY, &[]))?;
     client.success(
@@ -238,6 +308,7 @@ fn proposer(path: &Path, passfile: &Path, owner: &str) -> Result<String, Box<dyn
 pub(super) fn assert_reviewed_batch(
     setup: &mut Client,
     approver: &mut Client,
+    local: &mut Client,
     source: &Value,
 ) -> TestResult {
     let mut batch = |reference: &str, content: &str, confirmed: Value| {
@@ -265,6 +336,16 @@ pub(super) fn assert_reviewed_batch(
     assert!(preview.get("skipped_rows").is_none(), "{preview}");
     assert_eq!(posted["created"].as_array().map(Vec::len), Some(1));
     assert_ne!(&posted["created"][0]["transaction_id"], coffee);
+
+    let tea = "date,description,amount,reference\n2026-07-31,Tea,-3,tea-1\n";
+    batch("tea", tea, json!([]))?;
+    local.success(
+        "rule_create",
+        &json!({"company":source["company"], "contains":"Tea", "account":"4000"}),
+    )?;
+    let (_, posted) = batch("tea-overlap", tea, json!([]))?;
+    assert_eq!(posted["created"], json!([]));
+    assert_eq!(posted["preexisting"][0]["reference"], "tea-1");
     Ok(())
 }
 

@@ -1,6 +1,6 @@
 //! Frozen statement previews and receipts for owner-approved imports.
 
-use beankeeper::types::{Currency, DebitOrCredit, Sha256Hex};
+use beankeeper::types::{AccountCode, Currency, DebitOrCredit, Sha256Hex};
 use chrono::{NaiveDate, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -16,7 +16,7 @@ use super::{
 use crate::db::companies::CompanySlug;
 use crate::db::connection::{Db, ReadConn};
 use crate::db::ids::{StatementBatchId, TransactionId};
-use crate::db::skipped_rows::{self, SkippedRow};
+use crate::db::skipped_rows::SkippedRow;
 use crate::db::transactions::{
     self, ConflictStrategy, PostEntryParams, PostResult, PostTransactionParams,
 };
@@ -518,7 +518,14 @@ fn freeze(
     for row in preview.rows {
         let row = freeze_row(&row)?;
         if let Some(id) = row.existing_transaction {
-            require_existing_match(session.read(), &batch.company, batch.currency, &row, id)?;
+            require_existing_match(
+                session.read(),
+                &batch.company,
+                &batch.bank,
+                batch.currency,
+                &row,
+                id,
+            )?;
         }
         batch.rows.push(row);
     }
@@ -567,12 +574,14 @@ fn freeze_row(row: &super::statements::PreparedRow) -> Result<FrozenRow, CliErro
 pub(super) fn match_prepared(
     reader: ReadConn<'_>,
     company: &CompanySlug,
+    bank: &AccountCode,
     row: &super::statements::PreparedRow,
     id: TransactionId,
 ) -> Result<(), CliError> {
     require_existing_match(
         reader,
         company,
+        bank.as_str(),
         row.journal.currency(),
         &freeze_row(row)?,
         id,
@@ -784,7 +793,14 @@ fn apply_batch(
     };
     for row in &batch.rows {
         let (transaction_id, items) = if let Some(id) = row.existing_transaction {
-            require_existing_match(tx.read(), &batch.company, batch.currency, row, id)?;
+            require_existing_match(
+                tx.read(),
+                &batch.company,
+                &batch.bank,
+                batch.currency,
+                row,
+                id,
+            )?;
             (id, &mut receipt.preexisting)
         } else {
             let entry_params: Vec<_> = row
@@ -825,6 +841,7 @@ fn reference_conflict(reference: &str) -> CliError {
 fn require_existing_match(
     conn: ReadConn<'_>,
     company: &CompanySlug,
+    bank: &str,
     currency: Currency,
     row: &FrozenRow,
     id: TransactionId,
@@ -850,14 +867,13 @@ fn require_existing_match(
             })
         }
     };
-    // The reference already proves which row this is. A rule added since it was
-    // posted would now choose another contra account.
-    let same_row = skipped_rows::is_content_reference(&row.reference);
+    // The statement proves only the bank line. A rule added or changed since the
+    // row was posted would now choose another contra account.
     let entries_match = entries.len() == row.entries.len()
         && entries.iter().zip(&row.entries).all(|(actual, expected)| {
             actual.direction == expected.direction
                 && actual.amount == expected.amount_minor
-                && (same_row
+                && (expected.account_code != bank
                     || actual.account_code == expected.account_code
                         && actual.memo == expected.memo
                         && actual.tax_category == expected.tax_category)
