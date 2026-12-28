@@ -33,6 +33,7 @@ use crate::{
         fx::{FxRequest, FxResponse},
         group_report::{GroupReportRequest, GroupReportResponse},
         investment::{InvestmentRequest, InvestmentResponse},
+        loan::{LoanRequest, LoanResponse},
         owner_basis::{OwnerBasisRequest, OwnerBasisResponse},
         passive_loss::{PassiveLossRequest, PassiveLossResponse},
         payroll::{PayrollRequest, PayrollResponse},
@@ -83,6 +84,7 @@ pub enum LedgerRequest {
     Inventory(InventoryRequest),
     Disbursement(DisbursementRequest),
     Investment(InvestmentRequest),
+    Loan(LoanRequest),
     Payroll(PayrollRequest),
     Period(PeriodRequest),
     Reconcile(ReconcileRequest),
@@ -121,6 +123,7 @@ pub enum LedgerResponse {
     Inventory(InventoryResponse),
     Disbursement(Operation, CompanySlug, DisbursementResponse),
     Investment(Operation, CompanySlug, InvestmentResponse),
+    Loan(LoanResponse),
     Payroll(PayrollResponse),
     Period(Operation, CompanySlug, PeriodResponse),
     Reconcile(Operation, CompanySlug, ReconcileResponse),
@@ -175,6 +178,7 @@ impl LedgerRequest {
             Self::Inventory(request) => request.operation(),
             Self::Disbursement(request) => request.operation(),
             Self::Investment(request) => request.operation(),
+            Self::Loan(request) => request.operation(),
             Self::Payroll(request) => request.operation(),
             Self::Period(request) => request.operation(),
             Self::Reconcile(request) => request.operation(),
@@ -301,6 +305,7 @@ impl LedgerRequest {
                 let response = request.execute(db, actor)?;
                 Ok(Response::Investment(operation, company, response))
             }
+            Self::Loan(request) => request.execute(db, actor).map(Response::Loan),
             Self::Payroll(request) => request.execute(db, actor).map(Response::Payroll),
             Self::Period(request) => {
                 let company = request.company().clone();
@@ -383,6 +388,7 @@ impl LedgerResponse {
             Self::Investment(operation, company, response) => {
                 response.render(cli, *operation, company.as_str())
             }
+            Self::Loan(response) => response.render(cli),
             Self::Payroll(response) => response.render(cli),
             Self::Period(operation, company, response) => {
                 response.render(cli, *operation, company.as_str())

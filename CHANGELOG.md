@@ -23,9 +23,11 @@ releases use `beankeeper-cli-vX.Y.Z`; library releases have independent versions
 - `bk period close --allow-future` and `allow_future` on MCP `period_close` close a period through a date after today. Without it, a later date still returns `FUTURE_PERIOD_CUTOFF`, and the message now names the option.
 - `bk payroll preview` and `import`, with MCP `payroll_preview` and `payroll_import`, accept a `runs` array, so many payroll runs share one file, one review digest and one all-or-nothing import. Preview adds totals per account.
 - `bk payroll preview` and `import` accept a Gusto annual summary as `gusto_summary`. The export states the split: `equal` is refused unless every total divides exactly by the number of runs, and `listed` runs must add up to the annual totals.
+- MCP tools `loan_schedule` and `loan_pay` calculate a loan schedule and record one payment from the loan terms or the lender's schedule as CSV text. With propose-only access, `loan_pay` returns a pending proposal.
 
 ### Fixed
 
+- `bk loan pay` with a propose-only agent credential saves a proposal for approval, as `txn post` does. It returned `FORBIDDEN` before.
 - `reconcile statement` accepts any closing date, such as a card that closes on the 18th, instead of only a calendar month-end. The statement starts the day after the previous one unless both close at a month-end, and `--period-start` (MCP `period_start`) sets another first day. Overlapping statements are refused.
 - `reconcile list` and the summary's `unreconciled_months` follow each account's closing day and ask only for accounts that get statements: cash accounts, bank-feed accounts, and accounts cleared or reconciled before. `reconcile list` names other active asset and liability accounts once in `accounts_without_statements`.
 - A failed command with `--json` writes its error envelope to stdout as well as stderr, so scripts that read stdout see the error. Stderr is unchanged. `2>&1` still yields one envelope, and `mcp serve` keeps stdout for its protocol.

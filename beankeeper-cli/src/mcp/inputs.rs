@@ -57,6 +57,7 @@ pub(crate) use crate::commands::collection::wire::{
     CollectionCheckout, CollectionDelivery, CollectionEvidence, CollectionPayout,
     CollectionReceiptResolution, CollectionRefund, CollectionShow,
 };
+pub(crate) use crate::commands::loan::wire::{LoanPay, LoanSchedule};
 pub(crate) use crate::commands::payroll::wire::{
     PayrollFund, PayrollImport, PayrollPreview, PayrollShow,
 };
@@ -88,14 +89,14 @@ fn deserialize_currency<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Cu
     Text::<Currency>::deserialize(deserializer).map(Text::into_inner)
 }
 
-fn deserialize_optional_currency<'de, D: Deserializer<'de>>(
+pub(crate) fn deserialize_optional_currency<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Currency>, D::Error> {
     Option::<Text<Currency>>::deserialize(deserializer).map(|value| value.map(Text::into_inner))
 }
 
 /// Decode JSON text only at fields whose wire shape is an object or array.
-fn deserialize_structured<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+pub(crate) fn deserialize_structured<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: Deserializer<'de>,
     T: de::DeserializeOwned,
