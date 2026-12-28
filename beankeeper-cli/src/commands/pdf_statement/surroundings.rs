@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use super::{
     explain::{self, Furniture},
     layout,
-    text::{Line, Word, join},
+    text::{Line, Word},
 };
 
 /// Text without a known meaning, kept until a row follows it. Above the first
@@ -13,8 +13,6 @@ use super::{
 /// be the title of rows that are not posted or belong to another account.
 pub(super) struct Surroundings {
     furniture: Furniture,
-    /// Phrases above the first table or balance, which later pages repeat.
-    preamble: BTreeSet<String>,
     /// Unknown words that name an account or its owner.
     names: BTreeSet<String>,
     /// Unknown lines below the last title, before the first table or balance.
@@ -29,7 +27,6 @@ impl Surroundings {
     pub(super) const fn new(furniture: Furniture) -> Self {
         Self {
             furniture,
-            preamble: BTreeSet::new(),
             names: BTreeSet::new(),
             near: Vec::new(),
             has_title: false,
@@ -56,16 +53,9 @@ impl Surroundings {
 
     fn note_unknown(&mut self, page: usize, line: &Line) {
         if self.is_inside {
-            let is_new = layout::phrases(line).iter().any(|phrase| {
-                !explain::is_explained(phrase) && !self.preamble.contains(&join(phrase))
-            });
-            if is_new {
-                self.doubt(page, line);
-            }
+            self.doubt(page, line);
             return;
         }
-        self.preamble
-            .extend(layout::phrases(line).iter().map(|phrase| join(phrase)));
         self.names.extend(explain::unknown_words(&line.words));
         self.near.push((page, line.text()));
     }
@@ -94,7 +84,7 @@ impl Surroundings {
         self.near.clear();
     }
 
-    /// The lines that put the next row in doubt, each reported once.
+    /// The lines since the last row that nothing explains, each reported once.
     pub(super) fn take_unknown(&mut self) -> Vec<(usize, String)> {
         std::mem::take(&mut self.unknown)
     }

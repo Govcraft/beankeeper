@@ -61,6 +61,9 @@ const MONTHS: [&str; 12] = [
 pub(super) const UNKNOWN_TEXT: &str =
     "nothing explains this line, and it could change what the rows below it are";
 pub(super) const UNKNOWN_LABEL: &str = "nothing explains what this amount is";
+pub(super) const TRAILING_TEXT: &str =
+    "nothing explains this line, and it could be a note about the rows above it";
+pub(super) const NOT_POSTED: &str = "it may say that a transaction has not posted";
 const UNKNOWN_AMOUNT: &str = "its amount does not follow from the rows and balances";
 
 /// The words of a line in lower case, split where print joins two words.
@@ -158,6 +161,26 @@ pub(super) fn unknown_words(words: &[Word]) -> BTreeSet<String> {
 
 fn has(words: &[Word], wanted: &str) -> bool {
     tokens(words).any(|token| token.eq_ignore_ascii_case(wanted))
+}
+
+/// Whether text says that something is not, or not yet, part of the balance.
+pub(super) fn is_not_posted(words: &[Word]) -> bool {
+    let tokens = tokens(words).map(str::to_lowercase).collect::<Vec<_>>();
+    let has = |wanted: &[&str]| tokens.iter().any(|token| wanted.contains(&token.as_str()));
+    has(&[
+        "pending",
+        "hold",
+        "holds",
+        "held",
+        "declined",
+        "unposted",
+        "unsettled",
+        "uncleared",
+        "preauthorization",
+        "authorization",
+        "authorizations",
+        "memo",
+    ]) || (has(&["not", "no", "yet"]) && has(&["post", "posted", "posting", "cleared", "settled"]))
 }
 
 /// Whether a title announces a summary, whose rows repeat other rows.

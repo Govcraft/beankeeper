@@ -21,6 +21,10 @@ use super::{
 };
 use crate::output::amounts::format_minor_grouped;
 
+/// Sums of row groups to compare before the statement counts as too divided to
+/// prove.
+const MOST_SUMS: usize = 100_000;
+
 /// The rows of one account and the balances printed for it.
 struct Selected {
     rows: Vec<ReadRow>,
@@ -109,6 +113,7 @@ impl Reading {
         }
         let stepwise = proof.running_balances(&mut check);
         if !stepwise {
+            check.problems.extend(proof.cancelling_problem());
             check
                 .problems
                 .extend(proof.sign_problem(&sections, options));
@@ -492,6 +497,39 @@ impl Proof<'_> {
                 row.page, row.text
             )
         })
+    }
+
+    /// Rows between two other lines, or several such groups together, that add
+    /// up to zero match the balances whether or not they belong to them. Only
+    /// a running balance shows that they do.
+    fn cancelling_problem(&self) -> Option<String> {
+        let mut groups: Vec<(&ReadRow, bool, i128)> = Vec::new();
+        for (row, &amount) in self.rows.iter().zip(self.amounts) {
+            match groups.last_mut().filter(|_| row.above.is_none()) {
+                Some((_, moves, sum)) => {
+                    *moves |= amount != 0;
+                    *sum += i128::from(amount);
+                }
+                None => groups.push((row, amount != 0, amount.into())),
+            }
+        }
+        // Every sum that some of the groups so far add up to.
+        let mut sums = BTreeSet::from([0]);
+        let (row, ..) = groups
+            .into_iter()
+            .filter(|(_, moves, _)| *moves)
+            .find(|(_, _, sum)| {
+                if sums.contains(&-sum) {
+                    return true;
+                }
+                let more = sums.iter().map(|other| other + sum).collect::<Vec<_>>();
+                sums.extend(more);
+                sums.len() > MOST_SUMS
+            })?;
+        Some(format!(
+            "Some groups of rows add up to zero, so the balances cannot show that they belong to this account and have posted. The last group starts at page {}: {}",
+            row.page, row.text
+        ))
     }
 
     /// The same rows printed twice match balances that do not change.

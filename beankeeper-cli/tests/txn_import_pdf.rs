@@ -979,16 +979,10 @@ fn whatever_the_balances_leave_open_is_refused() -> TestResult {
         assert!(message.contains(expected), "{name}: {message}");
     }
     // Saying what the statement leaves open settles it.
-    for (name, args) in [
-        (
-            "signed rows that add up to zero",
-            ["--positive-amount", "inflow"],
-        ),
-        (
-            "a date that could be day first",
-            ["--date-format", "%m/%d/%y"],
-        ),
-    ] {
+    for (name, args) in [(
+        "a date that could be day first",
+        ["--date-format", "%m/%d/%y"],
+    )] {
         let page = DOUBTS
             .iter()
             .find(|doubt| doubt.0 == name)
@@ -997,6 +991,18 @@ fn whatever_the_balances_leave_open_is_refused() -> TestResult {
         let args = [args.as_slice(), &["--dry-run"]].concat();
         ledger.success(&pdf::statement(&[page]), "1000", &args)?;
     }
+    // Which way the signs go does not show that the rows have posted.
+    let page = DOUBTS
+        .iter()
+        .find(|doubt| doubt.0 == "signed rows that add up to zero")
+        .map(|doubt| doubt.1)
+        .ok_or("missing doubt")?;
+    let inflow = ["--positive-amount", "inflow"];
+    let message = ledger.refusal(&pdf::statement(&[page]), "1000", &inflow)?;
+    assert!(
+        message.contains("groups of rows add up to zero"),
+        "{message}"
+    );
     // A wrong answer must not turn the signs around, and neither must an
     // account of the other type.
     let page = "\

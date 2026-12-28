@@ -242,6 +242,9 @@ impl<'a> Reader<'a> {
                 self.read_line(page.number, line, lines.peek().copied());
             }
         }
+        for (page, text) in self.surroundings.take_unknown() {
+            self.doubt(page, text, explain::TRAILING_TEXT);
+        }
         let unread = &self.reading.unread;
         if self.reading.rows.is_empty() && unread.iter().all(|unread| unread.line.problem.is_none())
         {
@@ -287,6 +290,9 @@ impl<'a> Reader<'a> {
     }
 
     fn read_line(&mut self, page: usize, line: &Line, next: Option<&Line>) {
+        if explain::is_not_posted(&line.words) {
+            self.doubt(page, line.text(), explain::NOT_POSTED);
+        }
         if let Some(header) = Header::read(line, self.options.reference) {
             self.read_header(page, line, header);
             return;
