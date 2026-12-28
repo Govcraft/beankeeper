@@ -1630,6 +1630,35 @@ success data. Nothing in the batch is committed. The success `errors` count
 is therefore always zero. See [commands.md](commands.md#bk-txn-import) for the
 JSON input schema, exact major-unit amounts, column mappings, and hash references.
 
+Every import result, OFX included, adds `skipped_rows` when a skipped row may be
+a transaction that is missing from the books. The field is absent otherwise.
+`skipped` still counts these rows.
+
+```json
+"skipped_rows": [
+  {
+    "date": "2026-02-27", "description": "Coffee", "amount": 450, "amount_display": "4.50",
+    "currency": "USD", "direction": "credit", "transaction_id": 1,
+    "import_key": "238702dcb6b6c3fb:2"
+  },
+  {
+    "date": "2026-03-04", "description": "Lunch", "amount": 1800, "amount_display": "18.00",
+    "currency": "USD", "direction": "credit", "transaction_id": 12,
+    "conflict": {
+      "reference": "1001", "date": "2026-01-09", "description": "Rent",
+      "amount": 90000, "amount_display": "900.00"
+    }
+  }
+]
+```
+
+`amount` is in minor units: the bank movement, or a JSON journal's total debits.
+`direction` is the bank account's side and is absent for a JSON journal.
+`transaction_id` is the posted transaction the row matched. A row has either an
+`import_key`, to pass to `--import-skipped` or `import_skipped` when it is a
+separate transaction, or a `conflict`, when the source gave its reference to a
+different posted transaction. See [Skipped rows](commands.md#skipped-rows).
+
 ### `rule undo`
 
 `bk --company COMPANY rule undo RULE_ID --json` and MCP
@@ -1714,7 +1743,9 @@ The direct setup commands and MCP tools return a numeric `receipt_id`, the
 operation's result, and a `desktop_path` to its audit receipt. A successful
 statement import returns the format, `source_sha256`, `created`, and
 `preexisting`. Each item in those arrays contains its statement reference
-and `transaction_id`.
+and `transaction_id`. Preexisting rows that may be separate transactions are
+also listed in [`skipped_rows`](#txn-import), as are those of a statement
+preview and a propose-only import.
 
 A signed bookkeeper can pass the receipt ID to `audit undo` or `audit_undo`.
 The response has `kind: "onboarding_reverted"` and an `undo_receipt`.

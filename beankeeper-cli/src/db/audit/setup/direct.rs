@@ -30,6 +30,7 @@ use crate::db::{
     },
     ids::{ReceiptId, TransactionId},
     proposals::{self, ProposalId},
+    skipped_rows::SkippedRow,
     transactions,
 };
 use crate::{
@@ -330,6 +331,9 @@ pub struct StatementImported {
     pub created: Vec<StatementTransaction>,
     /// Identical postings already in the ledger, excluded from undo.
     pub preexisting: Vec<StatementTransaction>,
+    /// Preexisting rows that may be separate transactions, for the owner to check.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_rows: Vec<SkippedRow>,
     /// Inactive rules that would have categorized rows first.
     #[serde(default, skip_serializing_if = "Vec::is_empty", skip_deserializing)]
     pub inactive_rules: Vec<crate::db::rules::InactiveRuleNotice>,
@@ -358,6 +362,9 @@ pub struct StatementProposed {
     pub proposals: Vec<StatementProposal>,
     /// Identical postings that were already in the book at submission.
     pub preexisting: Vec<StatementTransaction>,
+    /// Preexisting rows that may be separate transactions, for the owner to check.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_rows: Vec<SkippedRow>,
     /// Inactive rules that would have categorized rows first.
     #[serde(default, skip_serializing_if = "Vec::is_empty", skip_deserializing)]
     pub inactive_rules: Vec<crate::db::rules::InactiveRuleNotice>,
@@ -462,6 +469,7 @@ fn post_statement(
         source_sha256: statement.content_hash,
         created,
         preexisting,
+        skipped_rows: statement.skipped_rows,
         inactive_rules: statement.inactive_rules,
     };
     Ok((result, Some(OnboardingEffect::Statement { receipts })))
@@ -514,6 +522,7 @@ fn propose_statement(
             source_sha256: statement.content_hash,
             proposals,
             preexisting,
+            skipped_rows: statement.skipped_rows,
             inactive_rules: statement.inactive_rules,
         },
         None,

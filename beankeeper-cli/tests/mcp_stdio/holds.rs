@@ -429,6 +429,7 @@ fn statement_settlement_replays_across_transports_and_undo_restores_summary_atte
     let overlap = client.success("ledger_setup_statement_import", &request)?;
     assert_eq!(overlap["created"], json!([]));
     assert_eq!(overlap["preexisting"][0], created["created"][0]);
+    assert!(overlap.get("skipped_rows").is_none(), "{overlap}");
     request["hold_amount_tolerance"] = json!(-1);
     assert_parameter_rejection(
         &client.call("ledger_setup_statement_import", &request)?,

@@ -16,6 +16,7 @@ use super::{
 use crate::db::companies::CompanySlug;
 use crate::db::connection::{Db, ReadConn};
 use crate::db::ids::{StatementBatchId, TransactionId};
+use crate::db::skipped_rows::{self, SkippedRow};
 use crate::db::transactions::{
     self, ConflictStrategy, PostEntryParams, PostResult, PostTransactionParams,
 };
@@ -41,6 +42,9 @@ struct FrozenBatch {
     suspense: String,
     currency: beankeeper::types::Currency,
     rows: Vec<FrozenRow>,
+    /// Existing rows that may be separate transactions, for the owner to check.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    skipped_rows: Vec<SkippedRow>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -509,6 +513,7 @@ fn freeze(
         suspense: preview.suspense.to_string(),
         currency: preview.currency,
         rows: Vec::with_capacity(preview.rows.len()),
+        skipped_rows: preview.skipped_rows,
     };
     for row in preview.rows {
         let row = freeze_row(&row)?;
@@ -845,13 +850,17 @@ fn require_existing_match(
             })
         }
     };
+    // The reference already proves which row this is. A rule added since it was
+    // posted would now choose another contra account.
+    let same_row = skipped_rows::is_content_reference(&row.reference);
     let entries_match = entries.len() == row.entries.len()
         && entries.iter().zip(&row.entries).all(|(actual, expected)| {
-            actual.account_code == expected.account_code
-                && actual.direction == expected.direction
+            actual.direction == expected.direction
                 && actual.amount == expected.amount_minor
-                && actual.memo == expected.memo
-                && actual.tax_category == expected.tax_category
+                && (same_row
+                    || actual.account_code == expected.account_code
+                        && actual.memo == expected.memo
+                        && actual.tax_category == expected.tax_category)
         });
     if transaction.reference.as_deref() != Some(row.reference.as_str())
         || transaction.date != row.date

@@ -65,6 +65,9 @@ mod onboarding;
 #[path = "mcp_stdio/schema_compat.rs"]
 mod schema_compat;
 
+#[path = "mcp_stdio/skipped_rows.rs"]
+mod skipped_rows;
+
 #[path = "mcp_stdio/statement_files.rs"]
 mod statement_files;
 
@@ -4753,7 +4756,8 @@ fn assert_statement_import(
     setup_investment_parity::assert_cli_statement_receipts(
         path, passphrase, token, &approval, &receipt,
     )?;
-    assert_statement_collision_rolls_back(setup, &mut approver, &mut local, db, source)?;
+    assert_statement_collision_rolls_back(setup, &mut approver, &mut local, db, source.clone())?;
+    skipped_rows::assert_reviewed_batch(setup, &mut approver, &source)?;
     approver.success("verify", &json!({}))?;
     Ok((approver, approval, receipt))
 }

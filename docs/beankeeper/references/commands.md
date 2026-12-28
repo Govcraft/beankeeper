@@ -539,6 +539,9 @@ defaults to “Opening balances.”
 The optional `csv` field describes CSV headers and amount direction. Both
 write modes identify identical `preexisting` matches. Direct imports also
 return the `created` postings and Direct openings return a `transaction_id`.
+Matches that may be separate transactions are listed in
+[`skipped_rows`](#skipped-rows). To import one, send the same statement with a
+new `reference` and its key in `import_skipped`.
 
 Instead of `content`, a local connection accepts `file`: the plain name of a
 statement the owner saved in the `imports` folder beside the ledger file, for
@@ -684,6 +687,9 @@ The content limit is 1 MiB and the row limit is 5,000. The ledger stores the
 normalized preview and SHA-256 of the source without storing the source file.
 Repeating the same request within the generation returns the frozen preview.
 Changing the request under the same reference returns `VALIDATION`.
+Rows that match an earlier transaction and may be separate ones are listed in
+[`skipped_rows`](#skipped-rows). To include one, preview the statement again
+with a new `reference` and its key in `import_skipped`.
 
 Review the entries, then pass the returned `batch_id` and `preview_sha256`
 with `company` to `ledger_setup_statement_commit`. The first commit requires
@@ -1357,6 +1363,7 @@ cat data.ofx | bk --company acme txn import \
 - `--suspense CODE`: Contra account for unclassified entries (required for OFX and CSV; CSV requires a different account from `--account`)
 - `--dry-run`: Validate without persisting
 - `--on-conflict {error|skip}` (default: skip)
+- `--import-skipped KEY`: Post a CSV or JSON row that an earlier import listed in `skipped_rows`, because it is a separate transaction (repeatable); see [Skipped rows](#skipped-rows)
 - `--currency CODE`: CSV/JSON default currency (`BEANKEEPER_CURRENCY`, then USD); JSON transactions may override it
 - `--date-col NAME`, `--description-col NAME`, `--amount-col NAME`: CSV headers (defaults: `date`, `description`, `amount`)
 - `--reference-col NAME`: CSV reference header (default: use `reference` if present); an explicit header name must exist
@@ -1468,6 +1475,60 @@ default; a later file with one more identical row imports only that additional
 occurrence. File names and unrelated rows do not affect these references.
 Duplicate explicit references within a batch still skip or error according to
 `--on-conflict`. Explicit blank JSON references are rejected.
+
+#### Skipped rows
+
+A row without a bank reference is identified by its content. If a second
+purchase with the same date, description and amount arrives in a later file, it
+looks exactly like a repeat of the first one, and nothing in the file can tell
+them apart. The import skips it, which keeps overlapping files safe, and lists it
+under `skipped_rows` with the transaction it matched. This applies to
+`bk txn import`, `bk setup statement-import`, `bk setup statement-preview` and
+their MCP tools, dry runs included.
+
+To post a listed row, repeat the same import with its `import_key`:
+
+```bash
+bk --company acme txn import --file march.csv --account 1000 --suspense 9000 \
+  --import-skipped 238702dcb6b6c3fb:2
+```
+
+Over MCP, pass `"import_skipped": ["238702dcb6b6c3fb:2"]`. The setup statement
+commands also need a new `reference`, because the request changed. A key names
+one occurrence of the row, so repeating the import does not post it again. A
+key that matches no skipped row returns `VALIDATION` and nothing is imported.
+Once you confirm any row, the result leaves out the other rows identical to
+posted ones: you have already seen them.
+
+CSV and OFX rows are also listed when the file gives them the reference of a
+transaction with another date, amount, direction, currency or description. Those
+have a `conflict` with the posted transaction and no `import_key`. Post a missing
+one with `bk txn post`. If a CSV column holds text such as `N/A` for many rows,
+it is not a reference column. Rename it in the file or pick another with
+`--reference-col`.
+
+##### Rows that 0.47.0 and earlier skipped
+
+Those versions only counted such rows. Three checks find them:
+
+- **A fresh export.** Download one file for the whole period from the bank and
+  preview it with the accounts and column options used before. One file shows
+  how many identical rows the bank really has, so every row with status
+  `imported` in the preview is missing from the books. Run it without
+  `--dry-run` to post them. Cover at least the period of the original files, and
+  check that the bank writes descriptions as it did then.
+
+  ```bash
+  bk --company acme txn import --file whole-period.csv --account 1000 --suspense 9000 --dry-run
+  ```
+
+- **Reconciliation.** `bk reconcile statement` reports `STATEMENT_DISCREPANCY`,
+  and the difference includes the missing amounts.
+- **Import receipts.** `bk --json --company acme audit log --action setup_apply`
+  shows each `bk setup statement-import` and `ledger_setup_statement_import` with
+  its `preexisting` matches. A match whose `reference` contains `:sha256:` was
+  made by content alone, so check it against the bank. `bk txn import` kept no
+  record of skipped rows.
 
 #### Journal migration with MCP
 

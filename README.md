@@ -1427,6 +1427,22 @@ posts only the additional occurrence. File names and unrelated rows do not
 affect these references. Duplicate explicit references still skip or error
 according to `--on-conflict`. Explicit blank JSON references are rejected.
 
+Two purchases can share a date, description and amount. When they arrive in
+different files without a bank reference, the second looks exactly like a repeat
+of the first, so the import skips it and tells you:
+
+```text
+Imported 1 transactions, skipped 1 duplicates.
+Check 1 skipped row: identical to a transaction already in the books, ...
+  2026-02-27  Coffee  -4.50  matches transaction 1  --import-skipped 238702dcb6b6c3fb:2
+```
+
+If it is a separate purchase, repeat the import with the `--import-skipped`
+option shown. It posts that row once, even if you run it again. JSON output and
+the MCP import tools list the same rows under `skipped_rows`. To find purchases
+that an earlier version skipped, see
+[Skipped rows](docs/beankeeper/references/commands.md#skipped-rows).
+
 ### Connected Bank Feeds
 
 Poll a Plaid bank or card account into a review queue. Review an exact
@@ -1573,6 +1589,9 @@ cat statement.qfx | bk --company personal txn import --file - --input-format ofx
 # Default is --on-conflict skip
 Imported 47 transactions, skipped 3 duplicates.
 ```
+
+If a skipped row's `FITID` belongs to a different transaction in the books, the
+import lists both so you can post the missing one.
 
 Supports banking (`BANKMSGSRSV1`), credit card (`CREDITCARDMSGSRSV1`), and investment account (`INVSTMTMSGSRSV1`) OFX message sets. Investment statements extract the banking transactions (`INVBANKTRAN/STMTTRN`) from brokerage cash activity.
 

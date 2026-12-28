@@ -24,6 +24,7 @@ use crate::db::audit::corrections::bookkeeping::{Project as ProjectWrite, Submis
 use crate::db::audit::projects::ProjectChange;
 use crate::db::holds::matching::{BankLine, HoldMatchOptions, match_bank_import};
 use crate::db::projects::{BillableState, ProjectId, SplitInput};
+use crate::db::skipped_rows::{self, ImportKey, RowFacts, SkippedRow, SkippedRows};
 use crate::db::{self, accounts, transactions};
 use crate::db::{
     companies::{Company, CompanySlug},
@@ -198,6 +199,7 @@ pub struct JournalImportRequest {
     company: CompanySlug,
     transactions: Vec<PreparedTransaction>,
     strategy: transactions::ConflictStrategy,
+    confirmed: Vec<ImportKey>,
     dry_run: bool,
 }
 
@@ -207,6 +209,7 @@ impl JournalImportRequest {
         transactions: Vec<InputTransaction>,
         currency: Currency,
         strategy: transactions::ConflictStrategy,
+        confirmed: Vec<ImportKey>,
         dry_run: bool,
     ) -> Result<Self, CliError> {
         validate_batch_limits(&transactions)?;
@@ -214,6 +217,7 @@ impl JournalImportRequest {
             company,
             transactions: prepare_json_batch(transactions, currency)?,
             strategy,
+            confirmed,
             dry_run,
         })
     }
@@ -233,6 +237,7 @@ impl JournalImportRequest {
             bank: None,
             suspense: None,
             strategy: self.strategy,
+            confirmed: &self.confirmed,
             dry_run: self.dry_run,
             matching: HoldMatchOptions::default(),
         };
@@ -635,6 +640,9 @@ pub struct BatchResult {
     skipped: usize,
     errors: usize,
     transactions: Vec<ImportOutcome>,
+    /// Skipped rows that may be separate transactions, for the owner to check.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    skipped_rows: Vec<SkippedRow>,
     /// Rules that matched rows but did not fire because a target is archived.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     inactive_rules: Vec<db::rules::InactiveRuleNotice>,
@@ -706,11 +714,46 @@ struct ImportContext<'a> {
     bank: Option<&'a str>,
     suspense: Option<&'a str>,
     strategy: transactions::ConflictStrategy,
+    /// Skipped rows the owner confirmed as separate transactions.
+    confirmed: &'a [ImportKey],
     dry_run: bool,
     matching: HoldMatchOptions,
 }
 
 impl ImportContext<'_> {
+    /// What identifies a row to its owner: a statement row by its bank
+    /// movement, a journal by its total.
+    fn row_facts<'a>(
+        &'a self,
+        prepared: &'a PreparedTransaction,
+    ) -> Result<RowFacts<'a>, CliError> {
+        let bank = self.bank.and_then(|bank| {
+            prepared
+                .entries
+                .iter()
+                .find(|entry| entry.account_code == bank)
+        });
+        let amount = match bank {
+            Some(entry) => entry.amount,
+            None => prepared
+                .entries
+                .iter()
+                .filter(|entry| entry.direction.is_debit())
+                .try_fold(0_i64, |total, entry| {
+                    total.checked_add(entry.amount.minor_units())
+                })
+                .ok_or_else(|| invalid("amount is too large"))?
+                .try_into()?,
+        };
+        Ok(RowFacts {
+            date: prepared.date,
+            description: &prepared.description,
+            currency: prepared.currency,
+            amount,
+            bank: bank.map(|entry| (entry.account_code.as_str(), entry.direction)),
+        })
+    }
+
     fn post_batch(&self, prepared: Vec<PreparedTransaction>) -> Result<BatchResult, CliError> {
         let mut result = BatchResult {
             dry_run: self.dry_run,
@@ -718,10 +761,12 @@ impl ImportContext<'_> {
             skipped: 0,
             errors: 0,
             transactions: Vec::with_capacity(prepared.len()),
+            skipped_rows: Vec::new(),
             inactive_rules: Vec::new(),
         };
         let mut notices = db::rules::InactiveRuleNotices::default();
         let mut tags = db::rules::StatementAccountTags::default();
+        let mut skipped = SkippedRows::new(self.db.read(), self.scope, self.confirmed);
         // Every transaction this batch creates gets a larger id than any
         // before it; a matched hold may name an earlier, committed one.
         let last_before: i64 = self.db.read().query_row(
@@ -731,16 +776,25 @@ impl ImportContext<'_> {
         )?;
         let mut occurrences = HashMap::new();
         let mut metadata = Vec::with_capacity(prepared.len());
-        for (index, prepared) in prepared.into_iter().enumerate() {
+        for (index, mut prepared) in prepared.into_iter().enumerate() {
             metadata.push(prepared.metadata.as_ref().map(|m| m.as_str().to_owned()));
-            let outcome = post_import(self, prepared, &mut occurrences, &mut notices, &mut tags)
-                .map_err(|error| import_error(index + 1, error))?;
+            let reference = row_reference(&mut prepared, self.format, &mut occurrences)?;
+            let outcome = post_import(
+                self,
+                prepared,
+                reference,
+                &mut skipped,
+                &mut notices,
+                &mut tags,
+            )
+            .map_err(|error| import_error(index + 1, error))?;
             match outcome.status {
                 ImportStatus::Imported => result.imported += 1,
                 ImportStatus::Skipped | ImportStatus::ZeroCash => result.skipped += 1,
             }
             result.transactions.push(outcome);
         }
+        result.skipped_rows = skipped.finish(|_| false)?;
         // Resolve links after the whole batch, so a payment may precede its
         // charge in the file. Reads see this batch's uncommitted postings; a
         // dry run reports those rows by position and reference, never by the
@@ -810,17 +864,21 @@ fn import_error(row: usize, error: CliError) -> CliError {
 fn post_import(
     ctx: &ImportContext<'_>,
     mut prepared: PreparedTransaction,
-    occurrences: &mut HashMap<String, usize>,
+    reference: TransactionReference,
+    skipped: &mut SkippedRows<'_>,
     notices: &mut db::rules::InactiveRuleNotices,
     tags: &mut db::rules::StatementAccountTags,
 ) -> Result<ImportOutcome, CliError> {
-    let reference = row_reference(&mut prepared, ctx.format, occurrences)?;
+    let (reference, existing) = skipped.resolve(reference)?;
     // A changed rule or chart cannot change the identity of a CSV replay.
     let skip_source = ctx.format == ImportFormat::Csv
         && ctx.strategy == transactions::ConflictStrategy::Skip
         && transactions::reference_exists(ctx.db.read(), ctx.scope.slug(), reference.as_str())?;
     if prepared.zero_cash {
         return record_zero_cash(ctx, prepared, reference);
+    }
+    if let Some(existing) = existing {
+        skipped.note(&reference, existing, &ctx.row_facts(&prepared)?)?;
     }
     if let Some(matched) = match_csv_hold(ctx, &prepared, &reference, tags, skip_source)? {
         return Ok(matched);
@@ -1202,6 +1260,7 @@ pub fn run(
         suspense,
         on_conflict,
         hold_matching,
+        import_skipped,
         ..
     } = args;
     let strategy = match on_conflict {
@@ -1230,6 +1289,7 @@ pub fn run(
             bank: account.as_deref(),
             suspense: suspense.as_deref(),
             strategy,
+            confirmed: import_skipped,
             dry_run: *dry_run,
             matching: *hold_matching,
         };
@@ -1296,6 +1356,9 @@ pub(crate) fn render_result(
     }
     for notice in &result.inactive_rules {
         let _ = write!(summary, "\n{}", notice.message);
+    }
+    if let Some(notice) = skipped_rows::notice(&result.skipped_rows) {
+        let _ = write!(summary, "\n{notice}");
     }
     // A skipped duplicate records no project split. Say where each requested
     // project stands on the existing transaction.

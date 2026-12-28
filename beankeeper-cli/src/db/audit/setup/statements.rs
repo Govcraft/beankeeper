@@ -8,7 +8,6 @@ use beankeeper::core::{JournalEntry, Transaction};
 use beankeeper::types::{
     Account, AccountCode, AccountType, Currency, DebitOrCredit, Entry, PositiveMoney, Sha256Hex,
 };
-use rusqlite::{OptionalExtension, params};
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
@@ -29,6 +28,7 @@ use crate::db::{
     },
     ids::TransactionId,
     periods, rules,
+    skipped_rows::{ImportKey, SkippedRow, SkippedRows},
 };
 use crate::error::CliError;
 
@@ -214,6 +214,8 @@ pub struct StatementInput {
     pub(crate) accounts: StatementAccounts,
     pub(crate) currency: Currency,
     pub(crate) source: StatementSource,
+    /// Skipped rows the owner confirmed as separate transactions.
+    pub(crate) import_skipped: Vec<ImportKey>,
 }
 
 impl StatementRequest {
@@ -242,6 +244,9 @@ impl StatementInput {
             format: StatementFormat,
             content_hash: &'a str,
             mapping: Option<&'a CsvMapping>,
+            // Absent by default, so exact retries of earlier receipts still match.
+            #[serde(skip_serializing_if = "<[_]>::is_empty")]
+            import_skipped: &'a [ImportKey],
         }
         let input = Input {
             company: self.company.as_str(),
@@ -254,6 +259,7 @@ impl StatementInput {
                 StatementSource::Csv { mapping, .. } => Some(mapping),
                 StatementSource::Ofx(_) => None,
             },
+            import_skipped: &self.import_skipped,
         };
         let bytes = serde_json::to_vec(&input)
             .map_err(|error| CliError::General(format!("statement fingerprint failed: {error}")))?;
@@ -283,6 +289,8 @@ pub(super) struct StatementPreview {
     pub(super) format: StatementFormat,
     pub(super) content_hash: Sha256Hex,
     pub(super) rows: Vec<PreparedRow>,
+    /// Skipped rows that may be separate transactions, for the owner to check.
+    pub(super) skipped_rows: Vec<SkippedRow>,
     /// Inactive rules that would have categorized rows first.
     pub(super) inactive_rules: Vec<rules::InactiveRuleNotice>,
 }
@@ -368,9 +376,10 @@ pub(super) fn prepare(
     let mut refs = HashSet::with_capacity(sources.len());
     let mut contra_accounts = HashMap::from([(suspense_code.to_owned(), suspense)]);
     let mut rows = Vec::with_capacity(sources.len());
-    let mut prior_posting = conn
-        .prepare_cached("SELECT id FROM transactions WHERE company_slug = ?1 AND reference = ?2")?;
-    for source in sources {
+    let mut skipped = SkippedRows::new(conn, &scope, &request.import_skipped);
+    for mut source in sources {
+        let (reference, existing_transaction) = skipped.resolve(source.reference)?;
+        source.reference = reference;
         if !refs.insert(source.reference.clone()) {
             return Err(CliError::Validation(format!(
                 "duplicate statement reference '{}'",
@@ -405,15 +414,18 @@ pub(super) fn prepare(
                 entry.insert(account)
             }
         };
-        let existing_transaction = prior_posting
-            .query_row(params![company, source.reference.as_str()], |row| {
-                row.get(0)
-            })
-            .optional()?;
+        if let Some(existing) = existing_transaction {
+            skipped.note(&source.reference, existing, &source.facts(bank_code)?)?;
+        }
         let mut row = prepare_row(&bank, contra, source, existing_transaction)?;
         row.rule = rule;
         rows.push(row);
     }
+    let skipped_rows = skipped.finish(|reference| {
+        reference
+            .parse::<TransactionReference>()
+            .is_ok_and(|reference| refs.contains(&reference))
+    })?;
     if let Some(first_new_date) = rows
         .iter()
         .filter(|row| row.existing_transaction.is_none())
@@ -431,6 +443,7 @@ pub(super) fn prepare(
         format: request.source.format(),
         content_hash: request.source.content().hash.clone(),
         rows,
+        skipped_rows,
         inactive_rules: notices.finish(),
     })
 }
