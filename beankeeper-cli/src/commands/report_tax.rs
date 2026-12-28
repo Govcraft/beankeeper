@@ -1,6 +1,6 @@
 //! Tax-oriented book summaries built from existing entry tags and metadata.
 
-mod nonvendor;
+mod left_out;
 mod partnership;
 mod schedule;
 mod vendors;
@@ -15,6 +15,7 @@ use super::report::ReportPresentation;
 use super::txn::MajorAmount;
 use crate::cli::OutputFormat;
 use crate::db::{
+    calendar_date,
     companies::Company,
     connection::{Db, ReadConn},
     ids::TransactionId,
@@ -23,6 +24,8 @@ use crate::error::CliError;
 use crate::output::json::serialize_display;
 
 pub use super::report_dates::DateRange as Period;
+pub(crate) use left_out::LeftOutDetail;
+pub use left_out::{LeftOutReason, LeftOutRow, LeftOutTotal};
 pub(super) use partnership::render as render_partnership;
 pub use schedule::{ScheduleRow, ScheduleSummary, render_csv as render_schedule_c_csv};
 pub use vendors::{VendorRow, VendorSummary, VendorThreshold, render_csv as render_vendors_csv};
@@ -112,6 +115,7 @@ impl std::fmt::Display for VendorMinimum {
 
 pub(super) struct TaxEntry {
     pub(super) transaction_id: TransactionId,
+    pub(super) date: chrono::NaiveDate,
     pub(super) metadata: Option<String>,
     pub(super) account_code: String,
     pub(super) account_name: String,
@@ -204,7 +208,7 @@ pub fn build_vendors(
 ) -> Result<TaxReport<VendorSummary>, CliError> {
     db.read_snapshot(|reader| {
         let company = Company::bind(reader, company.parse()?)?;
-        build_vendors_on(reader, &company, period, threshold)
+        build_vendors_on(reader, &company, period, threshold, LeftOutDetail::Every)
     })
 }
 
@@ -213,15 +217,21 @@ pub(super) fn build_vendors_on(
     company: &Company<'_>,
     period: Period,
     threshold: VendorThreshold,
+    detail: LeftOutDetail,
 ) -> Result<TaxReport<VendorSummary>, CliError> {
     let currency = threshold.money().currency();
-    let mut entries = load_entries(reader, company.slug().as_str(), period, currency)?;
-    let excluded = nonvendor::postings(reader, company, period, currency)?;
-    entries.retain(|entry| !excluded.contains(&entry.transaction_id));
+    let entries = load_entries(
+        reader,
+        company.slug().as_str(),
+        left_out::transfer_period(period)?,
+        currency,
+    )?;
+    let postings = left_out::Posting::group(&entries);
+    let evidence = left_out::Evidence::load(reader, company, &postings)?;
     Ok(TaxReport {
         period,
         currency,
-        summary: vendors::build(&entries, threshold)?,
+        summary: vendors::build(&postings, &evidence, period, threshold)?.with_detail(detail),
     })
 }
 
@@ -250,7 +260,14 @@ pub(super) fn render_vendors(
         output,
         vendors::render_table,
         vendors::render_csv,
-    )
+    )?;
+    if matches!(output.format, OutputFormat::Csv)
+        && !context.quiet
+        && let Some(note) = report.summary.left_out_note()
+    {
+        eprintln!("[warn] {note}");
+    }
+    Ok(())
 }
 
 fn render_tax<T: Serialize>(
@@ -283,7 +300,7 @@ fn load_entries(
 ) -> Result<Vec<TaxEntry>, CliError> {
     let mut stmt = reader.prepare(
         "SELECT t.id, t.metadata, a.code, a.name, a.type, e.tax_category, e.direction, e.amount,
-                a.cash_class IN ('cash', 'cash_equivalent'), c.id, c.name
+                a.cash_class IN ('cash', 'cash_equivalent'), c.id, c.name, t.date
          FROM posted_transactions t JOIN entries e ON e.transaction_id = t.id AND e.company_slug = t.company_slug
          JOIN accounts a ON a.company_slug = e.company_slug AND a.code = e.account_code
          LEFT JOIN transaction_counterparties p ON p.company_slug = t.company_slug AND p.transaction_id = t.id
@@ -312,6 +329,7 @@ fn load_entries(
                 is_cash: row.get(8)?,
                 vendor_party_id: row.get(9)?,
                 vendor_party_name: row.get(10)?,
+                date: calendar_date::read(row, 11)?,
             })
         },
     )?;

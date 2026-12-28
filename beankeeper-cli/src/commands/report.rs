@@ -463,11 +463,13 @@ impl ReportReader<'_> {
                 dates,
                 currency,
                 threshold,
+                detail,
             } => report_tax::build_vendors_on(
                 self.reader,
                 self.company,
                 dates,
                 (threshold, self.currency(currency)?).try_into()?,
+                detail,
             )
             .map(ReportData::Vendor1099),
             ReportQuery::BudgetVariance {

@@ -1290,9 +1290,13 @@ income/expense activity stays visible. Use `report 1099` with transaction
 transaction's full debit amount, with split transactions counted once. Conflicting
 nonempty details per payee fail validation. Link the two sides of an own-account
 transfer with `txn link --kind transfer`, and review a refundable deposit in
-`contractor-tax` as `outside_box_one`, to leave them out. `--threshold` is in major
-currency units and defaults to 600 for a report ending in 2025 or earlier and
-2000 from 2026; `--threshold 0` lists everyone. Dates and currency follow
+`contractor-tax` as `outside_box_one`, to leave them out. Read `left_out` in the
+JSON before you rely on the list: it names every payment not counted, with its
+reason and transaction IDs, and vendors under the threshold. `left_out_totals`
+counts them by reason. Over MCP, `left_out` omits `charged_to_liability`,
+`money_received` and `no_payment` rows unless you set `detail` to true.
+`--threshold` is in major currency units and defaults to 600 for a report ending
+in 2025 or earlier and 2000 from 2026; `--threshold 0` lists everyone. Dates and currency follow
 `tax-summary`. Use `--json`, `--format csv`, or `--output-format csv`.
 MCP `report` accepts kinds `schedule-c` and `1099` with optional `from`, `to`,
 `currency`, and decimal-string vendor `threshold`. Trace payments with

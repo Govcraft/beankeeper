@@ -2996,6 +2996,7 @@ fn tax_reports_over_stdio_match_cli_and_advertise_threshold() -> TestResult {
         ];
         if kind == "1099" {
             input["threshold"] = "700.00".into();
+            input["detail"] = true.into();
             args.extend(["--threshold", "700.00"]);
         }
         let actual = client.success("report", &input)?;
@@ -3019,6 +3020,75 @@ fn tax_reports_over_stdio_match_cli_and_advertise_threshold() -> TestResult {
         &json!({"company":"acme", "kind":"1099", "threshold":"-1"}),
     )?;
     assert_eq!(rejected["result"]["isError"], true);
+    Ok(())
+}
+
+#[test]
+fn vendor_report_lists_payments_that_moved_no_money_only_with_detail() -> TestResult {
+    let directory = tempdir()?;
+    let path = directory.path().join("vendors.db");
+    seed(&path)?;
+    let run = |args: &[&str]| -> Result<Value, Box<dyn Error>> {
+        let output = bk(&path)?
+            .args(["--json", "--company", "acme"])
+            .args(args)
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        Ok(serde_json::from_slice(&output.stdout)?)
+    };
+    run(&["account", "create", "2100", "Visa", "--type", "liability"])?;
+    run(&["account", "create", "5000", "Supplies", "--type", "expense"])?;
+    for (payee, debit, credit) in [
+        ("payee=Card Shop", "5000:80", "2100:80"),
+        ("payee=Small Vendor", "5000:100", "1000:100"),
+    ] {
+        run(&[
+            "txn",
+            "post",
+            "--description",
+            payee,
+            "--date",
+            "2026-03-01",
+            "--debit",
+            debit,
+            "--credit",
+            credit,
+            "--meta",
+            payee,
+        ])?;
+    }
+    let mut command = bk(&path)?;
+    command.args(["mcp", "serve", "--read-only"]);
+    let mut client = Client::spawn(command)?;
+    client.initialize()?;
+    let mut input = json!({"company":"acme", "kind":"1099", "to":"2026-12-31"});
+    let brief = client.success("report", &input)?;
+    input["detail"] = true.into();
+    let detailed = client.success("report", &input)?;
+
+    let reasons = |report: &Value, key: &str| -> Vec<Value> {
+        report[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|row| row["reason"].clone())
+            .collect()
+    };
+    assert_eq!(reasons(&brief, "left_out"), ["below_threshold"]);
+    assert_eq!(
+        reasons(&detailed, "left_out"),
+        ["charged_to_liability", "below_threshold"]
+    );
+    // The totals show what the shorter list omits.
+    assert_eq!(brief["left_out_totals"], detailed["left_out_totals"]);
+    assert_eq!(
+        reasons(&brief, "left_out_totals"),
+        ["below_threshold", "charged_to_liability"]
+    );
+    assert_eq!(brief["left_out_totals"][1]["payment_count"], 1);
+    assert_eq!(brief["left_out_totals"][1]["total"], 8_000);
+    let cli = run(&["report", "1099", "--to", "2026-12-31"])?;
+    assert_eq!(cli["data"], detailed);
     Ok(())
 }
 

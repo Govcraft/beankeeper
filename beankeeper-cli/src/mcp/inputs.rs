@@ -1599,6 +1599,9 @@ pub(crate) struct Vendor1099Input {
     pub currency: Option<Currency>,
     /// Reporting threshold as a nonnegative decimal in major units. Defaults to 600 through 2025 and 2000 from 2026.
     pub threshold: Option<Amount>,
+    /// Set true to also list the `left_out` payments where no money left an account: card purchases, unpaid bills, money received and journals. Defaults to false; `left_out_totals` always counts them.
+    #[serde(default)]
+    pub detail: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]

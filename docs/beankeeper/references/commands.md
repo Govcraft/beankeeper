@@ -1940,12 +1940,19 @@ string `payee` and optional string `tin`, `payee_address`, and `vendor_id`.
 Grouping prefers `vendor_id`, then a linked counterparty, then a
 whitespace-normalized payee. Conflicting nonempty details fail validation.
 Customer receipts and credit-card or processor-settled lines are excluded. So are
-card payments through a clearing account, payments into a card or loan account
-with a bank feed or reconciled statement, `transfer` links, and payments reviewed
-in `contractor-tax` as `outside_box_one`, such as a refundable deposit.
+payments to your own card or loan account when it has a bank feed, a reconciled
+statement or statement clearings, `transfer` links, and payments reviewed in
+`contractor-tax` as `outside_box_one`, such as a refundable deposit. A payment
+counts when the books do not show that it is not a vendor's.
+JSON `left_out` lists every payment not counted, including vendors under the
+threshold, with `payee`, `reason`, `payment_count`, `total`, `recorded_payees`
+and `transaction_ids`. `left_out_totals` has one row per `reason` with
+`payment_count` and `total`; the table and CSV standard error show the same totals.
+Over MCP, `left_out` omits `charged_to_liability`, `money_received` and
+`no_payment` rows, where no money left an account, unless `detail` is true.
 Each included transaction contributes its full debit total, counted once even
 with split debit legs. JSON includes `threshold` and `vendors` with
-payee/details, payment count, total, and `meets_threshold`. CSV carries all vendor
+payee/details, payment count, total, `recorded_payees`, and `meets_threshold`. CSV carries all vendor
 fields, currency, period, and threshold. Monetary fields use minor units, with
 JSON decimal displays. Trace using `txn list --filter-metadata 'payee=Name'`.
 MCP `report` kinds `schedule-c` and `1099` return the same JSON payloads; vendor
